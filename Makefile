@@ -1,4 +1,4 @@
-.PHONY: help up down logs dev dev-web build check fmt hooks clean
+.PHONY: help up down logs dev dev-web build check fmt hooks progress clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -32,6 +32,9 @@ fmt: ## Check formatting (rustfmt)
 
 hooks: ## Install git pre-commit hook (cargo check + frontend check)
 	./scripts/install-hooks.sh
+
+progress: ## Print current phase status (docs/PROGRESS.md)
+	cat docs/PROGRESS.md
 
 clean: ## Remove build artifacts
 	cargo clean

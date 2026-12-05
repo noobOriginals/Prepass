@@ -67,6 +67,9 @@ Work **strictly in order**. Do not start phase N+1 until phase N is committed an
 Each phase lists its goals and acceptance criteria. If a phase is too large, split it into
 sub-steps in its own commit(s), but keep the single phase checkbox.
 
+Live per-phase status (what's done, what's next, gotchas) lives in `docs/PROGRESS.md` —
+read it at session start. It is updated in the same commit as phase completions and blockers.
+
 - [x] **Phase 0 — Repository bootstrap & tooling**
   - Goal: working monorepo skeleton, git initialized, CI-ready.
   - Deliverables: pnpm/npm workspace OR cargo workspace + SvelteKit app, `.env.example`, docker-compose for dev (Postgres, Redis), README skeleton, root `Makefile` or task runner, pre-commit checks.
@@ -132,6 +135,7 @@ sub-steps in its own commit(s), but keep the single phase checkbox.
 - Keep commits scoped: one phase = one commit; `wip:` commits allowed mid-phase but never presented as phase completion.
 - If you find yourself in a phase and need a new design decision, stop and document it — do not silently improvise.
 - The frontend and API must speak only through typed JSON contracts (OpenAPI or generated types), not ad-hoc field shapes.
+- Update `docs/PROGRESS.md` in the same commit as any phase completion or blocker. The tracker must agree with the §4 checkboxes — if you find them drifted, fix the tracker first.
 
 ## 7. Reference points
 

@@ -56,4 +56,6 @@ bypass in an emergency).
 ## Development workflow
 
 Phases are tracked in `AGENTS.md` and must be completed in order; each phase
-ends with a commit. See `docs/PLAN.md` for the product spec.
+ends with a commit. `docs/PROGRESS.md` is the live status tracker — read it at session
+start (or run `make progress`); it stays in sync with the `AGENTS.md` checkboxes.
+See `docs/PLAN.md` for the product spec.
