@@ -1,0 +1,21 @@
+# Rust
+/target/
+**/target/
+
+# Node / SvelteKit
+node_modules/
+apps/web/.svelte-kit/
+apps/web/build/
+apps/web/.vite/
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+
+# OS / editor
+.DS_Store
+*.swp
+
+# Local data
+data/

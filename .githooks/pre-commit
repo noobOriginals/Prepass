@@ -1,0 +1,11 @@
+#!/bin/sh
+# Fast pre-commit checks. Set SKIP_PRE_COMMIT=1 to bypass in an emergency.
+if [ "${SKIP_PRE_COMMIT:-}" = "1" ]; then
+  echo "pre-commit: skipped (SKIP_PRE_COMMIT=1)"
+  exit 0
+fi
+set -e
+echo "pre-commit: cargo check"
+cargo check --workspace
+echo "pre-commit: frontend check"
+pnpm --dir apps/web check

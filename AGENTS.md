@@ -67,7 +67,7 @@ Work **strictly in order**. Do not start phase N+1 until phase N is committed an
 Each phase lists its goals and acceptance criteria. If a phase is too large, split it into
 sub-steps in its own commit(s), but keep the single phase checkbox.
 
-- [ ] **Phase 0 — Repository bootstrap & tooling**
+- [x] **Phase 0 — Repository bootstrap & tooling**
   - Goal: working monorepo skeleton, git initialized, CI-ready.
   - Deliverables: pnpm/npm workspace OR cargo workspace + SvelteKit app, `.env.example`, docker-compose for dev (Postgres, Redis), README skeleton, root `Makefile` or task runner, pre-commit checks.
   - Acceptance: `docker compose up` brings up Postgres + Redis; `make dev` (or equivalent) starts API + worker; frontend builds.

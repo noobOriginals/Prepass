@@ -1,0 +1,38 @@
+.PHONY: help up down logs dev dev-web build check fmt hooks clean
+
+help: ## Show this help
+	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
+
+up: ## Start Postgres + Redis (dev)
+	docker compose up -d postgres redis
+
+down: ## Stop dev services
+	docker compose down
+
+logs: ## Tail dev service logs
+	docker compose logs -f
+
+dev: ## Run API + worker (foreground; Ctrl-C stops both)
+	./scripts/dev.sh
+
+dev-web: ## Run the SvelteKit frontend dev server
+	pnpm --dir apps/web dev
+
+build: ## Build Rust workspace + frontend
+	cargo build --workspace
+	pnpm --dir apps/web build
+
+check: ## Run quality gates: cargo check/test + frontend check
+	cargo check --workspace
+	cargo test --workspace
+	pnpm --dir apps/web check
+
+fmt: ## Check formatting (rustfmt)
+	cargo fmt --all --check
+
+hooks: ## Install git pre-commit hook (cargo check + frontend check)
+	./scripts/install-hooks.sh
+
+clean: ## Remove build artifacts
+	cargo clean
+	rm -rf apps/web/.svelte-kit apps/web/build

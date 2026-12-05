@@ -1,0 +1,11 @@
+#!/bin/sh
+# Broader gate before pushing. SKIP_PRE_PUSH=1 to bypass.
+if [ "${SKIP_PRE_PUSH:-}" = "1" ]; then
+  echo "pre-push: skipped (SKIP_PRE_PUSH=1)"
+  exit 0
+fi
+set -e
+echo "pre-push: cargo test"
+cargo test --workspace
+echo "pre-push: frontend build"
+pnpm --dir apps/web build
