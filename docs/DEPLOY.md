@@ -68,14 +68,27 @@ docker compose -f deploy/docker-compose.yml exec postgres psql -U prepass -d pre
   "SELECT count(*) FROM users"
 ```
 
-Then seed the first admin locally (or pass `--network`/override env):
+Then seed the first admin **inside the deployed stack**:
 
 ```sh
-DATABASE_URL=postgres://prepass:$(grep -E '^POSTGRES_PASSWORD=' deploy/.env | cut -d= -f2-)@127.0.0.1:5432/prepass \
-  SEED_ADMIN_PASSWORD='<strong-password>' cargo run --release -p prepass-api --bin seed
+SEED_ADMIN_PASSWORD='<strong-password>' make deploy-seed
+# optionally pick the email too (defaults to admin@prepass.local):
+SEED_ADMIN_EMAIL='you@example.com' SEED_ADMIN_PASSWORD='<strong-password>' make deploy-seed
 ```
 
-(The seeded `admin` handle/role gives you a curator/admin for the admin UI. Keep
+`make deploy-seed` runs the `seed` binary in a one-shot container on the
+production network against the deployed Postgres — the same image, same
+`DATABASE_URL` as the api service. It refuses to run without
+`SEED_ADMIN_PASSWORD` (production fail-fast guard), and it overwrites any
+existing admin's password, so run it once and keep the password strong.
+
+Do **not** seed from the host with `cargo run ... --bin seed`: the production
+Postgres does not publish a host port (loopback-only design — the API is the
+only exposed service), so `127.0.0.1:5432` on the host is nothing (or worse,
+the *dev* stack's database, if you have both running). Host-side seeding
+against the deployed database is not supported — use `make deploy-seed`.
+
+(The seeded admin handle/role gives you a curator/admin for the admin UI. Keep
 `SEED_ADMIN_PASSWORD` strong and change it after first sign-in.)
 
 ## 4. Configuration
@@ -193,6 +206,7 @@ volumes (project `prepass`); the production stack uses
 
 ```sh
 make deploy-logs                     # tail everything
+SEED_ADMIN_PASSWORD='...' make deploy-seed   # seed the first admin (profile-gated one-shot)
 docker compose -f deploy/docker-compose.yml logs api worker
 docker compose -f deploy/docker-compose.yml restart worker   # restart the judge (reaper marks in-flight failed)
 docker compose -f deploy/docker-compose.yml down              # stop (keeps data)

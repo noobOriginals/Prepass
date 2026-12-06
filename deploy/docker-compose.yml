@@ -93,6 +93,25 @@ services:
       start_period: 30s
       retries: 3
 
+  seed:
+    # One-shot admin seeding — profile-gated so it NEVER runs as part of
+    # `deploy-up`. Run explicitly: `make deploy-seed`
+    # (requires SEED_ADMIN_PASSWORD in the environment).
+    image: ${PREPASS_API_IMAGE:-prepass-api:latest}
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    command: ["seed"]
+    profiles: ["tools"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://prepass:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/prepass
+      ENVIRONMENT: production
+    networks: [internal]
+    restart: "no"
+
   worker:
     image: ${PREPASS_WORKER_IMAGE:-prepass-worker:latest}
     build:

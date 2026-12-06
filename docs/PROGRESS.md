@@ -106,7 +106,9 @@ cargo test -p prepass-api                  # schema tests (needs running Postgre
 - `hidden` has no default: example subtasks must explicitly pass `hidden = false` (the
   `hidden = NOT is_example` check makes the invariant explicit at insert time).
 - The seed bin's default handle is `admin`; if another user already owns that handle the
-  upsert fails with a unique-constraint error (dev-only tool, acceptable).
+  seed now picks the next free handle (`admin2`, `admin3`, ...) instead of crashing.
+  Production (`ENVIRONMENT=production`) refuses to seed without `SEED_ADMIN_PASSWORD`
+  (and refuses known dev defaults); dev keeps the insecure-default + warning behavior.
 - Local `.env` was created from `.env.example` during verification (gitignored, not committed).
 
 ### Phase 2 — Auth & API foundation — ✅ Done

@@ -1,4 +1,4 @@
-.PHONY: help up down logs dev dev-web build test test-judging check lint web-check fmt clippy hooks progress clean db-migrate db-seed deploy-up deploy-down deploy-migrate deploy-logs smoke
+.PHONY: help up down logs dev dev-web build test test-judging check lint web-check fmt clippy hooks progress clean db-migrate db-seed deploy-up deploy-down deploy-migrate deploy-logs deploy-seed smoke
 
 # --- configuration -----------------------------------------------------------
 
@@ -49,6 +49,9 @@ deploy-down: ## Stop the production stack (data persists in the named volumes)
 
 deploy-migrate: ## One-shot: apply SQL migrations (runs automatically on deploy-up)
 	$(DC) -f deploy/docker-compose.yml run --rm migrate
+
+deploy-seed: ## Seed the first admin (SEED_ADMIN_PASSWORD required in the environment; SEED_ADMIN_EMAIL optional)
+	$(DC) --profile tools -f deploy/docker-compose.yml run --rm -T -e SEED_ADMIN_PASSWORD -e SEED_ADMIN_EMAIL seed
 
 deploy-logs: ## Tail production logs
 	$(DC) -f deploy/docker-compose.yml logs -f
