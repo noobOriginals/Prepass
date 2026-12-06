@@ -32,6 +32,7 @@ fn app(db: &TestDb) -> Router {
         api_port: 0,
         jwt_secret: TEST_SECRET.to_string(),
         jwt_access_ttl_secs: 900,
+        harness_memory_max_mb: 2048,
     };
     let state = AppState::new(db.pool.clone(), config);
     prepass_api::router(state)

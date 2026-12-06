@@ -85,7 +85,7 @@ read it at session start. It is updated in the same commit as phase completions 
   - Deliverables: Argon2id password hashing, JWT issuance/validation, `users` CRUD (signup/login/me), role check (user/author/curator/moderator/admin), error types, config loading, health endpoint, pagination helpers.
   - Acceptance: register/login/me flows with tests; unauthorized access returns 401; role-gated routes return 403.
 
-- [ ] **Phase 3 — Statements & subtasks (authoring & browse)**
+- [x] **Phase 3 — Statements & subtasks (authoring & browse)**
   - Goal: full statement/subtask CRUD with validation; browse UI.
   - Deliverables: create/update statement (text, language, io_mode, category, curation state, status), example subtask + ≥1 hidden subtasks, per-subtask `time_target_ms`, `time_limit_ms`, `memory_limit_mb` (validated ≤ `HARNESS_MEMORY_MAX_MB`), built-in comparison specs (exact, numeric tolerance, unordered lines, file diff) and custom evaluator spec; browse tabs (Curated / User-created) with category badges; example subtask view with expected output; no hidden subtask data ever sent to the frontend.
   - Acceptance: author creates statement; example visible; hidden subtasks absent from API responses; authoring validation rejects memory > max and missing example subtask.

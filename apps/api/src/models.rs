@@ -102,3 +102,322 @@ pub struct AuthResponse {
     pub token: String,
     pub user: User,
 }
+
+// ---------------------------------------------------------------- statements
+
+/// Statements supported languages (docs/PLAN.md §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "language", rename_all = "lowercase")]
+pub enum Language {
+    Python,
+    Cpp,
+    Java,
+}
+
+impl Language {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Language::Python => "python",
+            Language::Cpp => "cpp",
+            Language::Java => "java",
+        }
+    }
+}
+
+impl std::fmt::Display for Language {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// I/O modes: stdin/stdout and file-based (docs/PLAN.md §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "io_mode", rename_all = "lowercase")]
+pub enum IoMode {
+    Stdin,
+    Files,
+    Both,
+}
+
+impl IoMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            IoMode::Stdin => "stdin",
+            IoMode::Files => "files",
+            IoMode::Both => "both",
+        }
+    }
+}
+
+impl std::fmt::Display for IoMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Curated (curator-verified) vs user-uploaded (docs/PLAN.md §1 decision 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "statement_category", rename_all = "snake_case")]
+pub enum StatementCategory {
+    Curated,
+    UserUploaded,
+}
+
+impl StatementCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StatementCategory::Curated => "curated",
+            StatementCategory::UserUploaded => "user_uploaded",
+        }
+    }
+}
+
+impl std::fmt::Display for StatementCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "curation_status", rename_all = "lowercase")]
+pub enum CurationStatus {
+    None,
+    Pending,
+    Approved,
+    Rejected,
+}
+
+impl CurationStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CurationStatus::None => "none",
+            CurationStatus::Pending => "pending",
+            CurationStatus::Approved => "approved",
+            CurationStatus::Rejected => "rejected",
+        }
+    }
+}
+
+impl std::fmt::Display for CurationStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "statement_status", rename_all = "lowercase")]
+pub enum StatementStatus {
+    Draft,
+    Published,
+    Closed,
+}
+
+impl StatementStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StatementStatus::Draft => "draft",
+            StatementStatus::Published => "published",
+            StatementStatus::Closed => "closed",
+        }
+    }
+}
+
+impl std::fmt::Display for StatementStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Built-in output comparison specs (docs/PLAN.md §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "comparison_type", rename_all = "snake_case")]
+pub enum ComparisonType {
+    Exact,
+    NumericTolerance,
+    UnorderedLines,
+    FileDiff,
+    CustomEvaluator,
+}
+
+impl ComparisonType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ComparisonType::Exact => "exact",
+            ComparisonType::NumericTolerance => "numeric_tolerance",
+            ComparisonType::UnorderedLines => "unordered_lines",
+            ComparisonType::FileDiff => "file_diff",
+            ComparisonType::CustomEvaluator => "custom_evaluator",
+        }
+    }
+}
+
+impl std::fmt::Display for ComparisonType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A single file entry for file-based I/O. `content_b64` is base64-encoded
+/// content; paths must be relative and stay inside the submission workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct FileEntry {
+    pub path: String,
+    pub content_b64: String,
+}
+
+/// A reference solution — used by the curation auto-check (docs/PLAN.md §6).
+/// Never exposed to the public API; only visible to the author (Phase 6).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct ReferenceSolution {
+    pub language: Language,
+    pub source: String,
+}
+
+// ---------------------------------------------------------------- requests
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubtaskInput {
+    pub is_example: bool,
+    #[serde(default)]
+    pub weight: Option<f64>,
+    #[serde(default)]
+    pub io_mode: Option<IoMode>,
+    #[serde(default)]
+    pub input_text: Option<String>,
+    #[serde(default)]
+    pub input_files: Option<Vec<FileEntry>>,
+    #[serde(default)]
+    pub expected_output: Option<String>,
+    #[serde(default)]
+    pub expected_files: Option<Vec<FileEntry>>,
+    pub time_target_ms: i32,
+    pub time_limit_ms: i32,
+    pub memory_limit_mb: i32,
+    pub comparison: ComparisonType,
+    #[serde(default)]
+    pub tolerance: Option<f64>,
+    #[serde(default)]
+    pub evaluator_source: Option<String>,
+    #[serde(default)]
+    pub evaluator_args: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateStatementRequest {
+    #[serde(default)]
+    pub slug: Option<String>,
+    pub title: String,
+    pub statement_md: String,
+    pub language: Language,
+    pub io_mode: IoMode,
+    #[serde(default)]
+    pub reference_solutions: Option<Vec<ReferenceSolution>>,
+    pub subtasks: Vec<SubtaskInput>,
+}
+
+// ---------------------------------------------------------------- public responses
+
+/// Summary card for browse lists. Contains no hidden subtask data.
+#[derive(Debug, Clone, Serialize)]
+pub struct StatementSummary {
+    pub slug: String,
+    pub title: String,
+    pub language: Language,
+    pub io_mode: IoMode,
+    pub category: StatementCategory,
+    pub curation_status: CurationStatus,
+    pub status: StatementStatus,
+    pub author_handle: String,
+    pub created_at: DateTime<Utc>,
+    pub hidden_subtask_count: i64,
+}
+
+/// The one visible subtask — the example. Shown in public, exactly per
+/// docs/PLAN.md decision 12: input + expected output, plus requirements.
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicExampleSubtask {
+    pub io_mode: IoMode,
+    pub input_text: Option<String>,
+    pub input_files: Option<Vec<FileEntry>>,
+    pub expected_output: Option<String>,
+    pub expected_files: Option<Vec<FileEntry>>,
+    pub time_target_ms: i32,
+    pub time_limit_ms: i32,
+    pub memory_limit_mb: i32,
+    pub comparison: ComparisonType,
+    pub tolerance: Option<f64>,
+}
+
+/// Public statement detail — the ONLY shape that reaches unauthenticated
+/// users. Hidden subtasks, evaluator source, and reference solutions are
+/// never included.
+#[derive(Debug, Clone, Serialize)]
+pub struct StatementDetail {
+    pub slug: String,
+    pub title: String,
+    pub statement_md: String,
+    pub language: Language,
+    pub io_mode: IoMode,
+    pub category: StatementCategory,
+    pub curation_status: CurationStatus,
+    pub status: StatementStatus,
+    pub author_handle: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub example: PublicExampleSubtask,
+}
+
+// ---------------------------------------------------------------- author responses
+
+/// Fully-specified subtask — author-only (includes hidden subtasks and
+/// evaluator source). Never serialized into public responses.
+#[derive(Debug, Clone, Serialize)]
+pub struct SubtaskAuthor {
+    pub position: i32,
+    pub weight: f64,
+    pub is_example: bool,
+    pub hidden: bool,
+    pub io_mode: Option<IoMode>,
+    pub input_text: Option<String>,
+    pub input_files: Option<Vec<FileEntry>>,
+    pub expected_output: Option<String>,
+    pub expected_files: Option<Vec<FileEntry>>,
+    pub time_target_ms: i32,
+    pub time_limit_ms: i32,
+    pub memory_limit_mb: i32,
+    pub comparison: ComparisonType,
+    pub tolerance: Option<f64>,
+    pub evaluator_source: Option<String>,
+    pub evaluator_args: Option<serde_json::Value>,
+}
+
+/// Author-only statement detail: everything, including hidden subtasks,
+/// evaluator sources and reference solutions.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthorStatement {
+    pub id: Uuid,
+    pub slug: String,
+    pub title: String,
+    pub statement_md: String,
+    pub language: Language,
+    pub io_mode: IoMode,
+    pub category: StatementCategory,
+    pub curation_status: CurationStatus,
+    pub status: StatementStatus,
+    pub author_id: Uuid,
+    pub author_handle: String,
+    pub reference_solutions: Vec<ReferenceSolution>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub subtasks: Vec<SubtaskAuthor>,
+}

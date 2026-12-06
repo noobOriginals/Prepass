@@ -17,14 +17,14 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 0 — Repository bootstrap & tooling | ✅ Done | `3fc82da` (+ CI fix `37fecfc`) |
 | 1 — Database schema & migrations | ✅ Done | `69919ec` |
 | 2 — Auth & API foundation | ✅ Done | `2d9486c` |
-| 3 — Statements & subtasks (authoring & browse) | Not started | — |
+| 3 — Statements & subtasks (authoring & browse) | ✅ Done | `<commit-hash-pending>` |
 | 4 — Judging engine | Not started | — |
 | 5 — Submissions & results | Not started | — |
 | 6 — Curation workflow | Not started | — |
 | 7 — Admin & rate limits | Not started | — |
 | 8 — Hardening & deploy | Not started | — |
 
-**Next up: Phase 3 — Statements & subtasks (authoring & browse)** (not started)
+**Next up: Phase 4 — Judging engine** (not started)
 
 ## Phase details
 
@@ -150,11 +150,85 @@ cargo clippy --workspace --all-targets -- -D warnings
 - The Phase 0 CI `schema` job runs `cargo test -p prepass-api` against postgres, so the
   17 auth tests now run in CI too (they spin up their own DBs).
 
+### Phase 3 — Statements & subtasks (authoring & browse) — ✅ Done
+
+**Scope**: full statement/subtask CRUD with validation; browse UI.
+
+**Done**
+- **API (`apps/api/src/handlers/statements.rs`)** —
+  `GET /api/statements` (public, published only, `?category=`, paginated),
+  `GET /api/statements/{slug}` (public, example-only), `POST /api/statements`
+  (any authenticated user → draft; category/status force-set server-side),
+  `GET /api/author/statements`, `GET /api/author/statements/{slug}` (owner-only
+  full view: hidden subtasks + evaluator sources + reference solutions),
+  `PUT` (owner-only full update; slug immutable), `DELETE` (draft-only),
+  `POST .../{slug}/publish` (draft → published).
+- **Validation (`apps/api/src/validation.rs`)** — pure functions, unit-tested
+  via integration tests: exactly one example subtask + ≥1 hidden; ≥1..100
+  subtasks; `time_limit_ms >= time_target_ms`; `memory_limit_mb` ≤
+  `HARNESS_MEMORY_MAX_MB` (default 2048, env-configurable); weights > 0;
+  comparison-specific rules (numeric_tolerance requires tolerance > 0;
+  custom_evaluator requires evaluator_source; no stray evaluator fields for
+  built-in comparisons); stdin mode → text I/O only, files mode → files only
+  (`file_diff`/`custom_evaluator`), `both` mode → mixed; file paths are
+  relative, no `..`/abs/backslash, ≤16 files, ≤64 KiB/file, ≤256 KiB total;
+  base64 content must decode; title/MD/slug bounds.
+- **Slug** auto-generated from title (lowercase-digits-hyphens, deduped with
+  `-2`, `-3`…); explicit slug must be unique (409 otherwise) and is immutable
+  after creation.
+- **Public DTOs are built explicitly** — `StatementDetail` carries only the
+  example subtask (input + expected output + requirements); hidden subtasks,
+  evaluator sources, reference solutions never reach the public API (asserted
+  by tests, including response-body scans for hidden content).
+- **`config.rs`** — `HARNESS_MEMORY_MAX_MB` (default 2048).
+- **Frontend** — `/statements` (Curated / User-created tabs, badges, empty
+  states, pagination), `/statements/[slug]` (statement + example subtask with
+  expected output, requirements, author-only edit link, liability disclaimer
+  for user-uploaded), `/statements/new` (authoring form),
+  `/author/statements` (own list, publish/delete draft),
+  `/author/statements/[slug]/edit` (full editor incl. hidden subtasks,
+  publish/delete), `/login` (sign in/register), auth-aware nav.
+- **SvelteKit 3.5 migration** — `$lib` was removed upstream; the app now uses
+  `#lib` (package.json `imports` + tsconfig `paths`).
+- 28 new integration tests (`tests/statements.rs`): create/validation rules,
+  slug rules, pub/publish flow, browse filtering, owner/404 authz rules,
+  hidden-subtask/reference-solution/evaluator-source leak scans.
+- **Bug found & fixed**: `make dev` was broken since Phase 1 (cargo could not
+  pick a default binary across api+migrate+seed). Added explicit
+  `[[bin]] prepass-api` + `default-run`.
+
+**Key files**: `apps/api/src/validation.rs`, `handlers/statements.rs`,
+`models.rs` (statement/subtask DTOs + enums), `config.rs`,
+`tests/statements.rs`, frontend `src/lib/{types,api,auth}.ts`,
+`src/routes/statements/*`, `src/routes/author/statements/*`,
+`src/routes/login/`, `src/lib/components/StatementForm.svelte`
+
+**Verify by**:
+```sh
+cargo test --workspace            # 17 auth + 7 schema + 28 statements + 1 unit
+source .env && cargo run -q -p prepass-api   # then: pnpm --dir apps/web dev
+make check                        # cargo check/test + pnpm check
+```
+
+**Notes / gotchas**
+- The UI authors **stdin/stdout** statements only; files mode works via the
+  API (validated + stored) but has no form yet — deferred deliberately.
+- `reference_solutions` is stored and returned to the author only; the UI
+  collects at most one (the API accepts up to 5) — enough for the Phase 6
+  auto-check; a multi-solution form can land with curation.
+- The frontend has no markdown renderer yet — statement markdown renders as
+  pre-wrapped text; a renderer can land with Phase 5/8.
+- Category and status are force-set by the server on create (`user_uploaded`,
+  `draft`) and are rejected if sent by the client — `curated` is set by
+  curators in Phase 6.
+- `DELETE` is draft-only; published statements cannot be deleted (close an
+  error instead once Phase 6 exists).
+- Not wired to the worker yet — judging starts in Phase 4.
+
 ### Phases 3–8 — Not started
 
 | Phase | One-line scope |
 |---|---|
-| 3 — Statements & subtasks | Statement/subtask CRUD + validation, browse UI (Curated / User-created), no hidden subtask data to frontend |
 | 4 — Judging engine | Redis queue + worker, Docker sandbox, Python/C++/Java pipelines, stdin/stdout + file-based I/O, scoring (output/time/memory), aggregate over hidden subtasks |
 | 5 — Submissions & results | Upload flow, status tracking, results page, rate limiting (15/user/hr default), reference solution behind explicit spoiler prompt |
 | 6 — Curation workflow | Submit-for-curation, auto-check vs reference solutions, curator approve/reject, badges + liability disclaimer |

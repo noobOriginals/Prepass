@@ -1,12 +1,23 @@
-<svelte:head>
-  <title>Prepass</title>
-</svelte:head>
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { goto } from '$app/navigation';
+  import { getToken } from '#lib/auth';
 
-<main>
-  <h1>Prepass</h1>
-  <p>
-    Browse programming tasks, upload a single-file program, and get a score.
-    Authentication and statements land in later phases — see
-    <a href="/about">about</a>.
+  // The landing page is just a doorway to the browse experience.
+  onMount(() => {
+    if (getToken()) {
+      goto('/statements');
+    }
+  });
+</script>
+
+<svelte:head><title>Prepass</title></svelte:head>
+
+<div class="card" style="text-align: center; padding: 60px 24px;">
+  <h1 style="font-size: 2.2rem; margin-bottom: 4px;">Pre<span style="color: var(--accent);">pass</span></h1>
+  <p class="muted" style="max-width: 46ch; margin: 0 auto 20px;">
+    Browse short programming tasks, upload a single-file program,
+    and get a score based on output, time performance, and memory.
   </p>
-</main>
+  <a class="btn" href="/statements">Browse statements</a>
+</div>

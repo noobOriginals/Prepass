@@ -11,6 +11,9 @@ pub struct Config {
     pub api_port: u16,
     pub jwt_secret: String,
     pub jwt_access_ttl_secs: i64,
+    /// Harness-wide memory ceiling in MB. Per-subtask memory limits must stay
+    /// at or below this value (docs/PLAN.md §5).
+    pub harness_memory_max_mb: i64,
 }
 
 impl Config {
@@ -32,6 +35,10 @@ impl Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(900);
+        let harness_memory_max_mb = env::var("HARNESS_MEMORY_MAX_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2048);
 
         Self {
             database_url,
@@ -39,6 +46,7 @@ impl Config {
             api_port,
             jwt_secret,
             jwt_access_ttl_secs,
+            harness_memory_max_mb,
         }
     }
 }

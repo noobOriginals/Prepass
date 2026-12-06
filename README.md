@@ -49,6 +49,13 @@ make dev-web                # SvelteKit dev server (separate terminal)
 
 - API: http://127.0.0.1:8080/health
 - Frontend: http://127.0.0.1:5173
+- Browse statements: http://127.0.0.1:5173/statements (Curated / User-created tabs)
+
+Authoring: sign in (or register) at `/login`, then `/statements/new` to create a
+draft statement (example + ≥1 hidden subtasks) and publish it from
+`/author/statements`. Public responses expose only the example subtask
+(input + expected output + requirements); hidden subtasks, evaluator sources
+and reference solutions never leave the server.
 
 `make help` lists all targets. `make check` runs the quality gates
 (cargo check/test + frontend check). `make test-schema` runs the schema

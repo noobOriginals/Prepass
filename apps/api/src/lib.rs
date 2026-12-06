@@ -10,6 +10,7 @@ pub mod handlers;
 pub mod models;
 pub mod pagination;
 pub mod state;
+pub mod validation;
 
 use axum::routing::{get, post};
 use axum::Router;
@@ -26,6 +27,29 @@ pub fn router(state: AppState) -> Router {
             get(handlers::auth::me).patch(handlers::auth::update_me),
         )
         .route("/api/users", get(handlers::users::list_users))
+        // Statements — public browse + authoring.
+        .route(
+            "/api/statements",
+            get(handlers::statements::list_statements).post(handlers::statements::create_statement),
+        )
+        .route(
+            "/api/statements/{slug}",
+            get(handlers::statements::get_statement),
+        )
+        .route(
+            "/api/author/statements",
+            get(handlers::statements::list_my_statements),
+        )
+        .route(
+            "/api/author/statements/{slug}",
+            get(handlers::statements::get_my_statement)
+                .put(handlers::statements::update_my_statement)
+                .delete(handlers::statements::delete_my_statement),
+        )
+        .route(
+            "/api/author/statements/{slug}/publish",
+            post(handlers::statements::publish_my_statement),
+        )
         .with_state(state)
 }
 
