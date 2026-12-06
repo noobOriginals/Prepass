@@ -77,7 +77,10 @@ fn unique_email() -> String {
 
 #[tokio::test]
 async fn register_returns_token_and_user() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let email = unique_email();
 
     let (status, body) = request(
@@ -107,7 +110,10 @@ async fn register_returns_token_and_user() {
 
 #[tokio::test]
 async fn register_rejects_duplicate_email() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let email = unique_email();
     let body = json!({ "email": email, "password": "password123", "handle": "alice" });
 
@@ -137,7 +143,10 @@ async fn register_rejects_duplicate_email() {
 
 #[tokio::test]
 async fn register_rejects_short_password() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (status, body) = request(
         app(&db),
         Method::POST,
@@ -155,7 +164,10 @@ async fn register_rejects_short_password() {
 
 #[tokio::test]
 async fn register_rejects_invalid_handle() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (status, _) = request(
         app(&db),
         Method::POST,
@@ -174,7 +186,10 @@ async fn register_rejects_invalid_handle() {
 
 #[tokio::test]
 async fn login_returns_token_and_user() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let email = unique_email();
     request(
         app(&db),
@@ -203,7 +218,10 @@ async fn login_returns_token_and_user() {
 
 #[tokio::test]
 async fn login_with_wrong_password_is_unauthorized() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let email = unique_email();
     request(
         app(&db),
@@ -231,7 +249,10 @@ async fn login_with_wrong_password_is_unauthorized() {
 
 #[tokio::test]
 async fn login_with_unknown_email_is_unauthorized() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (status, _) = request(
         app(&db),
         Method::POST,
@@ -250,7 +271,10 @@ async fn login_with_unknown_email_is_unauthorized() {
 
 #[tokio::test]
 async fn me_requires_a_token() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (status, body) = request(app(&db), Method::GET, "/api/me", None, None).await;
 
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -261,7 +285,10 @@ async fn me_requires_a_token() {
 
 #[tokio::test]
 async fn me_with_invalid_token_is_unauthorized() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (status, _) = request(
         app(&db),
         Method::GET,
@@ -278,7 +305,10 @@ async fn me_with_invalid_token_is_unauthorized() {
 
 #[tokio::test]
 async fn me_returns_current_user() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let email = unique_email();
     let (_, registered) = request(
         app(&db),
@@ -304,7 +334,10 @@ async fn me_returns_current_user() {
 
 #[tokio::test]
 async fn update_me_changes_handle() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let email = unique_email();
     let (_, registered) = request(
         app(&db),
@@ -333,7 +366,10 @@ async fn update_me_changes_handle() {
 
 #[tokio::test]
 async fn update_me_requires_current_password() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let email = unique_email();
     let (_, registered) = request(
         app(&db),
@@ -364,7 +400,10 @@ async fn update_me_requires_current_password() {
 
 #[tokio::test]
 async fn list_users_requires_admin_role() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let email = unique_email();
     let (_, registered) = request(
         app(&db),
@@ -386,7 +425,10 @@ async fn list_users_requires_admin_role() {
 
 #[tokio::test]
 async fn list_users_works_for_admin() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let email = unique_email();
     let (_, registered) = request(
         app(&db),
@@ -417,7 +459,10 @@ async fn list_users_works_for_admin() {
 
 #[tokio::test]
 async fn list_users_allows_role_filter() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let email = unique_email();
     let (_, registered) = request(
         app(&db),
@@ -455,7 +500,10 @@ async fn list_users_allows_role_filter() {
 
 #[tokio::test]
 async fn pagination_rejects_invalid_values() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let email = unique_email();
     let (_, registered) = request(
         app(&db),
@@ -488,7 +536,10 @@ async fn pagination_rejects_invalid_values() {
 
 #[tokio::test]
 async fn health_endpoint_is_open() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (status, body) = request(app(&db), Method::GET, "/health", None, None).await;
 
     assert_eq!(status, StatusCode::OK);

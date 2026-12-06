@@ -145,7 +145,10 @@ async fn publish_statement(db: &TestDb, token: &str, slug: &str) -> (StatusCode,
 
 #[tokio::test]
 async fn create_statement_returns_201_with_slug_and_hidden_subtasks_visible_to_author() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
 
     let (status, body) = create_statement(&db, &token, valid_statement_body()).await;
@@ -163,7 +166,10 @@ async fn create_statement_returns_201_with_slug_and_hidden_subtasks_visible_to_a
 
 #[tokio::test]
 async fn create_statement_requires_auth() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (status, _) = request(
         app(&db),
         Method::POST,
@@ -178,7 +184,10 @@ async fn create_statement_requires_auth() {
 
 #[tokio::test]
 async fn create_rejects_memory_above_harness_max() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let mut body = valid_statement_body();
     body["subtasks"][1]["memory_limit_mb"] = json!(2049);
@@ -197,7 +206,10 @@ async fn create_rejects_memory_above_harness_max() {
 
 #[tokio::test]
 async fn create_accepts_memory_at_harness_max() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let mut body = valid_statement_body();
     body["subtasks"][1]["memory_limit_mb"] = json!(2048);
@@ -209,7 +221,10 @@ async fn create_accepts_memory_at_harness_max() {
 
 #[tokio::test]
 async fn create_rejects_missing_example_subtask() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let mut body = valid_statement_body();
     body["subtasks"] = json!([body["subtasks"][1].clone()]); // no example at all
@@ -228,7 +243,10 @@ async fn create_rejects_missing_example_subtask() {
 
 #[tokio::test]
 async fn create_rejects_two_example_subtasks() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let mut body = valid_statement_body();
     body["subtasks"][1]["is_example"] = json!(true);
@@ -240,7 +258,10 @@ async fn create_rejects_two_example_subtasks() {
 
 #[tokio::test]
 async fn create_rejects_statement_without_hidden_subtasks() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let mut body = valid_statement_body();
     body["subtasks"] = json!([body["subtasks"][0].clone()]); // example only
@@ -259,7 +280,10 @@ async fn create_rejects_statement_without_hidden_subtasks() {
 
 #[tokio::test]
 async fn create_rejects_numeric_tolerance_without_tolerance() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let mut body = valid_statement_body();
     body["subtasks"][1]["comparison"] = json!("numeric_tolerance");
@@ -271,7 +295,10 @@ async fn create_rejects_numeric_tolerance_without_tolerance() {
 
 #[tokio::test]
 async fn create_rejects_evaluator_source_for_builtin_comparison() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let mut body = valid_statement_body();
     body["subtasks"][1]["evaluator_source"] = json!("print('x')");
@@ -283,7 +310,10 @@ async fn create_rejects_evaluator_source_for_builtin_comparison() {
 
 #[tokio::test]
 async fn create_rejects_custom_evaluator_without_source() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let mut body = valid_statement_body();
     body["subtasks"][1]["comparison"] = json!("custom_evaluator");
@@ -295,7 +325,10 @@ async fn create_rejects_custom_evaluator_without_source() {
 
 #[tokio::test]
 async fn create_rejects_files_in_stdin_mode() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let mut body = valid_statement_body();
     body["subtasks"][1]["input_files"] = json!([{ "path": "a.txt", "content_b64": "aGVsbG8=" }]);
@@ -307,7 +340,10 @@ async fn create_rejects_files_in_stdin_mode() {
 
 #[tokio::test]
 async fn create_files_mode_rejects_path_traversal() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let body = json!({
         "title": "Files mode",
@@ -343,7 +379,10 @@ async fn create_files_mode_rejects_path_traversal() {
 
 #[tokio::test]
 async fn create_rejects_invalid_base64_file_content() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let body = json!({
         "title": "Files mode",
@@ -379,7 +418,10 @@ async fn create_rejects_invalid_base64_file_content() {
 
 #[tokio::test]
 async fn create_generates_slug_and_dedupes() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
 
     let (s1, b1) = create_statement(&db, &token, valid_statement_body()).await;
@@ -400,7 +442,10 @@ async fn create_generates_slug_and_dedupes() {
 
 #[tokio::test]
 async fn explicit_slug_conflict_returns_409() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let mut body = valid_statement_body();
     body["slug"] = json!("my-first-statement");
@@ -417,7 +462,10 @@ async fn explicit_slug_conflict_returns_409() {
 
 #[tokio::test]
 async fn publish_and_then_public_browse_flow() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
 
     let (_status, created) = create_statement(&db, &token, valid_statement_body()).await;
@@ -462,7 +510,10 @@ async fn publish_and_then_public_browse_flow() {
 
 #[tokio::test]
 async fn public_detail_never_leaks_hidden_subtasks() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
 
     let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
@@ -514,7 +565,10 @@ async fn public_detail_never_leaks_hidden_subtasks() {
 
 #[tokio::test]
 async fn public_detail_never_leaks_evaluator_source_for_custom_evaluator() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let mut body = valid_statement_body();
     body["subtasks"][0]["comparison"] = json!("custom_evaluator");
@@ -549,7 +603,10 @@ async fn public_detail_never_leaks_evaluator_source_for_custom_evaluator() {
 
 #[tokio::test]
 async fn reference_solutions_visible_to_author_only() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let mut body = valid_statement_body();
     body["reference_solutions"] = json!([
@@ -598,7 +655,10 @@ async fn reference_solutions_visible_to_author_only() {
 
 #[tokio::test]
 async fn browse_list_shows_only_published_and_filters_by_category() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
 
     let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
@@ -653,7 +713,10 @@ async fn browse_list_shows_only_published_and_filters_by_category() {
 
 #[tokio::test]
 async fn author_view_is_owner_only_and_returns_hidden_subtasks() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let (other_token, _other_handle) = register_user(&db).await;
 
@@ -689,7 +752,10 @@ async fn author_view_is_owner_only_and_returns_hidden_subtasks() {
 
 #[tokio::test]
 async fn my_statements_list_shows_any_status() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
 
     let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
@@ -726,7 +792,10 @@ async fn my_statements_list_shows_any_status() {
 
 #[tokio::test]
 async fn update_replaces_title_md_and_subtasks() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
 
     let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
@@ -766,7 +835,10 @@ async fn update_replaces_title_md_and_subtasks() {
 
 #[tokio::test]
 async fn update_rejects_immutable_slug_change() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
 
     let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
@@ -790,7 +862,10 @@ async fn update_rejects_immutable_slug_change() {
 
 #[tokio::test]
 async fn update_rejects_memory_above_harness_max() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
 
     let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
@@ -814,7 +889,10 @@ async fn update_rejects_memory_above_harness_max() {
 
 #[tokio::test]
 async fn delete_works_for_draft_and_rejects_published() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
 
     let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
@@ -863,7 +941,10 @@ async fn delete_works_for_draft_and_rejects_published() {
 
 #[tokio::test]
 async fn publish_requires_owner_and_rejects_published_state() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
     let (other_token, _other) = register_user(&db).await;
 
@@ -887,7 +968,10 @@ async fn publish_requires_owner_and_rejects_published_state() {
 
 #[tokio::test]
 async fn create_rejects_unknown_fields_and_missing_subtasks() {
-    let db = TestDb::new().await.unwrap();
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
     let (token, _handle) = register_user(&db).await;
 
     // Unknown field: client cannot set category/status — server forces draft/user_uploaded.
