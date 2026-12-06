@@ -30,7 +30,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 5 — Submissions & results | ✅ Done | `053c282` |
 | 6 — Curation workflow | ✅ Done | `5efe20f` |
 | 7 — Admin & rate limits | ✅ Done | `aeffb04` |
-| 8 — Hardening & deploy | ✅ Done | _(see git log)_ |
+| 8 — Hardening & deploy | ✅ Done | `0ff2576` |
 
 **Next up: done — all phases complete**
 
