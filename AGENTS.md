@@ -117,16 +117,39 @@ read it at session start. It is updated in the same commit as phase completions 
 
 ## 5. Quality gates (run before every phase commit)
 
-- `cargo check` / `cargo test` (API + worker) — no warnings treated as errors
-- Frontend: `pnpm check` (or `npm run check`) + build
-- DB migrations apply cleanly on a fresh database
+Everything is a `make <command>` target — use them, do not mix raw commands.
+The full local gate is `make check` (fmt + clippy + tests + frontend check);
+`make test-judging` additionally runs the Docker-sandbox judging tests.
+
+- `make lint` / `make clippy` / `make fmt` — static gates (fmt + clippy, no warnings allowed)
+- `make test` — full test suite (cargo test --workspace). **Always preceded by
+  `make up`** — the target itself brings Postgres + Redis up and waits for them,
+  so tests that need Postgres have it, locally and in CI (CI calls `make test` too)
+- `make test-judging` — judging-engine integration tests (Docker sandbox; images pulled on demand)
+- `make check` — fmt + clippy + `make test` + frontend check (and `make web-check` for build)
+- Frontend: `make web-check` (svelte-check + build)
+- DB migrations apply cleanly on a fresh database (validated by every test's throwaway DB and `make db-migrate`)
 - No secrets in the repo; `.env` is gitignored
 - No hidden submission/subtask data exposed to the frontend (grep/assert endpoints if in doubt)
 - Lint/format passes (rustfmt, eslint/prettier)
 
+## 5a. Task runner discipline (make is the single entry point)
+
+The repo has **one** canonical way to run everything. Use `make` targets, not the
+raw underlying commands, so local dev, CI and the git hooks stay identical.
+
+- `make dev` / `make dev-web` — run the app (API+worker, then the SvelteKit dev server)
+- `make up` — ensure Postgres + Redis are running and healthy (creates `.env` from `.env.example` if missing); also the first step of `make test` / `make test-judging` / `make check` / `make dev` / `make db-migrate` / `make db-seed`
+- `make test` / `make test-judging` / `make check` / `make build` / `make hooks` — tests, gates, builds
+- `make down` — stop services (data persists in named volumes; `make clean` removes artifacts)
+- Never run `cargo test --workspace`, `cargo clippy`, `pnpm check` etc. directly as the primary entry — call the make target (`make test`, `make lint`, `make web-check`) so the environment (services, `.env`, images) is prepared the same way everywhere.
+
+**When you add a test step** (new suite, new tool, new gate), add a make target for it and wire it into `check`/CI — do not only document a bare command in docs or PROGRESS.md. If you rename or remove a target, update every place that documents it (README, docs/PROGRESS.md, AGENTS.md, CI, hooks).
+
 ## 6. Standing rules for agents
 
-- **Never** mark a phase complete unless its acceptance criteria are verified and gates pass.
+- **Never** mark a phase complete unless its acceptance criteria are verified and gates pass (via `make check`).
+- **Never** bypass a make gate in bulk; `SKIP_PRE_COMMIT=1` / `SKIP_PRE_PUSH=1` exist for emergencies only.
 - **Never** commit half-finished work under a phase commit. Partial progress goes in its own `wip:`-style commit or stays uncommitted.
 - **Never** run untrusted submissions on the API host or outside the sandbox.
 - **Never** expose hidden subtasks, expected outputs, or reference solutions to the frontend by default.

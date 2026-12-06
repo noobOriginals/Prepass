@@ -3,6 +3,14 @@
 The 30-second answer to "what's done, what's next?" for a new session.
 **Read this first** — before scouting code, before starting anything.
 
+> **Tooling note (current):** everything runs through the root `Makefile`
+> (`make help`). `make test` / `make test-judging` / `make check` bring up
+> Postgres + Redis automatically (`make up`, also run by agents via
+> `make dev`) — do not run raw `cargo test` / `cargo clippy` / `pnpm check`
+> commands as the entry point. CI calls the same make targets.
+> Older verify commands in this file referenced bare commands; run the
+> `make` equivalents instead.
+
 **Rules**
 
 - `AGENTS.md` §4 checkboxes are the phase-completion record (committed with the phase).
@@ -340,7 +348,7 @@ prepass-worker --once <submission_id>
 
 **Verify by**:
 ```sh
-cargo test --workspace          # 19 curation + 17 auth + 7 schema + 28 statements + 11 submissions
+make test                       # 19 curation + 17 auth + 7 schema + 28 statements + 11 submissions
 make test-judging               # worker refactor verified against real Docker (12/12)
 # end-to-end: register author+curator → create statement → publish → submit →
 # worker auto-check passes → curator approves → statement shows Curated ✓

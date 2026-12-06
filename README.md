@@ -40,12 +40,16 @@ Prerequisites: Node.js + pnpm, Rust toolchain, Docker (with Compose).
 
 ```sh
 cp .env.example .env        # dev defaults; never commit .env
-make up                     # Postgres + Redis via docker compose
-make db-migrate              # apply SQL migrations
-make db-seed                 # seed the dev admin user
+make up                     # Postgres + Redis via docker compose (waits for health)
+make db-migrate             # apply SQL migrations
+make db-seed                # seed the dev admin user
 make dev                    # API + worker on the host (foreground)
 make dev-web                # SvelteKit dev server (separate terminal)
 ```
+
+Everything is a `make` target — `make test` / `make test-judging` / `make check`
+bring up Postgres + Redis automatically (and create `.env` from `.env.example` on
+first use), so the suites never silently skip for lack of services.
 
 - API: http://127.0.0.1:8080/health
 - Frontend: http://127.0.0.1:5173
@@ -131,7 +135,7 @@ follow docs/PLAN.md §5.
 Testing the engine (requires Postgres + Docker with the pinned images pulled):
 
 ```sh
-make test-judging   # or: PREPASS_RUN_DOCKER_TESTS=1 cargo test -p prepass-worker
+make test-judging   # or: PREPASS_RUN_DOCKER_TESTS=1 cargo test -p prepass-worker (after `make up`)
 ```
 
 Quick manual check:
@@ -146,11 +150,13 @@ statement mode is accepted at authoring time but is rejected by the judge
 (fail-fast, not silently scored) until the semantics are defined — see
 docs/PROGRESS.md.
 
-`make help` lists all targets. `make check` runs the quality gates
-(cargo check/test + frontend check). `make test-schema` runs the schema
-integration tests (needs a running Postgres). `make test-judging` runs the
-judging-engine tests (needs Docker + Postgres). `make hooks` installs git hooks
-that run the gates on commit/push (`SKIP_PRE_COMMIT=1` /
+`make help` lists all targets. `make test` runs the full suite
+(unit + schema + API + curation + judge-integration tests, Postgres via make).
+`make check` runs the full gate (fmt + clippy + `make test` + frontend check).
+`make test-judging` adds the Docker-sandbox scoring tests (images pulled on
+demand). `make test-schema` was folded into `make test` — one target covers the
+whole suite. `make hooks` installs git hooks that run `make lint` + frontend
+check on commit and `make test` + frontend build on push (`SKIP_PRE_COMMIT=1` /
 `SKIP_PRE_PUSH=1` to bypass in an emergency).
 
 ## Development workflow

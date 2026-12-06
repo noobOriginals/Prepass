@@ -5,7 +5,7 @@ if [ "${SKIP_PRE_PUSH:-}" = "1" ]; then
   exit 0
 fi
 set -e
-echo "pre-push: cargo test"
-cargo test --workspace
+echo "pre-push: make test"
+make test
 echo "pre-push: frontend build"
 pnpm --dir apps/web build

@@ -7,6 +7,7 @@ on:
 
 jobs:
   rust:
+    # Static analysis + compilation — no services needed.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -14,14 +15,24 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Format
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Lint (fmt + clippy)
+        run: make lint
+      - name: Check
+        run: cargo check --workspace
+
+  test:
+    # Full unit + integration suite — the Makefile starts Postgres + Redis
+    # via docker compose (same path as local `make test`).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Test
-        run: cargo test --workspace
+        run: make test
 
   web:
+    # Type-check + build the frontend.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,10 +45,19 @@ jobs:
           cache: pnpm
       - name: Install
         run: pnpm install --frozen-lockfile
-      - name: Check
-        run: pnpm --dir apps/web check
-      - name: Build
-        run: pnpm --dir apps/web build
+      - name: Type-check + build
+        run: make web-check
+
+  judging:
+    # Judging-engine tests (Docker sandbox) — the Makefile starts Postgres and
+    # pulls the pinned sandbox images.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Judging-engine integration tests
+        run: make test-judging
 
   compose:
     runs-on: ubuntu-latest
@@ -45,71 +65,3 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate compose file
         run: docker compose config --quiet
-
-  schema:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: prepass
-          POSTGRES_PASSWORD: prepass
-          POSTGRES_DB: prepass
-        ports:
-          - "5432:5432"
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 20
-      redis:
-        image: redis:7-alpine
-        ports:
-          - "6379:6379"
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 20
-    env:
-      DATABASE_URL: postgres://prepass:prepass@localhost:5432/prepass
-      REDIS_URL: redis://localhost:6379
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Migrations apply cleanly on a fresh database
-        run: cargo run -q -p prepass-api --bin migrate
-      - name: Schema integration tests
-        run: cargo test -p prepass-api
-
-  judging:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: prepass
-          POSTGRES_PASSWORD: prepass
-          POSTGRES_DB: prepass
-        ports:
-          - "5432:5432"
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 20
-    env:
-      DATABASE_URL: postgres://prepass:prepass@localhost:5432/prepass
-      PREPASS_RUN_DOCKER_TESTS: "1"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Pull sandbox images
-        run: |
-          docker pull python:3.12-alpine
-          docker pull gcc:14
-          docker pull eclipse-temurin:21-jdk-alpine
-      - name: Judging engine integration tests
-        run: cargo test -p prepass-worker

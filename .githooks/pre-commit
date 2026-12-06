@@ -5,7 +5,7 @@ if [ "${SKIP_PRE_COMMIT:-}" = "1" ]; then
   exit 0
 fi
 set -e
-echo "pre-commit: cargo check"
-cargo check --workspace
+echo "pre-commit: make lint"
+make lint
 echo "pre-commit: frontend check"
 pnpm --dir apps/web check
