@@ -15,7 +15,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | Phase | Status | Commit |
 |---|---|---|
 | 0 — Repository bootstrap & tooling | ✅ Done | `3fc82da` (+ CI fix `37fecfc`) |
-| 1 — Database schema & migrations | Not started | — |
+| 1 — Database schema & migrations | ✅ Done | (this commit) |
 | 2 — Auth & API foundation | Not started | — |
 | 3 — Statements & subtasks (authoring & browse) | Not started | — |
 | 4 — Judging engine | Not started | — |
@@ -24,7 +24,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 7 — Admin & rate limits | Not started | — |
 | 8 — Hardening & deploy | Not started | — |
 
-**Next up: Phase 1 — Database schema & migrations** (no work started yet)
+**Next up: Phase 2 — Auth & API foundation** (no work started yet)
 
 ## Phase details
 
@@ -58,11 +58,48 @@ make hooks                          # run once per clone
 - `make dev-web` (vite dev server) was not smoke-tested by hand; `pnpm check` and `pnpm build` were.
 - Git hooks are per-clone — run `make hooks` after every fresh clone before committing.
 
-### Phase 1 — Database schema & migrations — Not started
+### Phase 1 — Database schema & migrations — ✅ Done
 
 **Scope**: Postgres schema matching PLAN.md §3 via sqlx migrations.
-**Planned**: migrations for `users`, `statements`, `subtasks`, `submissions`, `judge_runs`, `subtask_results`, `curation_requests`, `scores` (cached), `rate_limit_configs`. Constraints: email unique; exactly one `is_example` subtask per statement (hidden=false); `memory_limit_mb` ≤ harness max; example subtask enforced in code. Dev seed script (admin user).
-**Started**: not yet — Phase 0 is the latest committed phase
+**Done**
+- `migrations/0001_init.sql` — enums (user_role, statement_category, curation_status, statement_status,
+  language, io_mode, comparison_type), `set_updated_at()` trigger function, `users`, `statements`,
+  `subtasks`; unique email/handle/slug, `UNIQUE (statement_id, position)`, check constraints
+  (`position >= 0`, `weight > 0`, `time_limit_ms >= time_target_ms`, `memory_limit_mb > 0`,
+  `hidden = NOT is_example`, numeric tolerance requires `tolerance`, input/expected output required)
+- `migrations/0002_judging.sql` — submission_status + subtask_verdict enums; `submissions`
+  (source_file = storage key), `judge_runs`, `subtask_results` (unique per run+subtask),
+  `scores` (cached aggregate per user+statement)
+- `migrations/0003_curation.sql` — curation_decision enum; `curation_requests`; `rate_limit_configs`
+  seeded with `submission_per_user_hour = 15`
+- Tooling: `cargo run -p prepass-api --bin migrate` (applies `migrations/`), `--bin seed`
+  (upserts admin user, argon2id hash; `SEED_ADMIN_EMAIL`/`SEED_ADMIN_PASSWORD` env, insecure
+  defaults + warning); Makefile targets `db-migrate`, `db-seed`, `test-schema`
+- Schema integration tests (`apps/api/tests/schema.rs`, 7 tests): migrations apply cleanly and
+  are idempotent on a throwaway DB; all 9 tables + enum labels exist; updated_at triggers on
+  every mutable table; unique/check constraints reject bad rows; rate limit default = 15 and
+  admin-editable; seed bin creates an argon2id admin. Tests skip (with a warning) when
+  `DATABASE_URL` is unset; CI `schema` job runs them against a postgres:16-alpine service
+- README quickstart updated (db-migrate/db-seed/test-schema)
+
+**Key files**: `migrations/*.sql`, `apps/api/src/bin/migrate.rs`, `apps/api/src/bin/seed.rs`,
+`apps/api/tests/schema.rs`, `.github/workflows/ci.yml` (schema job)
+
+**Verify by**:
+```sh
+make up && make db-migrate && make db-seed   # fresh empty DB
+cargo test -p prepass-api                  # schema tests (needs running Postgres)
+```
+
+**Notes / gotchas**
+- "Exactly one example subtask per statement" and "memory_limit_mb ≤ harness max
+  (`HARNESS_MEMORY_MAX_MB`)" are app-code concerns (Phase 3/4); the DB only enforces the
+  structural constraints above.
+- `hidden` has no default: example subtasks must explicitly pass `hidden = false` (the
+  `hidden = NOT is_example` check makes the invariant explicit at insert time).
+- The seed bin's default handle is `admin`; if another user already owns that handle the
+  upsert fails with a unique-constraint error (dev-only tool, acceptable).
+- Local `.env` was created from `.env.example` during verification (gitignored, not committed).
 
 ### Phases 2–8 — Not started
 

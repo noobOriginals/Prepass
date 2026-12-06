@@ -1,4 +1,4 @@
-.PHONY: help up down logs dev dev-web build check fmt hooks progress clean
+.PHONY: help up down logs dev dev-web build check fmt hooks progress clean db-migrate db-seed test-schema
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -17,6 +17,15 @@ dev: ## Run API + worker (foreground; Ctrl-C stops both)
 
 dev-web: ## Run the SvelteKit frontend dev server
 	pnpm --dir apps/web dev
+
+db-migrate: ## Apply SQL migrations (requires a running Postgres)
+	cargo run -q -p prepass-api --bin migrate
+
+db-seed: ## Seed dev admin user (requires a running Postgres)
+	cargo run -q -p prepass-api --bin seed
+
+test-schema: ## Run schema integration tests (requires a running Postgres)
+	cargo test -p prepass-api
 
 build: ## Build Rust workspace + frontend
 	cargo build --workspace

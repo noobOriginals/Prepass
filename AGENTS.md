@@ -75,7 +75,7 @@ read it at session start. It is updated in the same commit as phase completions 
   - Deliverables: pnpm/npm workspace OR cargo workspace + SvelteKit app, `.env.example`, docker-compose for dev (Postgres, Redis), README skeleton, root `Makefile` or task runner, pre-commit checks.
   - Acceptance: `docker compose up` brings up Postgres + Redis; `make dev` (or equivalent) starts API + worker; frontend builds.
 
-- [ ] **Phase 1 — Database schema & migrations**
+- [x] **Phase 1 — Database schema & migrations**
   - Goal: Postgres schema matching PLAN.md §3.
   - Deliverables: sqlx migrations for `users`, `statements`, `subtasks`, `submissions`, `judge_runs`, `subtask_results`, `curation_requests`, `scores` (cached), `rate_limit_configs`. Constraints: email unique; `subtasks.is_example` exactly one per statement (hidden=false, the visible example); `memory_limit_mb` ≤ harness max; exactly one example subtask enforced in code.
   - Acceptance: migrations run cleanly from empty DB; schema tests / `sqlx migrate run` documented; seed script for dev (admin user).

@@ -45,3 +45,30 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate compose file
         run: docker compose config --quiet
+
+  schema:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: prepass
+          POSTGRES_PASSWORD: prepass
+          POSTGRES_DB: prepass
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgres://prepass:prepass@localhost:5432/prepass
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Migrations apply cleanly on a fresh database
+        run: cargo run -q -p prepass-api --bin migrate
+      - name: Schema integration tests
+        run: cargo test -p prepass-api

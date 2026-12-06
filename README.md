@@ -41,6 +41,8 @@ Prerequisites: Node.js + pnpm, Rust toolchain, Docker (with Compose).
 ```sh
 cp .env.example .env        # dev defaults; never commit .env
 make up                     # Postgres + Redis via docker compose
+make db-migrate              # apply SQL migrations
+make db-seed                 # seed the dev admin user
 make dev                    # API + worker on the host (foreground)
 make dev-web                # SvelteKit dev server (separate terminal)
 ```
@@ -49,9 +51,10 @@ make dev-web                # SvelteKit dev server (separate terminal)
 - Frontend: http://127.0.0.1:5173
 
 `make help` lists all targets. `make check` runs the quality gates
-(cargo check/test + frontend check). `make hooks` installs git hooks that
-run the gates on commit/push (`SKIP_PRE_COMMIT=1` / `SKIP_PRE_PUSH=1` to
-bypass in an emergency).
+(cargo check/test + frontend check). `make test-schema` runs the schema
+integration tests (needs a running Postgres). `make hooks` installs git hooks
+that run the gates on commit/push (`SKIP_PRE_COMMIT=1` /
+`SKIP_PRE_PUSH=1` to bypass in an emergency).
 
 ## Development workflow
 
