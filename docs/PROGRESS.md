@@ -150,7 +150,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - The Phase 0 CI `schema` job runs `cargo test -p prepass-api` against postgres, so the
   17 auth tests now run in CI too (they spin up their own DBs).
 
-### Phases 2–8 — Not started
+### Phases 3–8 — Not started
 
 | Phase | One-line scope |
 |---|---|
