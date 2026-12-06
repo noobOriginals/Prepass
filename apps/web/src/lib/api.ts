@@ -35,23 +35,18 @@ interface RequestOptions {
   token?: string | null;
 }
 
-export async function api<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const token = options.token === undefined ? getToken() : options.token;
-  const headers: Record<string, string> = {};
-  if (options.body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-  }
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
+// Shared request core: headers, error normalization, 401 handling.
+async function request<T>(
+  path: string,
+  init: RequestInit,
+  token: string | null
+): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (token) headers.set('Authorization', `Bearer ${token}`);
 
   let response: Response;
   try {
-    response = await fetch(`/api${path}`, {
-      method: options.method ?? 'GET',
-      headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined
-    });
+    response = await fetch(`/api${path}`, { ...init, headers });
   } catch (e) {
     throw new ApiError(0, 'network_error', `Could not reach the API: ${String(e)}`);
   }
@@ -79,9 +74,46 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
         : typeof parsed === 'string'
           ? parsed
           : response.statusText;
-    throw new ApiError(response.status, 'error', message);
+    const code =
+      parsed && typeof parsed === 'object' && 'error' in parsed
+        ? (parsed as { error?: { code?: string } }).error?.code ?? 'error'
+        : 'error';
+    throw new ApiError(response.status, code, message);
   }
 
   return parsed as T;
+}
+
+interface FormOptions {
+  method?: 'POST' | 'PUT';
+  token?: string | null;
+}
+
+// Multipart form posts (source uploads). The browser sets the multipart
+// boundary itself — do not set Content-Type.
+export async function apiForm<T>(path: string, formData: FormData, options: FormOptions = {}): Promise<T> {
+  const token = options.token === undefined ? getToken() : options.token;
+  return request<T>(
+    path,
+    { method: options.method ?? 'POST', body: formData },
+    token
+  );
+}
+
+export async function api<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const token = options.token === undefined ? getToken() : options.token;
+  const headers: Record<string, string> = {};
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  return request<T>(
+    path,
+    {
+      method: options.method ?? 'GET',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined
+    },
+    token
+  );
 }
 

@@ -421,3 +421,153 @@ pub struct AuthorStatement {
     pub updated_at: DateTime<Utc>,
     pub subtasks: Vec<SubtaskAuthor>,
 }
+
+// ---------------------------------------------------------------- submissions
+
+/// Submission lifecycle states (docs/PLAN.md §3). Written by the API (queued)
+/// and the worker (compiling/running/scored/failed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "submission_status", rename_all = "lowercase")]
+pub enum SubmissionStatus {
+    Queued,
+    Compiling,
+    Running,
+    Scored,
+    Failed,
+}
+
+impl SubmissionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SubmissionStatus::Queued => "queued",
+            SubmissionStatus::Compiling => "compiling",
+            SubmissionStatus::Running => "running",
+            SubmissionStatus::Scored => "scored",
+            SubmissionStatus::Failed => "failed",
+        }
+    }
+
+    /// True when the submission is in a terminal state (not being judged).
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, SubmissionStatus::Scored | SubmissionStatus::Failed)
+    }
+}
+
+impl std::fmt::Display for SubmissionStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Per-subtask verdicts reported by the judge (docs/PLAN.md §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "subtask_verdict", rename_all = "snake_case")]
+pub enum SubtaskVerdict {
+    Correct,
+    WrongAnswer,
+    TimeLimitExceeded,
+    MemoryLimitExceeded,
+    RuntimeError,
+    Crash,
+    CompileError,
+}
+
+impl SubtaskVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SubtaskVerdict::Correct => "correct",
+            SubtaskVerdict::WrongAnswer => "wrong_answer",
+            SubtaskVerdict::TimeLimitExceeded => "time_limit_exceeded",
+            SubtaskVerdict::MemoryLimitExceeded => "memory_limit_exceeded",
+            SubtaskVerdict::RuntimeError => "runtime_error",
+            SubtaskVerdict::Crash => "crash",
+            SubtaskVerdict::CompileError => "compile_error",
+        }
+    }
+}
+
+impl std::fmt::Display for SubtaskVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+// ---------------------------------------------------------------- responses
+
+/// One graded (hidden) subtask's result — user-safe: verdict, measured
+/// time/memory, score components and a non-sensitive diff summary.
+#[derive(Debug, Clone, Serialize)]
+pub struct SubtaskResultDto {
+    pub position: i32,
+    pub verdict: SubtaskVerdict,
+    pub time_ms: Option<i32>,
+    pub memory_kb: Option<i64>,
+    pub output_score: f64,
+    pub time_factor: f64,
+    pub memory_ok: bool,
+    pub score: f64,
+    pub diff_summary: Option<String>,
+}
+
+/// The statement metadata embedded in submission responses — everything
+/// needed to render the results page chrome (never hidden subtask data).
+#[derive(Debug, Clone, Serialize)]
+pub struct SubmissionStatementRef {
+    pub slug: String,
+    pub title: String,
+    pub category: StatementCategory,
+    pub curation_status: CurationStatus,
+    pub status: StatementStatus,
+    pub language: Language,
+    pub io_mode: IoMode,
+    pub author_handle: String,
+}
+
+/// Submission detail — the results page's data source.
+#[derive(Debug, Clone, Serialize)]
+pub struct SubmissionDetail {
+    pub id: Uuid,
+    pub status: SubmissionStatus,
+    pub failure_reason: Option<String>,
+    pub language: Language,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub duration_ms: Option<i64>,
+    pub aggregate_pct: Option<f64>,
+    pub statement: SubmissionStatementRef,
+    pub example: PublicExampleSubtask,
+    pub results: Vec<SubtaskResultDto>,
+}
+
+/// Submission list row — history. Contains no hidden subtask data.
+#[derive(Debug, Clone, Serialize)]
+pub struct SubmissionSummary {
+    pub id: Uuid,
+    pub statement_slug: String,
+    pub statement_title: String,
+    pub category: StatementCategory,
+    pub language: Language,
+    pub status: SubmissionStatus,
+    pub aggregate_pct: Option<f64>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Minimal acknowledgement returned from POST /api/statements/{slug}/submissions.
+#[derive(Debug, Clone, Serialize)]
+pub struct SubmissionCreated {
+    pub id: Uuid,
+    pub statement_slug: String,
+    pub status: SubmissionStatus,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Explicit-prompt reference solution payload (docs/PLAN.md §6). Only ever
+/// returned when the user explicitly asks for it — never in public detail
+/// views.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReferenceSolutionResponse {
+    pub reference_solutions: Vec<ReferenceSolution>,
+}

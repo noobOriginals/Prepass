@@ -9,7 +9,9 @@ pub mod error;
 pub mod handlers;
 pub mod models;
 pub mod pagination;
+pub mod queue;
 pub mod state;
+pub mod storage;
 pub mod validation;
 
 use axum::routing::{get, post};
@@ -27,6 +29,23 @@ pub fn router(state: AppState) -> Router {
             get(handlers::auth::me).patch(handlers::auth::update_me),
         )
         .route("/api/users", get(handlers::users::list_users))
+        // Submissions & results (Phase 5).
+        .route(
+            "/api/statements/{slug}/submissions",
+            post(handlers::submissions::submit_submission),
+        )
+        .route(
+            "/api/statements/{slug}/reference-solution",
+            get(handlers::submissions::get_reference_solution),
+        )
+        .route(
+            "/api/submissions",
+            get(handlers::submissions::list_submissions),
+        )
+        .route(
+            "/api/submissions/{id}",
+            get(handlers::submissions::get_submission_detail),
+        )
         // Statements — public browse + authoring.
         .route(
             "/api/statements",

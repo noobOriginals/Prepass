@@ -33,6 +33,14 @@ fn app(db: &TestDb) -> Router {
         jwt_secret: TEST_SECRET.to_string(),
         jwt_access_ttl_secs: 900,
         harness_memory_max_mb: 2048,
+        // Submission plumbing (Phase 5): no Redis in these tests, local storage.
+        redis_url: String::new(),
+        redis_queue: "prepass:judge".to_string(),
+        storage_dir: std::env::temp_dir()
+            .join(format!("prepass-api-test-{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned(),
+        max_upload_bytes: 262_144,
     };
     let state = AppState::new(db.pool.clone(), config);
     prepass_api::router(state)

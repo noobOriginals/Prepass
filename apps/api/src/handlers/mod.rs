@@ -2,4 +2,5 @@
 
 pub mod auth;
 pub mod statements;
+pub mod submissions;
 pub mod users;

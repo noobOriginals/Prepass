@@ -156,3 +156,82 @@ export interface ApiErrorBody {
     message: string;
   };
 }
+
+// ---------------------------------------------------------------- submissions
+
+export type SubmissionStatus = 'queued' | 'compiling' | 'running' | 'scored' | 'failed';
+
+export type SubtaskVerdict =
+  | 'correct'
+  | 'wrong_answer'
+  | 'time_limit_exceeded'
+  | 'memory_limit_exceeded'
+  | 'runtime_error'
+  | 'crash'
+  | 'compile_error';
+
+/** One graded (hidden) subtask's result — user-safe. */
+export interface SubtaskResultSummary {
+  position: number;
+  verdict: SubtaskVerdict;
+  time_ms: number | null;
+  memory_kb: number | null;
+  output_score: number;
+  time_factor: number;
+  memory_ok: boolean;
+  score: number;
+  diff_summary: string | null;
+}
+
+/** Statement metadata embedded in submission responses (never hidden subtask data). */
+export interface SubmissionStatementRef {
+  slug: string;
+  title: string;
+  category: StatementCategory;
+  curation_status: CurationStatus;
+  status: StatementStatus;
+  language: Language;
+  io_mode: IoMode;
+  author_handle: string;
+}
+
+/** The results page's data source. */
+export interface SubmissionDetail {
+  id: string;
+  status: SubmissionStatus;
+  failure_reason: string | null;
+  language: Language;
+  created_at: string;
+  updated_at: string;
+  duration_ms: number | null;
+  aggregate_pct: number | null;
+  statement: SubmissionStatementRef;
+  example: PublicExampleSubtask;
+  results: SubtaskResultSummary[];
+}
+
+/** Submission list row — history. Never hidden data. */
+export interface SubmissionSummary {
+  id: string;
+  statement_slug: string;
+  statement_title: string;
+  category: StatementCategory;
+  language: Language;
+  status: SubmissionStatus;
+  aggregate_pct: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Minimal acknowledgement from POST /statements/{slug}/submissions. */
+export interface SubmissionCreated {
+  id: string;
+  statement_slug: string;
+  status: SubmissionStatus;
+  created_at: string;
+}
+
+/** Explicit-prompt reference solution payload. Only ever requested on demand. */
+export interface ReferenceSolutionResponse {
+  reference_solutions: ReferenceSolution[];
+}

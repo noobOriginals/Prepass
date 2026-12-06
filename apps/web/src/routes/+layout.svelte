@@ -45,6 +45,7 @@
     <a class="nav-link" class:active={active('/statements') && !active('/statements/new')} href="/statements">Browse</a>
     {#if isAuthed}
       <a class="nav-link" class:active={active('/author')} href="/author/statements">My statements</a>
+      <a class="nav-link" class:active={active('/submissions')} href="/submissions">Submissions</a>
       <a class="nav-link" class:active={active('/statements/new')} href="/statements/new">New statement</a>
       <span class="spacer"></span>
       <span class="handle">{user!.handle}</span>

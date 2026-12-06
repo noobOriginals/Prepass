@@ -95,7 +95,7 @@ read it at session start. It is updated in the same commit as phase completions 
   - Deliverables: Redis queue + worker; Docker sandbox per run (pinned images, `--network none`, cpu/mem/pids limits, read-only rootfs, tmpfs workdir, non-root, seccomp); Python + C++ + Java pipelines; stdin/stdout and file-based I/O; per-subtask execution; scoring — output (exact/numeric/unordered-lines/file-diff/custom evaluator), time curve (≤ target → 1.0; target..limit → linear decay 1.0→0.25; beyond limit → killed → 0.0), memory hard gate (exceed → terminate → 0.0, verdict `memory_limit_exceeded`); aggregate formula over hidden subtasks only (example excluded); verdicts per PLAN.md §5.
   - Acceptance: a trivial Python program scores 100%; time/memory limit cases score 0; stdin and file-based modes both work; custom evaluator returns JSON `{score, reason}`; results persisted.
 
-- [ ] **Phase 5 — Submissions & results**
+- [x] **Phase 5 — Submissions & results**
   - Goal: user upload flow and results page.
   - Deliverables: multipart source upload (rate-limited, 15/user/hour default from `RateLimitConfig`, enforced at submit time), submission status tracking (queued/compiling/running/scored/failed), results page: per-subtask verdict, time, memory, score; aggregate percentage; category badge; submission history; example-subtask preview with expected output; reference solution viewable only via explicit prompt with spoiler warning (never shown by default).
   - Acceptance: upload → judge → results render with correct per-subtask data; aggregate excludes example subtask; rate limit enforced and configurable.

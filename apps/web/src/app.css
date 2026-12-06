@@ -167,3 +167,14 @@ form input[type=checkbox] { width: auto; margin-right: 6px; vertical-align: midd
 .subtasks-note { font-size: 0.8rem; color: var(--muted); margin-top: 20px; }
 
 .pagination { display: flex; gap: 10px; align-items: center; justify-content: center; margin-top: 16px; }
+
+/* Submission results */
+.verdict-correct { background: #e7f4ec; color: #176139; }
+.verdict-wrong_answer, .verdict-compile_error, .verdict-crash, .verdict-runtime_error { background: #fdeaea; color: #b42318; }
+.verdict-time_limit_exceeded, .verdict-memory_limit_exceeded { background: var(--warn-bg); color: var(--warn); }
+
+.results-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+.results-table th, .results-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+.results-table th { font-size: 0.72rem; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+.results-table tr:last-child td { border-bottom: none; }
+.score-big { font-size: 2.6rem; font-weight: 700; line-height: 1; color: var(--accent); }

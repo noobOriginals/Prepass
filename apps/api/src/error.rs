@@ -3,7 +3,8 @@
 //!
 //! Status mapping:
 //!   BadRequest → 400, Unauthorized → 401, Forbidden → 403,
-//!   Conflict → 409, NotFound → 404, Internal → 500.
+//!   Conflict → 409, NotFound → 404, TooManyRequests → 429,
+//!   PayloadTooLarge → 413, ServiceUnavailable → 503, Internal → 500.
 //!
 //! Internal errors never leak their detail to the client: the real cause is
 //! logged server-side and a generic message is returned.
@@ -27,6 +28,16 @@ pub enum ApiError {
     Conflict(String),
     #[error("{0}")]
     NotFound(String),
+    /// Rate-limited (docs/PLAN.md §1 decision 11).
+    #[error("{0}")]
+    TooManyRequests(String),
+    /// The uploaded body exceeds the configured limit.
+    #[error("{0}")]
+    PayloadTooLarge(String),
+    /// A dependency the endpoint needs (e.g. the judging queue) is
+    /// unavailable. The client may retry later.
+    #[error("{0}")]
+    ServiceUnavailable(String),
     /// The stored detail is for logs only; the client sees a generic message.
     #[error("internal server error")]
     Internal(String),
@@ -47,6 +58,9 @@ impl ApiError {
             ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            ApiError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            ApiError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -58,6 +72,9 @@ impl ApiError {
             ApiError::Forbidden(_) => "forbidden",
             ApiError::Conflict(_) => "conflict",
             ApiError::NotFound(_) => "not_found",
+            ApiError::TooManyRequests(_) => "rate_limited",
+            ApiError::PayloadTooLarge(_) => "payload_too_large",
+            ApiError::ServiceUnavailable(_) => "service_unavailable",
             ApiError::Internal(_) => "internal",
         }
     }

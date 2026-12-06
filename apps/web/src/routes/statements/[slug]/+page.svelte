@@ -3,7 +3,7 @@
   import { page } from '$app/state';
   import { api, ApiError, getToken } from '#lib/api';
   import { me } from '#lib/auth';
-  import type { AuthUser, StatementDetail } from '#lib/types';
+  import type { AuthUser, Page, ReferenceSolutionResponse, StatementDetail, SubmissionSummary } from '#lib/types';
 
   let slug = $derived(page.params.slug as string);
   let stmt = $state<StatementDetail | null>(null);
@@ -11,6 +11,15 @@
   let loading = $state(true);
   let notFound = $state(false);
   let error = $state<string | null>(null);
+
+  // Reference solution — explicit spoiler-guarded prompt, never shown by default.
+  let referenceSolution = $state<ReferenceSolutionResponse | null>(null);
+  let referenceError = $state<string | null>(null);
+  let referenceLoading = $state(false);
+  let showReference = $state(false);
+
+  // The viewer's own submissions for this statement (counts only).
+  let mySubmissionCount = $state<number | null>(null);
 
   onMount(async () => {
     loading = true;
@@ -26,12 +35,38 @@
     if (getToken()) {
       try {
         currentUser = await me();
+        const subs = await api<Page<SubmissionSummary>>(`/submissions?statement_slug=${slug}&per_page=1`);
+        mySubmissionCount = subs.total;
       } catch {
         currentUser = null;
+        mySubmissionCount = null;
       }
     }
     loading = false;
   });
+
+  async function confirmAndLoadReference() {
+    if (
+      !confirm(
+        'Spoiler warning: this reveals the reference solution — the expected approach.\n\nShow it anyway?'
+      )
+    ) {
+      return;
+    }
+    if (!stmt) return;
+    referenceLoading = true;
+    referenceError = null;
+    try {
+      referenceSolution = await api<ReferenceSolutionResponse>(
+        `/statements/${stmt.slug}/reference-solution`
+      );
+      showReference = true;
+    } catch (e) {
+      referenceError = e instanceof Error ? e.message : 'Failed to load reference solution';
+    } finally {
+      referenceLoading = false;
+    }
+  }
 
   const isAuthor = $derived(!!currentUser && stmt !== null && currentUser.handle === stmt.author_handle);
 
@@ -124,4 +159,47 @@
       <a href={`/author/statements/${stmt.slug}/edit`}>Edit this statement</a>
     </div>
   {/if}
+
+  {#if currentUser}
+    <div style="display:flex; align-items:center; gap: 12px; margin-top: 12px; flex-wrap: wrap;">
+      <a class="btn" href={`/statements/${stmt.slug}/submit`}>Submit code</a>
+      {#if mySubmissionCount !== null}
+        <a class="muted" href="/submissions?statement_slug={stmt.slug}">Your submissions: {mySubmissionCount}</a>
+      {/if}
+    </div>
+  {:else}
+    <div style="margin-top: 12px;">
+      <a class="btn" href="/login?mode=login">Sign in to submit code</a>
+    </div>
+  {/if}
+
+  <div class="card" style="margin-top: 12px;">
+    <h2>Reference solution</h2>
+    {#if !showReference}
+      <p class="muted" style="margin: 0 0 12px;">
+        The reference solution is never shown by default. If you want to see it, confirm the spoiler warning.
+      </p>
+      {#if referenceError}
+        <div class="error-box" style="margin-bottom: 12px;">{referenceError}</div>
+      {/if}
+      <button class="btn secondary btn-sm" type="button" disabled={referenceLoading} onclick={confirmAndLoadReference}>
+        {referenceLoading ? 'Loading…' : 'Show reference solution'}
+      </button>
+    {:else}
+      <div class="notice" style="border-color: #f0d9a8; background: #fdf6e3; color: #7a5418;">
+        <strong>Spoiler warning.</strong> This is the reference solution — it reveals the expected approach.
+      </div>
+      {#if referenceSolution && referenceSolution.reference_solutions.length > 0}
+        {#each referenceSolution.reference_solutions as sol (sol.source)}
+          <div class="example-input-label">{sol.language.toUpperCase()} reference solution</div>
+          <div class="pre small">{sol.source}</div>
+        {/each}
+      {:else}
+        <p class="muted" style="margin: 0;">No reference solutions were provided for this statement.</p>
+      {/if}
+      <button class="btn ghost btn-sm" type="button" style="margin-top: 12px;" onclick={() => { showReference = false; referenceSolution = null; }}>
+        Hide
+      </button>
+    {/if}
+  </div>
 {/if}

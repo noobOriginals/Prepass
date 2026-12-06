@@ -1,0 +1,550 @@
+//! Submission handlers: upload (rate-limited) + status tracking + results.
+//!
+//! Flow: multipart upload → validate → rate limit → insert submission row →
+//! write source file → enqueue to Redis. The API never judges anything —
+//! it only persists and enqueues; the worker (Phase 4) does the rest.
+//!
+//! Hidden subtask data never leaves the server: results responses carry only
+//! the per-subtask verdicts/times/memory/scores and non-sensitive diff
+//! summaries, never hidden inputs or expected outputs.
+
+use axum::{
+    extract::{Multipart, Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::Value;
+use sqlx::types::Json as SqlxJson;
+use uuid::Uuid;
+
+use crate::auth::AuthUser;
+use crate::error::ApiError;
+use crate::models::{
+    ComparisonType, CurationStatus, FileEntry, IoMode, Language, PublicExampleSubtask,
+    ReferenceSolution, ReferenceSolutionResponse, StatementCategory, StatementStatus,
+    SubmissionCreated, SubmissionDetail, SubmissionStatementRef, SubmissionStatus,
+    SubmissionSummary, SubtaskResultDto, SubtaskVerdict,
+};
+use crate::pagination::{Page, Pagination};
+use crate::queue;
+use crate::state::AppState;
+use crate::storage;
+
+// ---------------------------------------------------------------- queries
+
+const STATEMENT_REF_SELECT: &str = "
+    SELECT s.id, s.slug, s.title, s.category, s.curation_status, s.status, s.language, s.io_mode,
+           u.handle AS author_handle
+    FROM statements s
+    JOIN users u ON u.id = s.author_id
+";
+
+#[derive(sqlx::FromRow)]
+struct StatementMetaRow {
+    id: Uuid,
+    slug: String,
+    title: String,
+    category: StatementCategory,
+    curation_status: CurationStatus,
+    status: StatementStatus,
+    language: Language,
+    io_mode: IoMode,
+    author_handle: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct ExampleSubtaskRow {
+    io_mode: Option<IoMode>,
+    input_text: Option<String>,
+    input_files: Option<SqlxJson<Vec<FileEntry>>>,
+    expected_output: Option<String>,
+    expected_files: Option<SqlxJson<Vec<FileEntry>>>,
+    time_target_ms: i32,
+    time_limit_ms: i32,
+    memory_limit_mb: i32,
+    comparison: ComparisonType,
+    tolerance: Option<f64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct SubmissionRow {
+    id: Uuid,
+    statement_id: Uuid,
+    language: Language,
+    status: SubmissionStatus,
+    failure_reason: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(sqlx::FromRow)]
+struct SubtaskResultRow {
+    position: i32,
+    verdict: SubtaskVerdict,
+    time_ms: Option<i32>,
+    memory_kb: Option<i64>,
+    output_score: f64,
+    time_factor: f64,
+    memory_ok: bool,
+    score: f64,
+    diff_summary: Option<String>,
+}
+
+const RESULT_SELECT: &str = "
+    SELECT st.position, r.verdict, r.time_ms, r.memory_kb, r.output_score, r.time_factor,
+           r.memory_ok, r.score, r.diff_summary
+    FROM subtask_results r
+    JOIN subtasks st ON st.id = r.subtask_id
+";
+
+// ---------------------------------------------------------------- helpers
+
+async fn load_published_statement(
+    state: &AppState,
+    slug: &str,
+) -> Result<StatementMetaRow, ApiError> {
+    sqlx::query_as::<_, StatementMetaRow>(&format!(
+        "{STATEMENT_REF_SELECT} WHERE s.slug = $1 AND s.status = 'published'"
+    ))
+    .bind(slug)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::NotFound("statement not found".to_string()))
+}
+
+fn statement_ref(row: &StatementMetaRow) -> SubmissionStatementRef {
+    SubmissionStatementRef {
+        slug: row.slug.clone(),
+        title: row.title.clone(),
+        category: row.category,
+        curation_status: row.curation_status,
+        status: row.status,
+        language: row.language,
+        io_mode: row.io_mode,
+        author_handle: row.author_handle.clone(),
+    }
+}
+
+async fn load_example_preview(
+    state: &AppState,
+    statement_id: Uuid,
+    statement_io_mode: IoMode,
+) -> Result<PublicExampleSubtask, ApiError> {
+    let row = sqlx::query_as::<_, ExampleSubtaskRow>(
+        "SELECT io_mode, input_text, input_files, expected_output, expected_files,
+                time_target_ms, time_limit_ms, memory_limit_mb, comparison, tolerance
+         FROM subtasks WHERE statement_id = $1 AND is_example = true",
+    )
+    .bind(statement_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::Internal("statement is missing its example subtask".to_string()))?;
+
+    // The example's own io_mode override wins over the statement's (same rule
+    // as the public statement detail).
+    Ok(PublicExampleSubtask {
+        io_mode: row.io_mode.unwrap_or(statement_io_mode),
+        input_text: row.input_text,
+        input_files: row.input_files.map(|j| j.0),
+        expected_output: row.expected_output,
+        expected_files: row.expected_files.map(|j| j.0),
+        time_target_ms: row.time_target_ms,
+        time_limit_ms: row.time_limit_ms,
+        memory_limit_mb: row.memory_limit_mb,
+        comparison: row.comparison,
+        tolerance: row.tolerance,
+    })
+}
+
+/// Default rate limit when the config row is missing (mirrors the seeded
+/// value in migrations/0003). Logged, never silent.
+const DEFAULT_SUBMISSION_RATE_LIMIT: i64 = 15;
+
+/// Read the configured per-user-hour submission limit (docs/PLAN.md §1
+/// decision 11). The row is seeded at migration time; a missing row falls
+/// back to the documented default.
+async fn rate_limit_value(state: &AppState) -> Result<i64, ApiError> {
+    let row = sqlx::query_as::<_, (i32,)>(
+        "SELECT value FROM rate_limit_configs WHERE key = 'submission_per_user_hour'",
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+    match row {
+        Some((value,)) => Ok(value as i64),
+        None => {
+            tracing::warn!(
+                "missing rate_limit_configs row; falling back to default {DEFAULT_SUBMISSION_RATE_LIMIT}"
+            );
+            Ok(DEFAULT_SUBMISSION_RATE_LIMIT)
+        }
+    }
+}
+
+/// Reject the caller with 429 when the hourly budget is exhausted. Checked
+/// before any expensive work — and before the submission row is created.
+async fn enforce_rate_limit(state: &AppState, user_id: Uuid) -> Result<i64, ApiError> {
+    let limit = rate_limit_value(state).await?;
+    let used = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM submissions WHERE user_id = $1 AND created_at >= now() - interval '1 hour'",
+    )
+    .bind(user_id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+    if used >= limit {
+        return Err(ApiError::TooManyRequests(format!(
+            "rate limit exceeded — {used} of {limit} submissions per hour used; try again later"
+        )));
+    }
+    Ok(limit)
+}
+
+// ---------------------------------------------------------------- handlers
+
+/// POST /api/statements/{slug}/submissions — multipart upload.
+///
+/// The body carries a single form field `file` (the source file). The source
+/// is stored locally and the submission is queued for judging; the API never
+/// compiles or runs it.
+pub async fn submit_submission(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<SubmissionCreated>), ApiError> {
+    let caller = AuthUser::from_headers(&state, &headers).await?;
+    let statement = load_published_statement(&state, &slug).await?;
+
+    // ---- parse + validate the multipart body ----
+    let mut filename: Option<String> = None;
+    let mut bytes: Option<Vec<u8>> = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("could not parse multipart body: {e}")))?
+    {
+        if field.name() != Some("file") {
+            continue;
+        }
+        filename = field.file_name().map(|n| n.to_string());
+        bytes = Some(
+            field
+                .bytes()
+                .await
+                .map_err(|e| ApiError::BadRequest(format!("could not read upload: {e}")))?
+                .to_vec(),
+        );
+    }
+
+    let Some(filename) = filename else {
+        return Err(ApiError::BadRequest(
+            "missing required form field `file`".to_string(),
+        ));
+    };
+    let Some(bytes) = bytes else {
+        return Err(ApiError::BadRequest(
+            "missing required form field `file`".to_string(),
+        ));
+    };
+    if bytes.is_empty() {
+        return Err(ApiError::BadRequest("uploaded file is empty".to_string()));
+    }
+    if bytes.len() as i64 > state.config.max_upload_bytes {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "uploaded file is too large — limit is {} bytes",
+            state.config.max_upload_bytes
+        )));
+    }
+
+    // The source must match the statement language so judging stages it under
+    // the right filename.
+    let ext = extension_of(&filename);
+    let expected = storage::extension_for(statement.language);
+    if ext != expected {
+        return Err(ApiError::BadRequest(format!(
+            "file extension .{ext} does not match the statement language (.{expected})"
+        )));
+    }
+
+    // ---- rate limit (before any expensive work or row creation) ----
+    enforce_rate_limit(&state, caller.id()).await?;
+
+    // ---- persist the submission ----
+    let id = Uuid::new_v4();
+    let key = storage::storage_key(id, statement.language);
+    let created_at: DateTime<Utc> = sqlx::query_scalar(
+        "INSERT INTO submissions (id, statement_id, user_id, language, source_file, status)
+         VALUES ($1, $2, $3, $4, $5, 'queued')
+         RETURNING created_at",
+    )
+    .bind(id)
+    .bind(statement.id)
+    .bind(caller.id())
+    .bind(statement.language)
+    .bind(&key)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    if let Err(e) = storage::write_source_file(&state.config.storage_dir, &key, &bytes).await {
+        // Never leave a submission row pointing at a file that does not exist.
+        let _ = sqlx::query("DELETE FROM submissions WHERE id = $1")
+            .bind(id)
+            .execute(&state.pool)
+            .await;
+        return Err(ApiError::Internal(format!(
+            "could not store source file: {e}"
+        )));
+    }
+
+    // ---- enqueue ----
+    if let Err(e) =
+        queue::enqueue_submission(&state.config.redis_url, &state.config.redis_queue, id).await
+    {
+        // The submission cannot be judged; make that visible instead of
+        // leaving it stuck in 'queued' forever.
+        let reason = "judging queue unavailable — please retry".to_string();
+        let _ = sqlx::query(
+            "UPDATE submissions SET status = 'failed', failure_reason = $1 WHERE id = $2",
+        )
+        .bind(&reason)
+        .bind(id)
+        .execute(&state.pool)
+        .await;
+        return Err(e);
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(SubmissionCreated {
+            id,
+            statement_slug: statement.slug.clone(),
+            status: SubmissionStatus::Queued,
+            created_at,
+        }),
+    ))
+}
+
+/// GET /api/submissions — the caller's own submissions (newest first).
+/// Optional `statement_slug` filter for the "your submissions" view on the
+/// statement page.
+pub async fn list_submissions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Page<SubmissionSummary>>, ApiError> {
+    let caller = AuthUser::from_headers(&state, &headers).await?;
+    let pagination = Pagination::new(query.page, query.per_page)?;
+
+    // Optional statement filter: the `$5` placeholder exists only when the
+    // filter is present, and exactly one extra bind is added to match.
+    let has_filter = query.statement_slug.is_some();
+    let items_sql = format!(
+        "SELECT s.id, st.slug AS statement_slug, st.title AS statement_title, st.category,
+                s.language, s.status, s.created_at, s.updated_at,
+                (SELECT j.aggregate_score FROM judge_runs j
+                 WHERE j.submission_id = s.id
+                 ORDER BY j.created_at DESC LIMIT 1) AS aggregate_pct
+         FROM submissions s
+         JOIN statements st ON st.id = s.statement_id
+         WHERE s.user_id = $1{filter}
+         ORDER BY s.created_at DESC, s.id DESC
+         LIMIT $2 OFFSET $3",
+        filter = if has_filter { " AND st.slug = $4" } else { "" },
+    );
+    let mut items_query = sqlx::query_as::<_, SubmissionSummaryRow>(&items_sql);
+    items_query = items_query
+        .bind(caller.id())
+        .bind(pagination.limit())
+        .bind(pagination.offset());
+    if let Some(slug) = &query.statement_slug {
+        items_query = items_query.bind(slug);
+    }
+    let items = items_query
+        .fetch_all(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+
+    let total_sql = format!(
+        "SELECT COUNT(*) FROM submissions s
+         JOIN statements st ON st.id = s.statement_id
+         WHERE s.user_id = $1{filter}",
+        filter = if has_filter { " AND st.slug = $2" } else { "" },
+    );
+    let mut total_query = sqlx::query_scalar::<_, i64>(&total_sql);
+    total_query = total_query.bind(caller.id());
+    if let Some(slug) = &query.statement_slug {
+        total_query = total_query.bind(slug);
+    }
+    let total = total_query
+        .fetch_one(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(Page {
+        items: items.iter().map(summary_dto).collect(),
+        page: pagination.page,
+        per_page: pagination.per_page,
+        total,
+    }))
+}
+
+/// GET /api/submissions/{id} — the owner's submission detail (results page).
+/// Non-owners get 404 (existence is not leaked).
+pub async fn get_submission_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<SubmissionDetail>, ApiError> {
+    let caller = AuthUser::from_headers(&state, &headers).await?;
+
+    let row = sqlx::query_as::<_, SubmissionRow>(
+        "SELECT id, statement_id, language, status, failure_reason,
+                created_at, updated_at
+         FROM submissions WHERE id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(caller.id())
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::NotFound("submission not found".to_string()))?;
+
+    let statement =
+        sqlx::query_as::<_, StatementMetaRow>(&format!("{STATEMENT_REF_SELECT} WHERE s.id = $1"))
+            .bind(row.statement_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(ApiError::internal)?;
+
+    // Example preview — public statement content, shown in the results chrome.
+    let example = load_example_preview(&state, row.statement_id, statement.io_mode).await?;
+
+    // Per-subtask results (graded hidden subtasks only — the worker never
+    // writes results for the example).
+    let results = sqlx::query_as::<_, SubtaskResultRow>(&format!(
+        "{RESULT_SELECT} WHERE r.judge_run_id IN (
+            SELECT id FROM judge_runs WHERE submission_id = $1 ORDER BY created_at DESC LIMIT 1
+        ) ORDER BY st.position ASC"
+    ))
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let (aggregate, duration) = sqlx::query_as::<_, (Option<f64>, Option<i64>)>(
+        "SELECT aggregate_score, duration_ms FROM judge_runs
+         WHERE submission_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?
+    .unwrap_or((None, None));
+
+    Ok(Json(SubmissionDetail {
+        id: row.id,
+        status: row.status,
+        failure_reason: row.failure_reason,
+        language: row.language,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        duration_ms: duration,
+        aggregate_pct: aggregate,
+        example,
+        statement: statement_ref(&statement),
+        results: results.into_iter().map(SubtaskResultDto::from).collect(),
+    }))
+}
+
+/// GET /api/statements/{slug}/reference-solution — the reference solutions for
+/// a published statement. PUBLIC, but only ever returned when the user asks
+/// explicitly — the frontend shows it behind a spoiler-warning prompt and
+/// never renders it by default.
+pub async fn get_reference_solution(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> Result<Json<ReferenceSolutionResponse>, ApiError> {
+    let row = sqlx::query_as::<_, (Value,)>(
+        "SELECT reference_solutions FROM statements WHERE slug = $1 AND status = 'published'",
+    )
+    .bind(&slug)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::NotFound("statement not found".to_string()))?;
+
+    let solutions: Vec<ReferenceSolution> =
+        serde_json::from_value(row.0).map_err(ApiError::internal)?;
+    Ok(Json(ReferenceSolutionResponse {
+        reference_solutions: solutions,
+    }))
+}
+
+// ---------------------------------------------------------------- internal
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    pub statement_slug: Option<String>,
+    #[serde(default)]
+    pub page: Option<i64>,
+    #[serde(default)]
+    pub per_page: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct SubmissionSummaryRow {
+    id: Uuid,
+    statement_slug: String,
+    statement_title: String,
+    category: StatementCategory,
+    language: Language,
+    status: SubmissionStatus,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    aggregate_pct: Option<f64>,
+}
+
+fn summary_dto(row: &SubmissionSummaryRow) -> SubmissionSummary {
+    SubmissionSummary {
+        id: row.id,
+        statement_slug: row.statement_slug.clone(),
+        statement_title: row.statement_title.clone(),
+        category: row.category,
+        language: row.language,
+        status: row.status,
+        aggregate_pct: row.aggregate_pct,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn extension_of(filename: &str) -> String {
+    let name = filename.trim();
+    let Some(dot) = name.rfind('.') else {
+        return String::new();
+    };
+    name[dot + 1..].to_ascii_lowercase()
+}
+
+impl From<SubtaskResultRow> for SubtaskResultDto {
+    fn from(row: SubtaskResultRow) -> Self {
+        SubtaskResultDto {
+            position: row.position,
+            verdict: row.verdict,
+            time_ms: row.time_ms,
+            memory_kb: row.memory_kb,
+            output_score: row.output_score,
+            time_factor: row.time_factor,
+            memory_ok: row.memory_ok,
+            score: row.score,
+            diff_summary: row.diff_summary,
+        }
+    }
+}

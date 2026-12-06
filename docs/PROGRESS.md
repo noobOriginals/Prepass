@@ -19,12 +19,12 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 2 — Auth & API foundation | ✅ Done | `2d9486c` |
 | 3 — Statements & subtasks (authoring & browse) | ✅ Done | `29dd3a6` |
 | 4 — Judging engine | ✅ Done | `65d359d` |
-| 5 — Submissions & results | Not started | — |
+| 5 — Submissions & results | ✅ Done | `TBD` |
 | 6 — Curation workflow | Not started | — |
 | 7 — Admin & rate limits | Not started | — |
 | 8 — Hardening & deploy | Not started | — |
 
-**Next up: Phase 5 — Submissions & results** (not started)
+**Next up: Phase 6 — Curation workflow** (not started)
 
 ## Phase details
 
@@ -311,9 +311,8 @@ prepass-worker --once <submission_id>
 - **Java** staging treats the public class name as the file name — a
   non-public-class source falls back to `solution.java` and fails javac /
   class-name resolution with a readable error.
-- No enqueue path exists from the API yet — Phase 5 adds `POST
-  /api/statements/{slug}/submissions` pushing the job. The engine is tested
-  via `process_submission` directly.
+- The API now enqueues submission jobs (`POST /api/statements/{slug}/submissions`);
+  the worker consumption loop is unchanged.
 - Docker backend quirks: OrbStack rejects `--security-opt seccomp=default`
   (dropped, daemon default remains); `docker cp` does not serve tmpfs mounts
   on macOS (host bind mount used instead); `docker stats` reports 0B (peak
@@ -323,11 +322,92 @@ prepass-worker --once <submission_id>
   item — note that digest pinning must be per-architecture on multi-arch
   manifests.
 
+### Phase 5 — Submissions & results — ✅ Done
+
+**Scope**: user upload flow, status tracking, results page, rate limiting
+(15/user/hr default), reference solution behind explicit spoiler prompt.
+
+**Done**
+- **API** (`apps/api/src/handlers/submissions.rs`, `storage.rs`, `queue.rs`):
+  - `POST /api/statements/{slug}/submissions` — multipart upload (field
+    `file`). Validates: published statement (404 otherwise), extension vs
+    statement language (400), size ≤ `MAX_UPLOAD_BYTES` (413, default 256 KiB),
+    non-empty file. Then: rate limit → insert submission → write source file
+    → LPUSH to `prepass:judge` (FIFO against the worker's BRPOP).
+  - **Rate limit** checked before any expensive work — reads the
+    `submission_per_user_hour` row from `rate_limit_configs` (default 15),
+    counts the caller's submissions in the last hour. Exceeded → 429
+    (`code: rate_limited`). Submissions older than the window are ignored.
+  - **Enqueue failure** → submission marked `failed` with
+    `failure_reason` ("judging queue unavailable") and the API returns 503 —
+    never a silently-stuck `queued`.
+  - `GET /api/submissions` — own history, newest first, paginated
+    (`?statement_slug=`, `?page=`, `?per_page=`), aggregate from the latest
+    judge run.
+  - `GET /api/submissions/{id}` — owner-only (404 otherwise): status,
+    failure reason, duration, aggregate %, example preview, per-subtask
+    results (verdict/time/memory/score/diff_summary).
+  - `GET /api/statements/{slug}/reference-solution` — published-only,
+    public, explicit-prompt only (the frontend never renders it by default).
+- **Local storage** (`storage.rs`) — source files written under
+  `STORAGE_DIR` at `submissions/<id>/source.<ext>`; key validated as strictly
+  relative (no traversal, no absolute paths) before any filesystem op;
+  atomic write-then-rename. The worker reads the same `STORAGE_DIR`.
+- **Status tracking** — `queued → compiling → running → scored` (or
+  `failed`). Migration `0004` adds `submissions.failure_reason`.
+- **Error types** — `TooManyRequests` (429), `PayloadTooLarge` (413),
+  `ServiceUnavailable` (503) added to `ApiError`.
+- **Frontend** — `/statements/{slug}/submit` (file picker, language-matched
+  extension check, 256 KiB client-side cap, rate-limit-aware error display),
+  `/submissions/{id}` (results page: aggregate %, per-subtask table with
+  verdict badges, example preview, reference-solution spoiler prompt,
+  auto-refresh every 2s while queued/compiling/running), `/submissions`
+  (history with pagination + per-statement filter link), Submit-code button +
+  reference-solution card + "your submissions" link on the statement page,
+  Submissions nav link, results page auto-stops polling in a terminal state.
+- **CI** — `schema` job now provisions a Redis service and runs the
+  API tests that enqueue real jobs.
+
+**Key files**: `apps/api/src/handlers/submissions.rs`, `storage.rs`,
+`queue.rs`, `migrations/0004_submissions_failure_reason.sql`,
+`tests/submissions.rs` (11 tests), frontend
+`src/routes/submissions/[id]/+page.svelte`, `src/routes/statements/[slug]/submit/+page.svelte`,
+`src/routes/submissions/+page.svelte`, `src/lib/api.ts` (`apiForm`)
+
+**Verify by**:
+```sh
+cargo test -p prepass-api     # 64 tests incl. 11 submission tests
+pnpm --dir apps/web check     # svelte-check clean
+pnpm --dir apps/web build
+# end-to-end: make dev → submit a .py from a published statement →
+# results page flips to scored with per-subtask data
+```
+
+**Notes / gotchas**
+- **Postgres was down when the first test run happened** — it reported
+  green with every test silently skipping (TestDb returns None). The real
+  failures were caught by (a) the running API + migrations + Docker and
+  (b) the second test run. If a green test run looks suspiciously fast,
+  verify with `--nocapture` that tests aren't skipping.
+- **`resolve_key` bug**: a relative `STORAGE_DIR` (`./var/sources`) always
+  failed the in-root check because the relative resolved path was compared
+  against a canonicalized absolute root — every upload 500'd. The test
+  harness used absolute temp paths (passing), so the happy path looked
+  clean while the dev path broke. Tests now cover both.
+- **`rate_limit_configs.value` is `int4`** — binding it as `i64` failed
+  with "mismatched types"; the handler now reads it as `i32`. Caught by the
+  500s in the real dev flow, not by tests (first runs skipped).
+- The `both` io_mode is still rejected by the judge at runtime (Phase 4
+  note) — Phase 5 surfaces it on the results page as a per-subtask verdict
+  with the "not supported" diff_summary.
+- Upload size cap (256 KiB) is enforced by the multipart extractor's 2MB
+  default body limit and then by the handler — the handler is the one that
+  produces the clear 413 message.
+
 ### Remaining phases — Not started
 
 | Phase | One-line scope |
 |---|---|
-| 5 — Submissions & results | Upload flow, status tracking, results page, rate limiting (15/user/hr default), reference solution behind explicit spoiler prompt |
 | 6 — Curation workflow | Submit-for-curation, auto-check vs reference solutions, curator approve/reject, badges + liability disclaimer |
 | 7 — Admin & rate limits | Admin UI/API: manage curators, view jobs/submissions, edit RateLimitConfig with audit trail |
 | 8 — Hardening & deploy | Production Dockerfiles, compose profile, env-based config, health checks, security review pass, fresh-VM deploy doc |

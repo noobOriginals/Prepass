@@ -57,6 +57,31 @@ draft statement (example + ≥1 hidden subtasks) and publish it from
 (input + expected output + requirements); hidden subtasks, evaluator sources
 and reference solutions never leave the server.
 
+## Submissions & results
+
+Submit a single source file from a published statement
+(`/statements/<slug>/submit`). The API validates the upload (language
+extension, size — default cap 256 KiB), enforces the per-user-hour rate limit
+(`submission_per_user_hour`, default 15, admin-configurable), stores the
+source, queues a judging job and returns a submission id. The worker then
+compiles and scores the submission in the sandbox, updating
+`queued → compiling → running → scored` (or `failed`, with a reason).
+
+- Results page: `/submissions/<id>` — aggregate percentage, per-subtask
+  verdict/time/memory/score, example preview (excluded from the aggregate),
+  and the reference solution behind an explicit spoiler-warning prompt (never shown by
+  default). Polls while the submission is in progress.
+- History page: `/submissions` — your own submissions, newest first.
+
+Key API endpoints:
+
+| Endpoint | Description |
+|---|---|
+| `POST /api/statements/{slug}/submissions` | Multipart upload (`file` field); rate-limited |
+| `GET /api/submissions` | Own history (`?statement_slug=`, `?page=`, `?per_page=`) |
+| `GET /api/submissions/{id}` | Own submission detail + per-subtask results |
+| `GET /api/statements/{slug}/reference-solution` | Reference solutions — published statements only, always explicit-prompt |
+
 ## Judging
 
 `prepass-worker` consumes judging jobs from the Redis list (`prepass:judge`)

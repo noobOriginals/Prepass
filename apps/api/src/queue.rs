@@ -1,0 +1,33 @@
+//! Redis judging queue (docs/PLAN.md §4).
+//!
+//! The API pushes `{"submission_id": "<uuid>"}` onto the queue list; the
+//! worker BRPOPs from the right end, so LPUSH (head) keeps the queue FIFO.
+//! A failed enqueue means the submission could not enter judging — the caller
+//! is expected to mark the submission failed with a reason instead of
+//! pretending it is queued.
+
+use redis::AsyncCommands;
+use uuid::Uuid;
+
+use crate::error::ApiError;
+
+/// Push a judging job onto the queue. Errors are surfaced as 503 so the
+/// submission is not left dangling in `queued`.
+pub async fn enqueue_submission(
+    redis_url: &str,
+    queue: &str,
+    submission_id: Uuid,
+) -> Result<(), ApiError> {
+    let client = redis::Client::open(redis_url)
+        .map_err(|e| ApiError::ServiceUnavailable(format!("judging queue unavailable: {e}")))?;
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|e| ApiError::ServiceUnavailable(format!("judging queue unavailable: {e}")))?;
+
+    let payload = serde_json::json!({ "submission_id": submission_id.to_string() }).to_string();
+    conn.lpush::<_, _, ()>(queue, payload)
+        .await
+        .map_err(|e| ApiError::ServiceUnavailable(format!("could not enqueue submission: {e}")))?;
+    Ok(())
+}
