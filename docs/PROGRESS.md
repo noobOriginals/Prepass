@@ -29,7 +29,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 4 — Judging engine | ✅ Done | `65d359d` |
 | 5 — Submissions & results | ✅ Done | `053c282` |
 | 6 — Curation workflow | ✅ Done | `5efe20f` |
-| 7 — Admin & rate limits | ✅ Done | (this commit) |
+| 7 — Admin & rate limits | ✅ Done | `aeffb04` |
 | 8 — Hardening & deploy | Not started | — |
 
 **Next up: Phase 8 — Hardening & deploy**
