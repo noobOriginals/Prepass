@@ -225,7 +225,7 @@ make check                        # cargo check/test + pnpm check
   error instead once Phase 6 exists).
 - Not wired to the worker yet — judging starts in Phase 4.
 
-### Phases 3–8 — Not started
+### Remaining phases — Not started
 
 | Phase | One-line scope |
 |---|---|
