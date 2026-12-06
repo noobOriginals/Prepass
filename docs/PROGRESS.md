@@ -17,7 +17,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 0 — Repository bootstrap & tooling | ✅ Done | `3fc82da` (+ CI fix `37fecfc`) |
 | 1 — Database schema & migrations | ✅ Done | `69919ec` |
 | 2 — Auth & API foundation | ✅ Done | `2d9486c` |
-| 3 — Statements & subtasks (authoring & browse) | ✅ Done | `<commit-hash-pending>` |
+| 3 — Statements & subtasks (authoring & browse) | ✅ Done | `29dd3a6` |
 | 4 — Judging engine | Not started | — |
 | 5 — Submissions & results | Not started | — |
 | 6 — Curation workflow | Not started | — |
