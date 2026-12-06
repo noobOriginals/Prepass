@@ -80,7 +80,7 @@ read it at session start. It is updated in the same commit as phase completions 
   - Deliverables: sqlx migrations for `users`, `statements`, `subtasks`, `submissions`, `judge_runs`, `subtask_results`, `curation_requests`, `scores` (cached), `rate_limit_configs`. Constraints: email unique; `subtasks.is_example` exactly one per statement (hidden=false, the visible example); `memory_limit_mb` ≤ harness max; exactly one example subtask enforced in code.
   - Acceptance: migrations run cleanly from empty DB; schema tests / `sqlx migrate run` documented; seed script for dev (admin user).
 
-- [ ] **Phase 2 — Auth & API foundation**
+- [x] **Phase 2 — Auth & API foundation**
   - Goal: working email/password auth, roles, API skeleton.
   - Deliverables: Argon2id password hashing, JWT issuance/validation, `users` CRUD (signup/login/me), role check (user/author/curator/moderator/admin), error types, config loading, health endpoint, pagination helpers.
   - Acceptance: register/login/me flows with tests; unauthorized access returns 401; role-gated routes return 403.

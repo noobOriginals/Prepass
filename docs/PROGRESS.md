@@ -16,7 +16,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 |---|---|---|
 | 0 — Repository bootstrap & tooling | ✅ Done | `3fc82da` (+ CI fix `37fecfc`) |
 | 1 — Database schema & migrations | ✅ Done | `69919ec` |
-| 2 — Auth & API foundation | Not started | — |
+| 2 — Auth & API foundation | ✅ Done | `<commit-hash-pending>` |
 | 3 — Statements & subtasks (authoring & browse) | Not started | — |
 | 4 — Judging engine | Not started | — |
 | 5 — Submissions & results | Not started | — |
@@ -24,7 +24,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 7 — Admin & rate limits | Not started | — |
 | 8 — Hardening & deploy | Not started | — |
 
-**Next up: Phase 2 — Auth & API foundation** (no work started yet)
+**Next up: Phase 3 — Statements & subtasks (authoring & browse)** (not started)
 
 ## Phase details
 
@@ -101,11 +101,59 @@ cargo test -p prepass-api                  # schema tests (needs running Postgre
   upsert fails with a unique-constraint error (dev-only tool, acceptable).
 - Local `.env` was created from `.env.example` during verification (gitignored, not committed).
 
+### Phase 2 — Auth & API foundation — ✅ Done
+
+**Scope**: working email/password auth, roles, API skeleton.
+**Done**
+- `prepass-api` restructured into a lib (`src/lib.rs` + modules) + thin binary;
+  `router()` is shared between the binary and integration tests.
+- `config.rs` — env-based config (`DATABASE_URL` required, `API_HOST/PORT`,
+  `JWT_SECRET` required, `JWT_ACCESS_TTL_SECS` default 900); no secrets in code.
+- `error.rs` — `ApiError` → `{"error": {"code", "message"}}`; 400/401/403/409/404/500;
+  internal details logged, never sent to the client.
+- `auth/` — Argon2id (OWASP params, PHC format, verify without leaking
+  which inputs are well-formed); HS256 JWT issuance + validation (`sub` = user id,
+  roles re-read from the DB on every request, so role changes take effect next request).
+- `handlers/auth.rs` — `POST /api/auth/register` (201, 409 on duplicate, password ≥ 8),
+  `POST /api/auth/login` (constant-ish, no email existence oracle), `GET /api/me`,
+  `PATCH /api/me` (handle change; password change requires current password).
+- `handlers/users.rs` — `GET /api/users` (admin-only, paginated + role filter, never
+  leaks `password_hash`).
+- `pagination.rs` — `?page` / `?per_page` (default 20, max 100, 400 on violation),
+  `Page<T>` envelope `{items, page, per_page, total}`.
+- `state.rs` (AppState: pool + config) and `/health` retained.
+- Integration tests (`tests/auth.rs`, 17 tests): register/login/me flows,
+  duplicate-conflict, invalid input rejection, 401 without/with bad token,
+  role-gated 403/200, handle/password update rules, pagination validation,
+  public `/health`. `tests/common/mod.rs` — isolated throwaway DB per test
+  (retries + fresh names under parallel load). 17/17 green, plus 7 schema tests.
+- `seed` bin now reuses the lib's `hash_password` (single Argon2id implementation).
+
+**Key files**: `apps/api/src/lib.rs`, `auth/mod.rs`, `auth/jwt.rs`,
+`auth/password.rs`, `handlers/auth.rs`, `handlers/users.rs`, `models.rs`,
+`error.rs`, `config.rs`, `pagination.rs`, `state.rs`, `tests/auth.rs`,
+`tests/common/mod.rs`
+
+**Verify by**:
+```sh
+cargo test --workspace            # unit + auth + schema tests (needs Postgres)
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+**Notes / gotchas**
+- Bug found & fixed during development: `decode_token` was called with
+  swapped `(secret, token)` arguments — every authenticated request 401'd.
+  Caught by the integration tests; the unit round-trip test alone did not catch it.
+- `ListUsersQuery`/`Pagination` validate page/per_page strictly (400) rather than clamping.
+- `/api/me` `PATCH` requires `current_password` + `new_password` to change the password;
+  changing the handle needs nothing.
+- The Phase 0 CI `schema` job runs `cargo test -p prepass-api` against postgres, so the
+  17 auth tests now run in CI too (they spin up their own DBs).
+
 ### Phases 2–8 — Not started
 
 | Phase | One-line scope |
 |---|---|
-| 2 — Auth & API foundation | Argon2id + JWT, users CRUD, roles, error types, config loading, health endpoint, pagination helpers |
 | 3 — Statements & subtasks | Statement/subtask CRUD + validation, browse UI (Curated / User-created), no hidden subtask data to frontend |
 | 4 — Judging engine | Redis queue + worker, Docker sandbox, Python/C++/Java pipelines, stdin/stdout + file-based I/O, scoring (output/time/memory), aggregate over hidden subtasks |
 | 5 — Submissions & results | Upload flow, status tracking, results page, rate limiting (15/user/hr default), reference solution behind explicit spoiler prompt |

@@ -1,0 +1,81 @@
+//! Shared API error type: every handler returns `Result<_, ApiError>` and the
+//! wire format is always `{"error": {"code": ..., "message": ...}}`.
+//!
+//! Status mapping:
+//!   BadRequest → 400, Unauthorized → 401, Forbidden → 403,
+//!   Conflict → 409, NotFound → 404, Internal → 500.
+//!
+//! Internal errors never leak their detail to the client: the real cause is
+//! logged server-side and a generic message is returned.
+
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    Unauthorized(String),
+    #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    NotFound(String),
+    /// The stored detail is for logs only; the client sees a generic message.
+    #[error("internal server error")]
+    Internal(String),
+}
+
+impl ApiError {
+    /// Build an Internal error from any displayable value. The detail is
+    /// logged; the client only ever sees "internal server error".
+    pub fn internal(err: impl std::fmt::Display) -> Self {
+        tracing::error!(err = %err, "internal API error");
+        ApiError::Internal(err.to_string())
+    }
+
+    fn status(&self) -> StatusCode {
+        match self {
+            ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            ApiError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
+            ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    fn code(&self) -> &'static str {
+        match self {
+            ApiError::BadRequest(_) => "bad_request",
+            ApiError::Unauthorized(_) => "unauthorized",
+            ApiError::Forbidden(_) => "forbidden",
+            ApiError::Conflict(_) => "conflict",
+            ApiError::NotFound(_) => "not_found",
+            ApiError::Internal(_) => "internal",
+        }
+    }
+
+    /// Client-safe message. Internal variants hide their detail.
+    fn message(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = json!({
+            "error": {
+                "code": self.code(),
+                "message": self.message(),
+            }
+        });
+        (self.status(), Json(body)).into_response()
+    }
+}

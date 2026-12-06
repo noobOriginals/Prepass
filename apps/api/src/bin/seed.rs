@@ -9,17 +9,6 @@
 
 use uuid::Uuid;
 
-fn hash_password(password: &str) -> String {
-    use argon2::password_hash::{PasswordHasher, SaltString};
-    use argon2::Argon2;
-
-    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
-    Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .expect("argon2id hashing failed")
-        .to_string()
-}
-
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
@@ -35,7 +24,8 @@ async fn main() {
         eprintln!("warning: using default seed credentials ({email} / admin) — dev only");
     }
 
-    let password_hash = hash_password(&password);
+    let password_hash =
+        prepass_api::auth::password::hash_password(&password).expect("argon2id hashing failed");
 
     let pool = sqlx::PgPool::connect(&database_url)
         .await
