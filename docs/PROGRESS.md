@@ -19,7 +19,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 2 — Auth & API foundation | ✅ Done | `2d9486c` |
 | 3 — Statements & subtasks (authoring & browse) | ✅ Done | `29dd3a6` |
 | 4 — Judging engine | ✅ Done | `65d359d` |
-| 5 — Submissions & results | ✅ Done | `TBD` |
+| 5 — Submissions & results | ✅ Done | `053c282` |
 | 6 — Curation workflow | Not started | — |
 | 7 — Admin & rate limits | Not started | — |
 | 8 — Hardening & deploy | Not started | — |
