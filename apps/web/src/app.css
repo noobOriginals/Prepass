@@ -80,6 +80,9 @@ a:hover { text-decoration: underline; }
 .badge.user_uploaded { background: var(--warn-bg); color: var(--warn); }
 .badge.status { background: #eeece6; color: var(--muted); }
 .badge.status.published { background: #e7f4ec; color: #176139; }
+.badge.pending { background: #e8f0fd; color: #1845a0; }
+.badge.rejected { background: #fdeceb; color: #8f231b; }
+.badge.approved { background: #e7f4ec; color: #176139; }
 
 .card {
   background: var(--surface);
@@ -178,3 +181,12 @@ form input[type=checkbox] { width: auto; margin-right: 6px; vertical-align: midd
 .results-table th { font-size: 0.72rem; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
 .results-table tr:last-child td { border-bottom: none; }
 .score-big { font-size: 2.6rem; font-weight: 700; line-height: 1; color: var(--accent); }
+
+.hidden-subtask {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin: 0 0 12px;
+  background: #fbfcf9;
+}
+.hidden-subtask:last-child { margin-bottom: 0; }

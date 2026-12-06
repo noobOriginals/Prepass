@@ -1,0 +1,963 @@
+//! Curation workflow integration tests (Phase 6).
+//!
+//! Exercises the submit-for-curation flow, the auto-check recording hooks,
+//! and the curator approve/reject pipeline end to end. The auto-check itself
+//! runs in the worker (Docker) and is covered by the worker's own tests;
+//! these tests cover the API contract: visibility rules, one-pending-per-
+//! statement, approve flips the statement to Curated, rejection requires a
+//! note, and the submit path rolls back when the queue is unavailable.
+
+use axum::{
+    body::Body,
+    http::{header, Method, Request, StatusCode},
+    Router,
+};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+mod common;
+use common::TestDb;
+
+use prepass_api::config::Config;
+use prepass_api::state::AppState;
+
+const TEST_SECRET: &str = "test-secret-key-for-only-this-test";
+
+fn app(db: &TestDb, redis_url: &str) -> Router {
+    let config = Config {
+        database_url: db.url.clone(),
+        api_host: "127.0.0.1".to_string(),
+        api_port: 0,
+        jwt_secret: TEST_SECRET.to_string(),
+        jwt_access_ttl_secs: 900,
+        harness_memory_max_mb: 2048,
+        redis_url: redis_url.to_string(),
+        // A dedicated test queue — never the real dev queue (prepass:judge),
+        // which would clog the shared dev broker with test jobs.
+        redis_queue: "prepass:judge:test".to_string(),
+        storage_dir: std::env::temp_dir()
+            .join(format!("prepass-curation-test-{}", Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned(),
+        max_upload_bytes: 262_144,
+    };
+    let state = AppState::new(db.pool.clone(), config);
+    prepass_api::router(state)
+}
+
+fn app_no_redis(db: &TestDb) -> Router {
+    app(db, "")
+}
+
+async fn request(
+    app: Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = match body {
+        Some(body) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()))
+    };
+    (status, value)
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn unique_email() -> String {
+    format!("user-{}@example.com", Uuid::new_v4())
+}
+
+fn unique_handle() -> String {
+    format!("user{}", &Uuid::new_v4().simple().to_string()[..12])
+}
+
+/// Register a fresh user and return (token, handle).
+async fn register_user(db: &TestDb) -> (String, String) {
+    let handle = unique_handle();
+    let (status, body) = request(
+        app_no_redis(db),
+        Method::POST,
+        "/api/auth/register",
+        Some(json!({ "email": unique_email(), "password": "password123", "handle": handle })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "register failed: {body}");
+    (body["token"].as_str().unwrap().to_string(), handle)
+}
+
+/// Register a user and promote them to curator (direct SQL — the role
+/// endpoint is Phase 7).
+async fn register_curator(db: &TestDb) -> (String, String) {
+    let (token, handle) = register_user(db).await;
+    sqlx::query("UPDATE users SET role = 'curator' WHERE handle = $1")
+        .bind(&handle)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    (token, handle)
+}
+
+/// A minimal valid stdin-mode statement body with one example + one hidden
+/// subtask and one Python reference solution.
+fn statement_body() -> Value {
+    json!({
+        "title": "Add two numbers",
+        "statement_md": "Read two integers and print their sum.",
+        "language": "python",
+        "io_mode": "stdin",
+        "reference_solutions": [
+            { "language": "python", "source": "a, b = map(int, input().split())\nprint(a + b)\n" }
+        ],
+        "subtasks": [
+            {
+                "is_example": true,
+                "input_text": "1 2\n",
+                "expected_output": "3\n",
+                "time_target_ms": 100,
+                "time_limit_ms": 500,
+                "memory_limit_mb": 256,
+                "comparison": "exact"
+            },
+            {
+                "is_example": false,
+                "input_text": "5 7\n",
+                "expected_output": "12\n",
+                "time_target_ms": 100,
+                "time_limit_ms": 500,
+                "memory_limit_mb": 256,
+                "comparison": "exact"
+            }
+        ]
+    })
+}
+
+/// Create + publish a statement; returns (slug, statement row id).
+async fn create_published_statement(db: &TestDb, token: &str) -> (String, Uuid) {
+    let (status, body) = request(
+        app_no_redis(db),
+        Method::POST,
+        "/api/statements",
+        Some(statement_body()),
+        Some(token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create failed: {body}");
+    let slug = body["slug"].as_str().unwrap().to_string();
+
+    let (status, _) = request(
+        app_no_redis(db),
+        Method::POST,
+        &format!("/api/author/statements/{slug}/publish"),
+        None,
+        Some(token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "publish failed");
+
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM statements WHERE slug = $1")
+        .bind(&slug)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+
+    (slug, id)
+}
+
+/// Insert a pending curation request directly (bypassing the queue, which
+/// is the worker's job) and return its id.
+async fn insert_pending_request(
+    db: &TestDb,
+    statement_id: Uuid,
+    submitter_id: Uuid,
+    passed: Option<bool>,
+) -> Uuid {
+    sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO curation_requests (statement_id, submitter_id, decision, reference_solution_passed) \
+         VALUES ($1, $2, 'pending', $3) RETURNING id",
+    )
+    .bind(statement_id)
+    .bind(submitter_id)
+    .bind(passed)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+async fn set_pending(db: &TestDb, statement_id: Uuid) {
+    sqlx::query("UPDATE statements SET curation_status = 'pending' WHERE id = $1")
+        .bind(statement_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+/// Submitter user id for a statement.
+async fn submitter_id(db: &TestDb, statement_id: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT author_id FROM statements WHERE id = $1")
+        .bind(statement_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+}
+
+// ---------------------------------------------------------------- submit
+
+#[tokio::test]
+async fn submit_requires_auth() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (status, _) = request(
+        app_no_redis(&db),
+        Method::POST,
+        "/api/author/statements/does-not-exist/curation-requests",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn submit_forbidden_for_non_owner() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _) = register_user(&db).await;
+    let (slug, _id) = create_published_statement(&db, &token).await;
+
+    let (other_token, _other) = register_user(&db).await;
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/author/statements/{slug}/curation-requests"),
+        None,
+        Some(&other_token),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "non-owners get 404 (existence not leaked)"
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn submit_404_for_unknown_statement() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _) = register_user(&db).await;
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        "/api/author/statements/nope/curation-requests",
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn submit_rejects_draft_statement() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _) = register_user(&db).await;
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        "/api/statements",
+        Some(statement_body()),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let slug = body["slug"].as_str().unwrap();
+
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/author/statements/{slug}/curation-requests"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "expected draft rejection");
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn submit_rejects_when_no_reference_solutions() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _) = register_user(&db).await;
+    let mut body = statement_body();
+    body["reference_solutions"] = json!([]);
+    request(
+        app_no_redis(&db),
+        Method::POST,
+        "/api/statements",
+        Some(body),
+        Some(&token),
+    )
+    .await;
+    let slug: String =
+        sqlx::query_scalar("SELECT slug FROM statements ORDER BY created_at DESC LIMIT 1")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+
+    request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/author/statements/{slug}/publish"),
+        None,
+        Some(&token),
+    )
+    .await;
+
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/author/statements/{slug}/curation-requests"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "expected missing-reference-solutions rejection"
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn submit_rejects_language_mismatched_reference_solution() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _) = register_user(&db).await;
+    let mut body = statement_body();
+    body["reference_solutions"] = json!([
+        { "language": "cpp", "source": "int main() {}\n" }
+    ]);
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        "/api/statements",
+        Some(body),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let slug = body["slug"].as_str().unwrap().to_string();
+    request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/author/statements/{slug}/publish"),
+        None,
+        Some(&token),
+    )
+    .await;
+
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/author/statements/{slug}/curation-requests"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "expected language-mismatch rejection"
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn submit_rolls_back_when_queue_unavailable() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _) = register_user(&db).await;
+    let (slug, id) = create_published_statement(&db, &token).await;
+
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/author/statements/{slug}/curation-requests"),
+        None,
+        Some(&token),
+    )
+    .await;
+    // Redis is unavailable in this test — the handler must roll back and 503.
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // No dangling request row; statement is back in None (none).
+    let request_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM curation_requests WHERE statement_id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(request_count, 0);
+
+    let status: (String,) =
+        sqlx::query_as("SELECT curation_status::text FROM statements WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(status.0, "none");
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn submit_happy_path_enqueues_pending_request() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let Some(redis_url) = std::env::var("REDIS_URL").ok().filter(|s| !s.is_empty()) else {
+        eprintln!("skipping: REDIS_URL is not set");
+        return;
+    };
+
+    let (token, _) = register_user(&db).await;
+    let (slug, id) = create_published_statement(&db, &token).await;
+
+    // Start from a clean dedicated queue.
+    let client = redis::Client::open(redis_url.clone()).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    {
+        use redis::AsyncCommands;
+        let _: () = conn.del("prepass:judge:test").await.unwrap();
+    }
+
+    let (status, body) = request(
+        app(&db, &redis_url),
+        Method::POST,
+        &format!("/api/author/statements/{slug}/curation-requests"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    assert_eq!(body["decision"], "pending");
+    let submitter: Uuid = sqlx::query_scalar("SELECT author_id FROM statements WHERE id = $1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(body["submitter_id"], submitter.to_string());
+
+    let status: (String,) =
+        sqlx::query_as("SELECT curation_status::text FROM statements WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(status.0, "pending");
+
+    // The job landed on the queue with the right shape.
+    let payloads: Vec<String> = {
+        use redis::AsyncCommands;
+        conn.lrange("prepass:judge:test", 0, -1).await.unwrap()
+    };
+    let matches: Vec<&String> = payloads
+        .iter()
+        .filter(|p| p.contains(&body["id"].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected the curation-check job on the queue: {payloads:?}"
+    );
+    assert!(matches[0].contains("curation_request_id"));
+
+    // Re-submitting while pending conflicts.
+    let (status, _body) = request(
+        app(&db, &redis_url),
+        Method::POST,
+        &format!("/api/author/statements/{slug}/curation-requests"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Clean the dedicated test queue so it cannot pile up.
+    {
+        use redis::AsyncCommands;
+        let _: () = conn.del("prepass:judge:test").await.unwrap();
+    }
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn submit_409_when_one_pending_request_exists() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _) = register_user(&db).await;
+    let (slug, id) = create_published_statement(&db, &token).await;
+
+    let submitter = submitter_id(&db, id).await;
+    insert_pending_request(&db, id, submitter, Some(true)).await;
+    set_pending(&db, id).await;
+
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/author/statements/{slug}/curation-requests"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn author_list_requires_owner_and_lists_own_requests() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _) = register_user(&db).await;
+    let (slug, id) = create_published_statement(&db, &token).await;
+    let submitter = submitter_id(&db, id).await;
+    let request_id = insert_pending_request(&db, id, submitter, Some(true)).await;
+
+    // Own list — sees the request.
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        &format!("/api/author/statements/{slug}/curation-requests"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = body.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], request_id.to_string());
+    assert_eq!(items[0]["decision"], "pending");
+
+    // Another user cannot see the list (existence not leaked).
+    let (other_token, _) = register_user(&db).await;
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        &format!("/api/author/statements/{slug}/curation-requests"),
+        None,
+        Some(&other_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    db.cleanup().await;
+}
+
+// ---------------------------------------------------------------- list/detail
+
+#[tokio::test]
+async fn curator_list_requires_curator_role() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _) = register_user(&db).await; // plain user
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        "/api/curation/requests",
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn curator_list_filters_pending_by_default() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (author_token, _) = register_user(&db).await;
+    let (slug, id) = create_published_statement(&db, &author_token).await;
+    let submitter = submitter_id(&db, id).await;
+    let pending_id = insert_pending_request(&db, id, submitter, Some(true)).await;
+
+    let (curator_token, _) = register_curator(&db).await;
+
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        "/api/curation/requests",
+        None,
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["items"][0]["id"], pending_id.to_string());
+    assert_eq!(body["items"][0]["statement_slug"], slug);
+
+    // ?decision=all returns everything.
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        "/api/curation/requests?decision=all",
+        None,
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 1);
+
+    // Pending filter hides decided requests.
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        "/api/curation/requests?decision=approved",
+        None,
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 0);
+
+    // Bad filter → 400.
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        "/api/curation/requests?decision=bogus",
+        None,
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn curation_detail_visibility() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (author_token, _) = register_user(&db).await;
+    let (_slug, id) = create_published_statement(&db, &author_token).await;
+    let submitter = submitter_id(&db, id).await;
+    let request_id = insert_pending_request(&db, id, submitter, Some(true)).await;
+
+    // Owner sees the detail (and the hidden subtasks in it — the owner owns them).
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        &format!("/api/curation/requests/{request_id}"),
+        None,
+        Some(&author_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["statement"]["subtasks"][1]["input_text"], "5 7\n");
+
+    // A stranger gets a 404 (existence is not leaked).
+    let (stranger_token, _) = register_user(&db).await;
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        &format!("/api/curation/requests/{request_id}"),
+        None,
+        Some(&stranger_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A curator sees the detail (hidden subtasks for review — allowed).
+    let (curator_token, _) = register_curator(&db).await;
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        &format!("/api/curation/requests/{request_id}"),
+        None,
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["statement"]["subtasks"][1]["input_text"], "5 7\n");
+
+    db.cleanup().await;
+}
+
+// ---------------------------------------------------------------- approve
+
+#[tokio::test]
+async fn approve_forbidden_for_non_curator() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (author_token, _) = register_user(&db).await;
+    let (_slug, id) = create_published_statement(&db, &author_token).await;
+    let submitter = submitter_id(&db, id).await;
+    let request_id = insert_pending_request(&db, id, submitter, Some(true)).await;
+    set_pending(&db, id).await;
+
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/curation/requests/{request_id}/approve"),
+        Some(json!({ "note": "looks good" })),
+        Some(&author_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn approve_happy_path_flips_statement_to_curated() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (author_token, _) = register_user(&db).await;
+    let (_slug, id) = create_published_statement(&db, &author_token).await;
+    let submitter = submitter_id(&db, id).await;
+    let request_id = insert_pending_request(&db, id, submitter, Some(true)).await;
+    set_pending(&db, id).await;
+
+    let (curator_token, _) = register_curator(&db).await;
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/curation/requests/{request_id}/approve"),
+        Some(json!({ "note": "well-formed and fair" })),
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["request"]["decision"], "approved");
+    assert_eq!(body["request"]["note"], "well-formed and fair");
+
+    let (category, curation_status, _author_id, author_was_same): (String, String, Uuid, bool) =
+        sqlx::query_as("SELECT category::text, curation_status::text, author_id, author_id = $2 FROM statements WHERE id = $1")
+            .bind(id)
+            .bind(submitter)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(category, "curated");
+    assert_eq!(curation_status, "approved");
+    assert!(author_was_same, "author must remain the original uploader");
+
+    // The curation detail now exposes the curated statement as curated.
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        &format!("/api/curation/requests/{request_id}"),
+        None,
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["statement"]["category"], "curated");
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn approve_409_when_auto_check_did_not_pass() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (author_token, _) = register_user(&db).await;
+    let (_slug, id) = create_published_statement(&db, &author_token).await;
+    let submitter = submitter_id(&db, id).await;
+    // pending but auto-check failed (or hasn't run)
+    let request_id = insert_pending_request(&db, id, submitter, Some(false)).await;
+    set_pending(&db, id).await;
+
+    let (curator_token, _) = register_curator(&db).await;
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/curation/requests/{request_id}/approve"),
+        Some(json!({ "note": null })),
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn approve_409_when_not_pending() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (author_token, _) = register_user(&db).await;
+    let (_slug, id) = create_published_statement(&db, &author_token).await;
+    let submitter = submitter_id(&db, id).await;
+    let request_id = insert_pending_request(&db, id, submitter, Some(true)).await;
+    set_pending(&db, id).await;
+
+    // Flip to rejected directly, then try to approve → 409.
+    sqlx::query(
+        "UPDATE curation_requests SET decision = 'rejected', decided_at = now() WHERE id = $1",
+    )
+    .bind(request_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let (curator_token, _) = register_curator(&db).await;
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/curation/requests/{request_id}/approve"),
+        Some(json!({ "note": "late" })),
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    db.cleanup().await;
+}
+
+// ---------------------------------------------------------------- reject
+
+#[tokio::test]
+async fn reject_requires_note() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (author_token, _) = register_user(&db).await;
+    let (_slug, id) = create_published_statement(&db, &author_token).await;
+    let submitter = submitter_id(&db, id).await;
+    let request_id = insert_pending_request(&db, id, submitter, Some(true)).await;
+    set_pending(&db, id).await;
+
+    let (curator_token, _) = register_curator(&db).await;
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/curation/requests/{request_id}/reject"),
+        Some(json!({ "note": "" })),
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn reject_happy_path_returns_to_author_with_feedback() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (author_token, _) = register_user(&db).await;
+    let (_slug, id) = create_published_statement(&db, &author_token).await;
+    let submitter = submitter_id(&db, id).await;
+    let request_id = insert_pending_request(&db, id, submitter, Some(true)).await;
+    set_pending(&db, id).await;
+
+    let (curator_token, _) = register_curator(&db).await;
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::POST,
+        &format!("/api/curation/requests/{request_id}/reject"),
+        Some(json!({ "note": "hidden subtask 3 is too easy — tighten it up" })),
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["request"]["decision"], "rejected");
+    assert_eq!(
+        body["request"]["note"],
+        "hidden subtask 3 is too easy — tighten it up"
+    );
+
+    let (category, curation_status): (String, String) = sqlx::query_as(
+        "SELECT category::text, curation_status::text FROM statements WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        category, "user_uploaded",
+        "rejected statements stay user-uploaded"
+    );
+    assert_eq!(curation_status, "rejected");
+
+    // The author sees the rejection note via the author list.
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        &format!(
+            "/api/author/statements/{}/curation-requests",
+            body["statement"]["slug"].as_str().unwrap()
+        ),
+        None,
+        Some(&author_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["decision"], "rejected");
+    assert_eq!(
+        body[0]["note"],
+        "hidden subtask 3 is too easy — tighten it up"
+    );
+
+    db.cleanup().await;
+}

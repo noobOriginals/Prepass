@@ -571,3 +571,73 @@ pub struct SubmissionCreated {
 pub struct ReferenceSolutionResponse {
     pub reference_solutions: Vec<ReferenceSolution>,
 }
+// ---------------------------------------------------------------- curation
+
+/// Curation request decision (migrations/0003_curation.sql).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "curation_decision", rename_all = "lowercase")]
+pub enum CurationDecision {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+impl CurationDecision {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CurationDecision::Pending => "pending",
+            CurationDecision::Approved => "approved",
+            CurationDecision::Rejected => "rejected",
+        }
+    }
+}
+
+impl std::fmt::Display for CurationDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Body for approve/reject requests. The `note` is required for rejects
+/// (it is the curator's feedback to the author) and optional for approves.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurationDecisionRequest {
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// A curation request as returned by the API — never embedded in the public
+/// statement view. Contains the auto-check outcome and (after review) the
+/// reviewer.
+#[derive(Debug, Clone, Serialize)]
+pub struct CurationRequest {
+    pub id: Uuid,
+    pub statement_id: Uuid,
+    pub statement_slug: String,
+    pub statement_title: String,
+    pub submitter_id: Uuid,
+    pub submitter_handle: String,
+    pub reviewer_id: Option<Uuid>,
+    pub reviewer_handle: Option<String>,
+    pub decision: CurationDecision,
+    /// Auto-check failure detail (rejection by the system) or the
+    /// reviewer's note — never shown on public surfaces.
+    pub note: Option<String>,
+    pub decided_at: Option<DateTime<Utc>>,
+    /// Auto-check result: did the reference solution(s) pass all subtasks?
+    /// NULL until the auto-check has run.
+    pub reference_solution_passed: Option<bool>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// The reviewer's full view of a request: the pending statement (text,
+/// scorer, example, hidden subtasks) plus the request itself. Authorized to
+/// curators/admins and the statement's owner only.
+#[derive(Debug, Clone, Serialize)]
+pub struct CurationRequestDetail {
+    pub request: CurationRequest,
+    pub statement: AuthorStatement,
+}

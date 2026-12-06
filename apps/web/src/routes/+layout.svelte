@@ -46,6 +46,9 @@
     {#if isAuthed}
       <a class="nav-link" class:active={active('/author')} href="/author/statements">My statements</a>
       <a class="nav-link" class:active={active('/submissions')} href="/submissions">Submissions</a>
+      {#if user && (user.role === 'curator' || user.role === 'admin')}
+        <a class="nav-link" class:active={active('/curation')} href="/curation">Review</a>
+      {/if}
       <a class="nav-link" class:active={active('/statements/new')} href="/statements/new">New statement</a>
       <span class="spacer"></span>
       <span class="handle">{user!.handle}</span>

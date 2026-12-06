@@ -58,6 +58,9 @@
   function formatDate(iso: string): string {
     return new Date(iso).toLocaleDateString();
   }
+
+  const curationLabel = (status: string): string =>
+    status === 'pending' ? 'Pending review' : status === 'approved' ? 'Curated' : status === 'rejected' ? 'Rejected' : '';
 </script>
 
 <svelte:head><title>My statements — Prepass</title></svelte:head>
@@ -89,7 +92,12 @@
               · hidden subtasks: {stmt.hidden_subtask_count}
             </p>
           </div>
-          <span class="badge status {stmt.status}">{stmt.status}</span>
+          <span style="display:flex; flex-direction:column; gap: 6px; align-items:flex-end;">
+            <span class="badge status {stmt.status}">{stmt.status}</span>
+            {#if curationLabel(stmt.curation_status)}
+              <span class="badge {stmt.curation_status}">{curationLabel(stmt.curation_status)}</span>
+            {/if}
+          </span>
         </div>
         <div style="margin-top: 12px; display:flex; gap: 8px;">
           <a class="btn secondary btn-sm" href={`/author/statements/${stmt.slug}/edit`}>Edit</a>

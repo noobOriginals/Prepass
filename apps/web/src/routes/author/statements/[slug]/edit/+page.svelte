@@ -5,6 +5,7 @@
   import { api } from '#lib/api';
   import { getToken } from '#lib/auth';
   import StatementForm from '#lib/components/StatementForm.svelte';
+  import CurationPanel from '#lib/components/CurationPanel.svelte';
   import type { AuthorStatement } from '#lib/types';
 
   let slug = $derived(page.params.slug as string);
@@ -88,6 +89,8 @@
   {#if error}
     <div class="error-box">{error}</div>
   {/if}
+
+  <CurationPanel statement={stmt} />
 
   <StatementForm mode="edit" statement={stmt} />
 {/if}

@@ -82,6 +82,37 @@ Key API endpoints:
 | `GET /api/submissions/{id}` | Own submission detail + per-subtask results |
 | `GET /api/statements/{slug}/reference-solution` | Reference solutions — published statements only, always explicit-prompt |
 
+## Curation
+
+User-created statements can be submitted for curation. The author (via
+`/author/statements/{<slug>}/edit` → Curation panel) submits the statement;
+the worker runs every reference solution against **all** subtasks (example
+included) in the sandbox:
+
+- **Auto-check passes** → the request stays `pending` for the curator.
+- **Auto-check fails** → the request is rejected with the failure detail
+  (per-subtask verdicts); the author may fix and resubmit.
+
+Curators (and admins) review at `/curation` (an inbox of pending requests,
+plus approve/reject for each) and see the statement text, the example and
+hidden subtasks, the scorer, and the reference solutions (behind an explicit
+prompt). Approving moves the statement to the **Curated** category — the
+author remains the original uploader. Rejecting returns it to the author as
+user-created, with the note as feedback. User-created statements always carry
+the "not curator-verified" badge and a no-liability disclaimer (browse,
+statement header and results page).
+
+Key endpoints:
+
+| Endpoint | Description |
+|---|---|
+| `POST /api/author/statements/{slug}/curation-requests` | Submit for curation (owner; published; user_uploaded; ref solutions required) |
+| `GET /api/author/statements/{slug}/curation-requests` | Own requests for the statement (owner) |
+| `GET /api/curation/requests?decision=pending|all` | Review inbox (curator/admin; default pending) |
+| `GET /api/curation/requests/{id}` | Reviewer detail (curator/admin/owner) — includes hidden subtasks + reference solutions |
+| `POST /api/curation/requests/{id}/approve` | Approve (curator/admin; blocked until auto-check passes) |
+| `POST /api/curation/requests/{id}/reject` | Reject with required note (curator/admin) |
+
 ## Judging
 
 `prepass-worker` consumes judging jobs from the Redis list (`prepass:judge`)

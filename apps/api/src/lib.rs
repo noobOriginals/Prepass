@@ -46,6 +46,28 @@ pub fn router(state: AppState) -> Router {
             "/api/submissions/{id}",
             get(handlers::submissions::get_submission_detail),
         )
+        // Curation workflow (Phase 6).
+        .route(
+            "/api/author/statements/{slug}/curation-requests",
+            get(handlers::curation::list_my_curation_requests)
+                .post(handlers::curation::submit_curation_request),
+        )
+        .route(
+            "/api/curation/requests",
+            get(handlers::curation::list_curation_requests),
+        )
+        .route(
+            "/api/curation/requests/{id}",
+            get(handlers::curation::get_curation_request),
+        )
+        .route(
+            "/api/curation/requests/{id}/approve",
+            post(handlers::curation::approve_curation_request),
+        )
+        .route(
+            "/api/curation/requests/{id}/reject",
+            post(handlers::curation::reject_curation_request),
+        )
         // Statements — public browse + authoring.
         .route(
             "/api/statements",

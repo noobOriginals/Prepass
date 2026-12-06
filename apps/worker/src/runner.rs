@@ -54,13 +54,13 @@ pub struct JudgeOutcome {
     pub duration_ms: u64,
 }
 
-/// A per-submission staging dir (sources, inputs, outputs). Deleted on drop.
-struct StagingGuard {
-    root: PathBuf,
+/// A per-run staging dir (sources, inputs, outputs). Deleted on drop.
+pub(crate) struct StagingGuard {
+    pub(crate) root: PathBuf,
 }
 
 impl StagingGuard {
-    fn new(root: PathBuf) -> Result<Self, JudgeError> {
+    pub(crate) fn new(root: PathBuf) -> Result<Self, JudgeError> {
         std::fs::create_dir_all(&root).map_err(|e| JudgeError::Staging(e.to_string()))?;
         #[cfg(unix)]
         {
@@ -71,15 +71,15 @@ impl StagingGuard {
         Ok(Self { root })
     }
 
-    fn root(&self) -> &Path {
+    pub(crate) fn root(&self) -> &Path {
         &self.root
     }
 
-    fn subtask_dir(&self, pos: i32) -> PathBuf {
+    pub(crate) fn subtask_dir(&self, pos: i32) -> PathBuf {
         self.root.join("sub").join(pos.to_string())
     }
 
-    fn eval_dir(&self, pos: i32) -> PathBuf {
+    pub(crate) fn eval_dir(&self, pos: i32) -> PathBuf {
         self.root.join("eval").join(pos.to_string())
     }
 }
@@ -90,13 +90,12 @@ impl Drop for StagingGuard {
     }
 }
 
-/// Shared context for one submission's judging (fewer, longer signatures).
-struct RunCtx<'a> {
-    pool: &'a sqlx::PgPool,
-    config: &'a WorkerConfig,
-    staging: &'a StagingGuard,
-    run_id: uuid::Uuid,
-    submission_id: uuid::Uuid,
+/// Shared context for one judging invocation (a submission or a curation
+/// auto-check). The name seed keeps containers unique across runs.
+pub(crate) struct RunCtx<'a> {
+    pub(crate) config: &'a WorkerConfig,
+    pub(crate) staging: &'a StagingGuard,
+    pub(crate) name_seed: uuid::Uuid,
 }
 
 /// The captured result of one sandbox invocation.
@@ -108,17 +107,12 @@ struct Captured {
 
 /// Unique container name (the short uuid suffix prevents collisions across
 /// concurrent runs; the kind+pos suffix distinguishes compile/run/eval).
-fn container_name(submission_id: uuid::Uuid, kind: &str, pos: i32) -> String {
-    format!(
-        "prepass-{}-{}-{}",
-        &submission_id.to_string()[..8],
-        kind,
-        pos
-    )
+pub(crate) fn container_name(name_seed: uuid::Uuid, kind: &str, pos: i32) -> String {
+    format!("prepass-{}-{}-{}", &name_seed.to_string()[..8], kind, pos)
 }
 
 /// Create a writable (0777) staging dir recursively.
-fn create_writable_dir(path: &Path) -> Result<(), JudgeError> {
+pub(crate) fn create_writable_dir(path: &Path) -> Result<(), JudgeError> {
     std::fs::create_dir_all(path).map_err(|e| JudgeError::Staging(e.to_string()))?;
     #[cfg(unix)]
     {
@@ -131,7 +125,7 @@ fn create_writable_dir(path: &Path) -> Result<(), JudgeError> {
 
 /// Recursively collect files under `dir` as relative-path → bytes (sorted by
 /// path). Missing dir ⇒ empty map.
-fn collect_files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, JudgeError> {
+pub(crate) fn collect_files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, JudgeError> {
     let mut out = BTreeMap::new();
     visit(dir, dir, &mut out)?;
     Ok(out)
@@ -164,7 +158,7 @@ fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result
 }
 
 /// Read stdin/stdout capture files (small text files — capped).
-fn read_text_file(path: &Path, cap_bytes: usize) -> String {
+pub(crate) fn read_text_file(path: &Path, cap_bytes: usize) -> String {
     match std::fs::read(path) {
         Ok(bytes) => {
             let s = String::from_utf8_lossy(&bytes);
@@ -175,10 +169,76 @@ fn read_text_file(path: &Path, cap_bytes: usize) -> String {
     }
 }
 
-fn base64_decode(s: &str) -> Result<Vec<u8>, JudgeError> {
+pub(crate) fn base64_decode(s: &str) -> Result<Vec<u8>, JudgeError> {
     base64::engine::general_purpose::STANDARD
         .decode(s)
         .map_err(|e| JudgeError::Staging(e.to_string()))
+}
+
+// Staging + compilation (shared by submission judging and curation checks) ---
+
+/// The staged source of a solution (the compile step mutates the staging
+/// dir in place; the caller never needs the staged file name).
+pub(crate) struct PreparedSolution {
+    /// Java main class passed to `java -cp compiled <Class>` (None for other
+    /// languages or when Java cannot be launched standalone).
+    pub java_class: Option<String>,
+}
+
+/// Stage a solution's source into `staging` and compile it (Python skips the
+/// compile step). Returns the prepared artifacts and — on compile failure —
+/// the compiler stderr tail; a `None` second element means the source is
+/// ready to run.
+pub(crate) async fn prepare_and_compile(
+    config: &WorkerConfig,
+    staging: &StagingGuard,
+    language: Language,
+    source: &str,
+    name_seed: uuid::Uuid,
+) -> Result<(PreparedSolution, Option<String>), JudgeError> {
+    // Stage the source — under the public class name for Java (javac requires
+    // the file name to match), otherwise as solution.<ext>.
+    let java_main_name = if language == Language::Java {
+        Some(java_main_class(source, "solution"))
+    } else {
+        None
+    };
+    let source_name = if language == Language::Java {
+        let class_name = java_main_name
+            .clone()
+            .unwrap_or_else(|| "solution".to_string());
+        format!("{class_name}.java")
+    } else {
+        format!("solution.{}", language.extension())
+    };
+    std::fs::write(staging.root().join(&source_name), source)
+        .map_err(|e| JudgeError::Staging(e.to_string()))?;
+    create_writable_dir(&staging.root().join("compiled"))?;
+
+    let prepared = PreparedSolution {
+        java_class: java_main_name.clone(),
+    };
+
+    if language == Language::Python {
+        return Ok((prepared, None));
+    }
+
+    let image = config.image_for(language).to_string();
+    let compile_name = container_name(name_seed, "compile", -1);
+    let compile = compile::compile_source(
+        config,
+        language,
+        &image,
+        staging.root(),
+        &compile_name,
+        &source_name,
+        config.compile_time_limit_ms,
+    )
+    .await?;
+    if !compile.ok {
+        return Ok((prepared, Some(compile.compiler_stderr_tail)));
+    }
+    Ok((prepared, None))
 }
 
 /// Persist compile-failure verdicts for every graded subtask.
@@ -243,25 +303,6 @@ pub async fn process_submission(
     let staging_root = std::env::temp_dir().join(format!("prepass-judging-{submission_id}"));
     let staging = StagingGuard::new(staging_root)?;
 
-    // Stage the source — under the public class name for Java (javac requires
-    // the file name to match), otherwise as solution.<ext>.
-    let java_main_name = if statement.language == Language::Java {
-        Some(java_main_class(&source, "solution"))
-    } else {
-        None
-    };
-    let source_name = if statement.language == Language::Java {
-        let class_name = java_main_name
-            .clone()
-            .unwrap_or_else(|| "solution".to_string());
-        format!("{class_name}.java")
-    } else {
-        format!("solution.{}", statement.language.extension())
-    };
-    std::fs::write(staging.root().join(&source_name), &source)
-        .map_err(|e| JudgeError::Staging(e.to_string()))?;
-    create_writable_dir(&staging.root().join("compiled"))?;
-
     // Judge run row + status.
     let run_id = db::insert_judge_run(pool, submission_id, SubmissionStatus::Compiling).await?;
     db::mark_status(
@@ -272,51 +313,33 @@ pub async fn process_submission(
     )
     .await?;
     let ctx = RunCtx {
-        pool,
         config,
         staging: &staging,
-        run_id,
-        submission_id,
+        name_seed: submission_id,
     };
 
-    // ---- compile phase (skip for python) ----
-    let mut java_class: Option<String> = None;
-    if statement.language != Language::Python {
-        let image = config.image_for(statement.language).to_string();
-        let compile_time_limit = config.compile_time_limit_ms;
-        let compile_name = container_name(submission_id, "compile", -1);
-        let compile = compile::compile_source(
-            config,
-            statement.language,
-            &image,
-            staging.root(),
-            &compile_name,
-            &source_name,
-            compile_time_limit,
+    // ---- stage + compile phase (skip for python) ----
+    let (prepared, compile_failure) =
+        prepare_and_compile(config, &staging, statement.language, &source, submission_id).await?;
+    if let Some(compiler_stderr_tail) = compile_failure {
+        record_compile_failures(pool, run_id, &graded, &compiler_stderr_tail).await?;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        db::finalize_judge_run(
+            pool,
+            run_id,
+            0.0,
+            duration_ms as i64,
+            SubmissionStatus::Failed,
         )
         .await?;
-        if !compile.ok {
-            record_compile_failures(pool, run_id, &graded, &compile.compiler_stderr_tail).await?;
-            let duration_ms = started.elapsed().as_millis() as u64;
-            db::finalize_judge_run(
-                pool,
-                run_id,
-                0.0,
-                duration_ms as i64,
-                SubmissionStatus::Failed,
-            )
-            .await?;
-            db::mark_status(pool, submission_id, None, SubmissionStatus::Failed).await?;
-            return Ok(JudgeOutcome {
-                scored: false,
-                aggregate_pct: 0.0,
-                duration_ms,
-            });
-        }
-        if statement.language == Language::Java {
-            java_class = java_main_name.clone();
-        }
+        db::mark_status(pool, submission_id, None, SubmissionStatus::Failed).await?;
+        return Ok(JudgeOutcome {
+            scored: false,
+            aggregate_pct: 0.0,
+            duration_ms,
+        });
     }
+    let java_class = prepared.java_class;
 
     // ---- per-subtask scoring phase ----
     db::mark_status(pool, submission_id, Some(run_id), SubmissionStatus::Running).await?;
@@ -326,6 +349,8 @@ pub async fn process_submission(
         let effective_io = st.io_mode.unwrap_or(statement.io_mode);
         let score_pct = run_subtask(
             &ctx,
+            pool,
+            run_id,
             st,
             effective_io,
             statement.language,
@@ -361,18 +386,32 @@ pub async fn process_submission(
     })
 }
 
-/// Run one graded subtask: stage inputs → run sandbox → score → persist.
-async fn run_subtask(
+/// The result of one subtask's execution — everything the caller needs to
+/// persist (submission runs) or report (curation checks). Fields mirror the
+/// `subtask_results` row shape.
+#[derive(Debug, Clone)]
+pub(crate) struct SubtaskOutcome {
+    pub verdict: SubtaskVerdict,
+    pub time_ms: Option<i32>,
+    pub memory_kb: Option<i64>,
+    pub output_score: f64,
+    pub time_factor: f64,
+    pub memory_ok: bool,
+    pub score: f64,
+    pub diff_summary: Option<String>,
+}
+
+/// Stage one subtask's inputs, run it in the sandbox and classify the run.
+/// No database access — shared by submission judging and curation checks.
+pub(crate) async fn execute_subtask(
     ctx: &RunCtx<'_>,
     st: &SubtaskRecord,
     io: IoMode,
     language: Language,
     java_class: Option<&str>,
-) -> Result<f64, JudgeError> {
-    let pool = ctx.pool;
+) -> Result<SubtaskOutcome, JudgeError> {
     let config = ctx.config;
     let staging = ctx.staging;
-    let run_id = ctx.run_id;
     let pos = st.position;
     let sub_dir = staging.subtask_dir(pos);
     create_writable_dir(&sub_dir)?;
@@ -400,32 +439,23 @@ async fn run_subtask(
         IoMode::Both => {
             // Authoring accepts "both"; the judge does not yet (see
             // PROGRESS.md notes). Record a clear failure and continue.
-            db::insert_subtask_result(
-                pool,
-                &SubtaskResultRow {
-                    judge_run_id: run_id,
-                    subtask_id: st.id,
-                    verdict: SubtaskVerdict::RuntimeError,
-                    time_ms: None,
-                    memory_kb: None,
-                    output_score: 0.0,
-                    time_factor: 0.0,
-                    memory_ok: true,
-                    score: 0.0,
-                    diff_summary: Some(
-                        "io_mode 'both' is not supported by the judge yet".to_string(),
-                    ),
-                },
-            )
-            .await?;
-            return Ok(0.0);
+            return Ok(SubtaskOutcome {
+                verdict: SubtaskVerdict::RuntimeError,
+                time_ms: None,
+                memory_kb: None,
+                output_score: 0.0,
+                time_factor: 0.0,
+                memory_ok: true,
+                score: 0.0,
+                diff_summary: Some("io_mode 'both' is not supported by the judge yet".to_string()),
+            });
         }
     }
 
     // ---- run the sandbox ----
     let launch = launch_command(language, java_class);
     let wrapper = run_wrapper(io, &launch, pos);
-    let run_name = container_name(ctx.submission_id, "run", pos);
+    let run_name = container_name(ctx.name_seed, "run", pos);
     let params = SandboxParams {
         capture_dir: &sub_dir,
         ..SandboxParams::new(
@@ -455,24 +485,47 @@ async fn run_subtask(
     // 0 and time_factor 0 in classify_run, so the weighted score below is 0.
     let score_pct = scoring::subtask_score(output_score, time_factor) * 100.0;
 
+    Ok(SubtaskOutcome {
+        verdict,
+        time_ms: Some(captured.wall_time_ms.min(i32::MAX as u64) as i32),
+        memory_kb: captured.peak.map(|b| (b / 1024) as i64),
+        output_score,
+        time_factor,
+        memory_ok,
+        score: score_pct,
+        diff_summary,
+    })
+}
+
+/// Run one graded subtask and persist the result (submission judging only).
+async fn run_subtask(
+    ctx: &RunCtx<'_>,
+    pool: &sqlx::PgPool,
+    run_id: uuid::Uuid,
+    st: &SubtaskRecord,
+    io: IoMode,
+    language: Language,
+    java_class: Option<&str>,
+) -> Result<f64, JudgeError> {
+    let outcome = execute_subtask(ctx, st, io, language, java_class).await?;
     db::insert_subtask_result(
         pool,
         &SubtaskResultRow {
             judge_run_id: run_id,
             subtask_id: st.id,
-            verdict,
-            time_ms: Some(captured.wall_time_ms.min(i32::MAX as u64) as i32),
-            memory_kb: captured.peak.map(|b| (b / 1024) as i64),
-            output_score,
-            time_factor,
-            memory_ok,
-            score: score_pct,
-            diff_summary,
+            verdict: outcome.verdict,
+            time_ms: outcome.time_ms,
+            memory_kb: outcome.memory_kb,
+            output_score: outcome.output_score,
+            time_factor: outcome.time_factor,
+            memory_ok: outcome.memory_ok,
+            score: outcome.score,
+            diff_summary: outcome.diff_summary,
         },
     )
     .await?;
 
-    Ok(score_pct)
+    Ok(outcome.score)
 }
 
 /// Classify one run and compute its score components (verdict, time_factor,
@@ -724,7 +777,7 @@ async fn run_custom_evaluator(
     let wrapper = format!(
         "set +e\ncd /work/eval/{pos}\npython3 ./evaluator.py /work/eval/{pos}/submission /work/eval/{pos}/expected > ./stdout.txt 2> ./stderr.txt\nrc=$?\ncat /sys/fs/cgroup/memory.peak > ./.peakmem 2>/dev/null\nexit $rc"
     );
-    let eval_name = container_name(ctx.run_id, "eval", pos);
+    let eval_name = container_name(ctx.name_seed, "eval", pos);
     let params = SandboxParams {
         capture_dir: &eval_dir,
         ..SandboxParams::new(

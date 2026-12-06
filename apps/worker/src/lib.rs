@@ -4,6 +4,7 @@
 //! integration tests can drive it. Untrusted code NEVER runs on the host —
 //! only inside the Docker sandbox.
 
+pub mod check;
 pub mod compile;
 pub mod config;
 pub mod db;

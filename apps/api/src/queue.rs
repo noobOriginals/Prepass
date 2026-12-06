@@ -31,3 +31,24 @@ pub async fn enqueue_submission(
         .map_err(|e| ApiError::ServiceUnavailable(format!("could not enqueue submission: {e}")))?;
     Ok(())
 }
+
+/// Push a curation auto-check onto the judging queue. Errors are surfaced as
+/// 503 so the caller can roll back the request row it created moments ago.
+pub async fn enqueue_curation_check(
+    redis_url: &str,
+    queue: &str,
+    request_id: Uuid,
+) -> Result<(), ApiError> {
+    let client = redis::Client::open(redis_url)
+        .map_err(|e| ApiError::ServiceUnavailable(format!("judging queue unavailable: {e}")))?;
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|e| ApiError::ServiceUnavailable(format!("judging queue unavailable: {e}")))?;
+
+    let payload = serde_json::json!({ "curation_request_id": request_id.to_string() }).to_string();
+    conn.lpush::<_, _, ()>(queue, payload).await.map_err(|e| {
+        ApiError::ServiceUnavailable(format!("could not enqueue curation check: {e}"))
+    })?;
+    Ok(())
+}

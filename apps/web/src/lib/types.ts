@@ -235,3 +235,32 @@ export interface SubmissionCreated {
 export interface ReferenceSolutionResponse {
   reference_solutions: ReferenceSolution[];
 }
+
+// ---------------------------------------------------------------- curation
+
+export type CurationDecision = 'pending' | 'approved' | 'rejected';
+
+/** A curation request as returned by the API. Never shown to public users. */
+export interface CurationRequest {
+  id: string;
+  statement_id: string;
+  statement_slug: string;
+  statement_title: string;
+  submitter_id: string;
+  submitter_handle: string;
+  reviewer_id: string | null;
+  reviewer_handle: string | null;
+  decision: CurationDecision;
+  note: string | null;
+  decided_at: string | null;
+  reference_solution_passed: boolean | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** The curator/author review view of a single request: the pending
+ * statement (text, scorer, example, hidden subtasks) + the request. */
+export interface CurationRequestDetail {
+  request: CurationRequest;
+  statement: AuthorStatement;
+}

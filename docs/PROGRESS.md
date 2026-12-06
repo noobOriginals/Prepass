@@ -20,11 +20,11 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 3 — Statements & subtasks (authoring & browse) | ✅ Done | `29dd3a6` |
 | 4 — Judging engine | ✅ Done | `65d359d` |
 | 5 — Submissions & results | ✅ Done | `053c282` |
-| 6 — Curation workflow | Not started | — |
+| 6 — Curation workflow | ✅ Done | phase 6 (see below) |
 | 7 — Admin & rate limits | Not started | — |
 | 8 — Hardening & deploy | Not started | — |
 
-**Next up: Phase 6 — Curation workflow** (not started)
+**Next up: Phase 7 — Admin & rate limits**
 
 ## Phase details
 
@@ -321,6 +321,39 @@ prepass-worker --once <submission_id>
   tags float across upstream rebuilds. Digest pinning is a Phase 8 hardening
   item — note that digest pinning must be per-architecture on multi-arch
   manifests.
+
+### Phase 6 — Curation workflow — ✅ Done
+
+**Scope**: user-uploaded statements → auto-check (reference solution vs ALL subtasks) → curator review (approve/reject) → Curated badge.
+
+**Done**
+- **Worker** — `runner.rs` refactored to share submission judging with the new auto-check: `prepare_and_compile` (stage + compile, no DB), `execute_subtask` (stage + sandbox + classify, no DB), `record_compile_failures` unchanged. New `check.rs`: loads the request + statement + **all** subtasks (example included), runs every reference solution through the same sandbox pipeline, persists the outcome. Pass/fail semantics: a solution passes only when every subtask returns the `correct` verdict (output matched, nothing killed, memory within limit) — time-target overshoot is NOT a failure (it is a score curve, not a statement-fairness check). Failure detail lists per-solution, per-subtask verdicts + diff summaries (capped at 2000 chars).
+- **Queue** — job payload now accepts `{"submission_id": ...}` (existing) or `{"curation_request_id": ...}` (new); worker dispatches on which is set.
+- **API** (`handlers/curation.rs`) — `POST /api/author/statements/{slug}/curation-requests` (owner; requires published + user_uploaded + ≥1 reference solution matching the statement language; rejects a second pending request with 409; rolls back request + statement curation_status with 503 when the queue is unavailable); `GET .../curation-requests` (owner); `GET /api/curation/requests` (curator/admin; `?decision=pending|approved|rejected|all`, default pending, paginated); `GET /api/curation/requests/{id}` (curator/admin/owner; 404 for strangers — existence never leaked); `POST .../approve` and `POST .../reject` (curator/admin; pending-only; approve blocked until `reference_solution_passed == true`; reject requires a non-empty note; both flip statement + request atomically in a transaction).
+- **Statement flip on approve**: `category = 'curated'` + `curation_status = 'approved'` (guarded `WHERE status='published' AND category='user_uploaded' AND curation_status='pending'`); the author stays the original uploader.
+- **Auto-check failure**: `curation_requests` → `decision='rejected'`, `reference_solution_passed=false`, `note=<detail>`, `decided_at=now()`; statement → `curation_status='rejected'` (only while pending). Author can see the detail + fix + resubmit.
+- **Frontend** — `/author/statements/[slug]/edit` gains a Curation panel (status/chip + submit/resubmit button + failure note); author list shows a curation chip per statement; `/curation` review inbox (pending/approved/rejected/all filter, pagination, curator/admin only — nav link only shown to those roles); `/curation/[id]` review page (statement text, auto-check status, example + hidden subtasks incl. scorer, reference solutions behind explicit prompt, approve/reject form with note, decided state read-only).
+- **Badges / disclaimers** — browse cards and statement header already carried "Not curator-verified" + the no-liability notice (pre-existing Phase 3/5 behavior); the results page shows the same badge + notice for user-uploaded statements; a rejected/approved statement updates everywhere it appears once `category` flips.
+- **Tests** — 19 API integration tests (`tests/curation.rs`): auth/owner rules, draft/no-solutions/language-mismatch rejections, one-pending-per-statement, rollback-on-503, happy-path enqueue (dedicated `prepass:judge:test` queue — never the real dev queue), author list visibility, curator list filter/forbidden, approve (flips category + note + author kept), reject (requires note; category stays user_uploaded), pending-only approve/reject. 4 new worker unit tests (`check.rs` formatting/capping).
+
+**Key files**: `apps/worker/src/check.rs`, `apps/worker/src/{runner,queue,db,models}.rs`, `apps/api/src/handlers/curation.rs`, `apps/api/src/handlers/statements.rs` (`author_view_by_id`), `apps/api/src/lib.rs` (routes), `apps/api/src/queue.rs` (`enqueue_curation_check`), `apps/web/src/lib/components/CurationPanel.svelte`, `apps/web/src/routes/curation/{+page,[id]/+page}.svelte`, `apps/api/tests/curation.rs`
+
+**Verify by**:
+```sh
+cargo test --workspace          # 19 curation + 17 auth + 7 schema + 28 statements + 11 submissions
+make test-judging               # worker refactor verified against real Docker (12/12)
+# end-to-end: register author+curator → create statement → publish → submit →
+# worker auto-check passes → curator approves → statement shows Curated ✓
+# → bad statement (wrong solution) → rejected with per-subtask detail
+```
+
+**Notes / gotchas**
+- `author_view_by_id` in `handlers/statements.rs` is reused by the curator review endpoint so the AuthorStatement DTO shape stays single-sourced.
+- The submit endpoint enqueues a JobPayload `{"curation_request_id": ...}` — an older worker that only understands `submission_id` (pre-Phase-6) would discard it; do not mix worker revisions across a deploy.
+- My curation happy-path test enqueues to a **dedicated** `prepass:judge:test` queue (cleared before/after) — if a test enqueues to the shared `prepass:judge` the dev worker eats it. (The Phase 5 submissions tests still use the shared queue — a pre-existing wart.)
+- The worker log will show `curation request not found` for jobs enqueued by tests against throwaway DBs; production/dev never sees this (workers process only their own enqueued jobs).
+- `author_view_by_id` returns the same AuthorStatement (hidden subtasks + evaluator sources + reference solutions) as the owner — curators need it to review; it is never served to plain users (404).
+- E2E smoke-verified locally (API + worker + Docker + Postgres + Redis): good statement → auto-check pass → approve → curated; broken statement → auto-check fail → rejected with detail; author kept as uploader.
 
 ### Phase 5 — Submissions & results — ✅ Done
 

@@ -116,11 +116,14 @@ pub struct FileEntry {
     pub content_b64: String,
 }
 
-/// Submission payload passed on the Redis queue (Phase 5 enqueues it).
+/// Job payload passed on the Redis queue. Exactly one of the two fields is
+/// set — a submission job is a user upload to judge; a curation-check job is
+/// the curation auto-check for a pending request (Phase 6).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobPayload {
-    pub submission_id: Uuid,
+    pub submission_id: Option<Uuid>,
+    pub curation_request_id: Option<Uuid>,
 }
 
 /// Verdicts reported per subtask (docs/PLAN.md §5).
@@ -135,6 +138,71 @@ pub enum SubtaskVerdict {
     RuntimeError,
     Crash,
     CompileError,
+}
+
+impl SubtaskVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SubtaskVerdict::Correct => "correct",
+            SubtaskVerdict::WrongAnswer => "wrong_answer",
+            SubtaskVerdict::TimeLimitExceeded => "time_limit_exceeded",
+            SubtaskVerdict::MemoryLimitExceeded => "memory_limit_exceeded",
+            SubtaskVerdict::RuntimeError => "runtime_error",
+            SubtaskVerdict::Crash => "crash",
+            SubtaskVerdict::CompileError => "compile_error",
+        }
+    }
+}
+
+impl std::fmt::Display for SubtaskVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Curation request decision (migrations/0003_curation.sql).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "curation_decision", rename_all = "lowercase")]
+pub enum CurationDecision {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+impl CurationDecision {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CurationDecision::Pending => "pending",
+            CurationDecision::Approved => "approved",
+            CurationDecision::Rejected => "rejected",
+        }
+    }
+}
+
+impl std::fmt::Display for CurationDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A reference solution stored on the statement (jsonb). Used by the curation
+/// auto-check (docs/PLAN.md §6) — never exposed to the public API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct ReferenceSolution {
+    pub language: Language,
+    pub source: String,
+}
+
+/// A curation request row needed for the auto-check.
+#[derive(Debug, Clone)]
+pub struct CurationRequestRecord {
+    #[allow(dead_code)]
+    pub id: Uuid,
+    pub statement_id: Uuid,
+    pub submitter_id: Uuid,
+    pub decision: CurationDecision,
 }
 
 /// Statement row needed for judging.

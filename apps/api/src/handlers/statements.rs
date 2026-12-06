@@ -437,6 +437,25 @@ async fn insert_subtask(
     Ok(())
 }
 
+/// Load a full author view of any statement by id — used by the curation
+/// endpoints to serve the reviewer (curator/admin) and the owner. Returns
+/// None when the statement does not exist.
+pub(crate) async fn author_view_by_id(
+    state: &AppState,
+    statement_id: Uuid,
+) -> Result<Option<AuthorStatement>, ApiError> {
+    let row = sqlx::query_as::<_, StatementRow>(&format!("{DETAIL_SELECT} WHERE s.id = $1"))
+        .bind(statement_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+
+    match row {
+        Some(row) => author_view(state, &row).await.map(Some),
+        None => Ok(None),
+    }
+}
+
 /// GET /api/author/statements — the caller's own statements (any status).
 pub async fn list_my_statements(
     State(state): State<AppState>,

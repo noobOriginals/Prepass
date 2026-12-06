@@ -100,7 +100,7 @@ read it at session start. It is updated in the same commit as phase completions 
   - Deliverables: multipart source upload (rate-limited, 15/user/hour default from `RateLimitConfig`, enforced at submit time), submission status tracking (queued/compiling/running/scored/failed), results page: per-subtask verdict, time, memory, score; aggregate percentage; category badge; submission history; example-subtask preview with expected output; reference solution viewable only via explicit prompt with spoiler warning (never shown by default).
   - Acceptance: upload → judge → results render with correct per-subtask data; aggregate excludes example subtask; rate limit enforced and configurable.
 
-- [ ] **Phase 6 — Curation workflow**
+- [x] **Phase 6 — Curation workflow**
   - Goal: user-uploaded statements → curation → curated.
   - Deliverables: "submit for curation" flow (statement text + subtasks + reference solutions + evaluator); auto-check: reference solution(s) run in sandbox against all subtasks (failure → rejected with detail); curator review screen (text, scorer, example, hidden subtasks) with approve/reject + note; approval moves statement to Curated category (author remains original uploader); rejection returns to author with feedback; user-created statements carry "not curator-verified" badge + liability disclaimer everywhere they appear; approval flips badge to "curator-verified".
   - Acceptance: auto-check blocks broken statements; curator approve/reject works end-to-end; badges/disclaimers render in browse, statement header, and results.

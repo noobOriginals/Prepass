@@ -6,8 +6,9 @@ use sqlx::types::Json as SqlxJson;
 use uuid::Uuid;
 
 use crate::models::{
-    ComparisonType, FileEntry, IoMode, Language, StatementRecord, SubmissionRecord,
-    SubmissionStatus, SubtaskRecord, SubtaskVerdict,
+    ComparisonType, CurationDecision, CurationRequestRecord, FileEntry, IoMode, Language,
+    ReferenceSolution, StatementRecord, SubmissionRecord, SubmissionStatus, SubtaskRecord,
+    SubtaskVerdict,
 };
 
 // Row types ---------------------------------------------------------------
@@ -55,26 +56,13 @@ struct SubmissionRow {
 
 // Queries -----------------------------------------------------------------
 
-pub async fn load_submission(
+/// Load all subtasks for a statement (the example included), ordered by
+/// position. The example is not excluded here — callers decide whether it
+/// is judged (curation auto-check) or merely a preview (submissions).
+pub async fn load_subtask_records(
     pool: &sqlx::PgPool,
-    submission_id: Uuid,
-) -> Result<(SubmissionRecord, StatementRecord, Vec<SubtaskRecord>), sqlx::Error> {
-    let submission = sqlx::query_as::<_, SubmissionRow>(
-        "SELECT id, statement_id, user_id, language, source_file, status, created_at \
-         FROM submissions WHERE id = $1",
-    )
-    .bind(submission_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| sqlx::Error::RowNotFound)?;
-
-    let statement = sqlx::query_as::<_, StatementRow>(
-        "SELECT id, slug, language, io_mode FROM statements WHERE id = $1",
-    )
-    .bind(submission.statement_id)
-    .fetch_one(pool)
-    .await?;
-
+    statement_id: Uuid,
+) -> Result<Vec<SubtaskRecord>, sqlx::Error> {
     let subtask_rows = sqlx::query_as::<_, SubtaskRow>(
         "SELECT id, statement_id, position, weight, is_example, hidden, io_mode, \
                 input_text, input_files, expected_output, expected_files, \
@@ -82,11 +70,11 @@ pub async fn load_submission(
                 evaluator_source, evaluator_args \
          FROM subtasks WHERE statement_id = $1 ORDER BY position ASC",
     )
-    .bind(submission.statement_id)
+    .bind(statement_id)
     .fetch_all(pool)
     .await?;
 
-    let subtasks = subtask_rows
+    Ok(subtask_rows
         .into_iter()
         .map(|r| SubtaskRecord {
             id: r.id,
@@ -108,7 +96,30 @@ pub async fn load_submission(
             evaluator_source: r.evaluator_source,
             evaluator_args: r.evaluator_args,
         })
-        .collect();
+        .collect())
+}
+
+pub async fn load_submission(
+    pool: &sqlx::PgPool,
+    submission_id: Uuid,
+) -> Result<(SubmissionRecord, StatementRecord, Vec<SubtaskRecord>), sqlx::Error> {
+    let submission = sqlx::query_as::<_, SubmissionRow>(
+        "SELECT id, statement_id, user_id, language, source_file, status, created_at \
+         FROM submissions WHERE id = $1",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| sqlx::Error::RowNotFound)?;
+
+    let statement = sqlx::query_as::<_, StatementRow>(
+        "SELECT id, slug, language, io_mode FROM statements WHERE id = $1",
+    )
+    .bind(submission.statement_id)
+    .fetch_one(pool)
+    .await?;
+
+    let subtasks = load_subtask_records(pool, submission.statement_id).await?;
 
     let submission_record = SubmissionRecord {
         id: submission.id,
@@ -254,6 +265,125 @@ pub async fn upsert_score(
     .bind(aggregate_pct)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+// Curation checks ----------------------------------------------------------
+
+#[derive(sqlx::FromRow)]
+struct CurationRequestRow {
+    id: Uuid,
+    statement_id: Uuid,
+    submitter_id: Uuid,
+    decision: CurationDecision,
+}
+
+#[derive(sqlx::FromRow)]
+struct CheckStatementRow {
+    id: Uuid,
+    slug: String,
+    language: Language,
+    io_mode: IoMode,
+    reference_solutions: serde_json::Value,
+}
+
+pub async fn load_curation_request(
+    pool: &sqlx::PgPool,
+    request_id: Uuid,
+) -> Result<Option<CurationRequestRecord>, sqlx::Error> {
+    let row = sqlx::query_as::<_, CurationRequestRow>(
+        "SELECT id, statement_id, submitter_id, decision FROM curation_requests WHERE id = $1",
+    )
+    .bind(request_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.map(|r| CurationRequestRecord {
+        id: r.id,
+        statement_id: r.statement_id,
+        submitter_id: r.submitter_id,
+        decision: r.decision,
+    }))
+}
+
+pub struct CheckStatementRecord {
+    pub id: Uuid,
+    pub slug: String,
+    pub language: Language,
+    pub io_mode: IoMode,
+    pub reference_solutions: Vec<ReferenceSolution>,
+}
+
+/// Load the statement (with its reference solutions) needed for the auto-check.
+pub async fn load_check_statement(
+    pool: &sqlx::PgPool,
+    statement_id: Uuid,
+) -> Result<Option<(CheckStatementRecord, Vec<SubtaskRecord>)>, sqlx::Error> {
+    let row = sqlx::query_as::<_, CheckStatementRow>(
+        "SELECT id, slug, language, io_mode, reference_solutions FROM statements WHERE id = $1",
+    )
+    .bind(statement_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let reference_solutions: Vec<ReferenceSolution> =
+        serde_json::from_value(row.reference_solutions).unwrap_or_default();
+
+    let subtasks = load_subtask_records(pool, statement_id).await?;
+
+    let statement = CheckStatementRecord {
+        id: row.id,
+        slug: row.slug,
+        language: row.language,
+        io_mode: row.io_mode,
+        reference_solutions,
+    };
+
+    Ok(Some((statement, subtasks)))
+}
+
+/// Record the auto-check outcome on the request (and the statement, when the
+/// check fails). On success the request and statement remain pending —
+/// waiting on the curator. On failure the request is rejected with the
+/// failure detail so the author can fix and resubmit.
+pub async fn finalize_curation_check(
+    pool: &sqlx::PgPool,
+    request_id: Uuid,
+    passed: bool,
+    detail: &str,
+) -> Result<(), sqlx::Error> {
+    if passed {
+        sqlx::query("UPDATE curation_requests SET reference_solution_passed = true WHERE id = $1")
+            .bind(request_id)
+            .execute(pool)
+            .await?;
+        return Ok(());
+    }
+
+    sqlx::query(
+        "UPDATE curation_requests SET reference_solution_passed = false, decision = 'rejected', note = $2, decided_at = now() WHERE id = $1",
+    )
+    .bind(request_id)
+    .bind(detail)
+    .execute(pool)
+    .await?;
+
+    // Flip the statement back to rejected only while it is still pending —
+    // a curator may already have reviewed in the meantime (impossible in the
+    // normal flow, but a stale-guard is cheap).
+    sqlx::query(
+        "UPDATE statements SET curation_status = 'rejected' \
+         WHERE id = (SELECT statement_id FROM curation_requests WHERE id = $1) \
+           AND curation_status = 'pending'",
+    )
+    .bind(request_id)
+    .execute(pool)
+    .await?;
+
     Ok(())
 }
 
