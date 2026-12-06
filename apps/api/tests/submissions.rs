@@ -48,6 +48,8 @@ fn app(db: &TestDb, redis_url: &str, max_upload_bytes: i64) -> TestHarness {
         redis_queue: "prepass:judge".to_string(),
         storage_dir: storage_dir.clone(),
         max_upload_bytes,
+        static_dir: None,
+        environment: "test".to_string(),
     };
     let state = AppState::new(db.pool.clone(), config);
     TestHarness {

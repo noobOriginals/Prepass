@@ -30,6 +30,16 @@ fn test_config(storage_dir: std::path::PathBuf) -> WorkerConfig {
         image_cpp: "gcc:14".into(),
         image_java: "eclipse-temurin:21-jdk-alpine".into(),
         docker_bin: "docker".into(),
+        staging_dir: std::env::temp_dir()
+            .join(format!(
+                "prepass-test-staging-{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .to_string_lossy()
+            .to_string(),
+        staging_host_dir: None,
+        staging_volume: None,
+        heartbeat_file: "/tmp/prepass-worker-test-heartbeat".into(),
         evaluator_time_limit_ms: 15_000,
     }
 }

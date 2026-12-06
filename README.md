@@ -13,7 +13,7 @@ performance, and memory usage.
 | Layer | Tech |
 |---|---|
 | Frontend | SvelteKit (TypeScript) |
-| API server | Rust + `axum` (serves JSON; frontend served by it in later phases) |
+| API server | Rust + `axum` (serves the JSON API **and** the built SPA at `/`) |
 | Worker | Rust (`prepass-worker`, judge sandbox adapter) |
 | Queue | Redis (list-based; `prepass:judge`) |
 | Storage | Postgres (metadata) + local disk / S3-compatible (Phase 8) |
@@ -25,11 +25,11 @@ apps/
   api/      # Rust + axum API server   (crate: prepass-api)
   web/      # SvelteKit frontend        (package: web)
   worker/   # Judge worker              (crate: prepass-worker)
-docs/       # product design (PLAN.md — source of truth)
+docs/       # product design (PLAN.md — source of truth) + deployment guide
 scripts/    # dev/CI helper scripts
 .githooks/  # git pre-commit/pre-push hooks (make hooks)
-deploy/     # docker-compose production profiles (Phase 8)
-docker/     # Dockerfiles, sandbox base images (Phase 4/8)
+deploy/     # production compose profile + .env.example
+docker/     # Dockerfiles + worker healthcheck (Phase 4/8)
 migrations/ # Postgres migrations (Phase 1)
 packages/   # shared crates / TS types (added when needed)
 ```
@@ -116,6 +116,19 @@ Key endpoints:
 | `GET /api/curation/requests/{id}` | Reviewer detail (curator/admin/owner) — includes hidden subtasks + reference solutions |
 | `POST /api/curation/requests/{id}/approve` | Approve (curator/admin; blocked until auto-check passes) |
 | `POST /api/curation/requests/{id}/reject` | Reject with required note (curator/admin) |
+
+## Production deployment
+
+The production profile runs the full stack on one self-hosted VM: Postgres + Redis
+(named volumes) + API (serves the JSON API and the built SPA) + judge worker.
+See **docs/DEPLOY.md** for the complete guide — first deploy, admin seeding,
+health checks, sandbox image digest pinning, upgrades, operations.
+
+```sh
+cp deploy/.env.example deploy/.env   # set JWT_SECRET + POSTGRES_PASSWORD
+make deploy-up
+make smoke                           # end-to-end: register → publish → upload → scored 100%
+```
 
 ## Judging
 

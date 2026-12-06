@@ -63,5 +63,42 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Validate compose file
+      - name: Validate dev compose file
         run: docker compose config --quiet
+      - name: Validate production compose file
+        # The production file requires secrets to interpolate; give the
+        # validator throwaway values (never real ones).
+        run: |
+          printf 'POSTGRES_PASSWORD=ci-placeholder\nJWT_SECRET=ci-placeholder-secret-0123456789abcdef0123456789abcdef0123456789abcdef\n' > deploy/.env
+          docker compose -f deploy/docker-compose.yml config --quiet
+
+  smoke:
+    # End-to-end production smoke test — the Phase 8 acceptance gate.
+    # Runs on main + manual dispatch (the judging job already proves the
+    # sandbox works; this proves the whole deploy path).
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Render throwaway production env
+        run: |
+          printf 'POSTGRES_PASSWORD=ci-smoke-password-123\nJWT_SECRET=ci-smoke-jwt-secret-0123456789abcdef0123456789abcdef0123456789abcdef\n' > deploy/.env
+      - name: Build + start the production stack
+        run: docker compose -f deploy/docker-compose.yml up -d --build
+      - name: Wait for the stack to be ready
+        run: |
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8080/health/ready >/dev/null 2>&1; then
+              echo "stack ready"; exit 0
+            fi
+            sleep 2
+          done
+          echo "stack never became ready" >&2
+          docker compose -f deploy/docker-compose.yml ps
+          docker compose -f deploy/docker-compose.yml logs
+          exit 1
+      - name: End-to-end smoke test
+        run: ./scripts/smoke.sh
+      - name: Tear down + reset volumes
+        if: always()
+        run: docker compose -f deploy/docker-compose.yml down -v

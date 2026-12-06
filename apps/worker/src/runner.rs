@@ -27,6 +27,7 @@ use crate::models::{
     ComparisonType, IoMode, Language, SubmissionStatus, SubtaskRecord, SubtaskVerdict,
 };
 use crate::scoring;
+use crate::staging;
 
 #[derive(Debug, thiserror::Error)]
 pub enum JudgeError {
@@ -56,11 +57,14 @@ pub struct JudgeOutcome {
 
 /// A per-run staging dir (sources, inputs, outputs). Deleted on drop.
 pub(crate) struct StagingGuard {
-    pub(crate) root: PathBuf,
+    /// Worker-side run dir (container view) — files are written here.
+    root: PathBuf,
+    /// Host-side run dir — the `-v` argument source for the sandbox.
+    host_root: PathBuf,
 }
 
 impl StagingGuard {
-    pub(crate) fn new(root: PathBuf) -> Result<Self, JudgeError> {
+    pub(crate) fn new(root: PathBuf, host_root: PathBuf) -> Result<Self, JudgeError> {
         std::fs::create_dir_all(&root).map_err(|e| JudgeError::Staging(e.to_string()))?;
         #[cfg(unix)]
         {
@@ -68,11 +72,16 @@ impl StagingGuard {
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777))
                 .map_err(|e| JudgeError::Staging(e.to_string()))?;
         }
-        Ok(Self { root })
+        Ok(Self { root, host_root })
     }
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Host-side run dir — used only for the sandbox `-v` argument.
+    pub(crate) fn host_root(&self) -> &Path {
+        &self.host_root
     }
 
     pub(crate) fn subtask_dir(&self, pos: i32) -> PathBuf {
@@ -88,6 +97,27 @@ impl Drop for StagingGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// Create the staging root for one run (container view + host view).
+///
+/// The container view is where the worker writes staged files; the host view
+/// is only used for the sandbox bind mount (`-v <host>:/work:rw`). In
+/// host-run mode the two are identical; in a containerized worker, the host
+/// view is resolved via `docker volume inspect` or `STAGING_HOST_DIR`.
+pub(crate) fn create_run_staging(
+    config: &WorkerConfig,
+    run_dir: &str,
+) -> Result<StagingGuard, JudgeError> {
+    let layout = staging::layout(
+        &config.staging_dir,
+        config.staging_host_dir.as_deref(),
+        config.staging_volume.as_deref(),
+        &config.docker_bin,
+    )
+    .map_err(|e| JudgeError::Staging(e.to_string()))?;
+    let (container_run, host_run) = layout.run_dir(run_dir);
+    StagingGuard::new(container_run.path, host_run.path)
 }
 
 /// Shared context for one judging invocation (a submission or a curation
@@ -123,15 +153,31 @@ pub(crate) fn create_writable_dir(path: &Path) -> Result<(), JudgeError> {
     Ok(())
 }
 
+/// Per-file and total output caps enforced when reading subtask output files
+/// back. A program that exceeds them is rejected with a clear staging error
+/// (the staging dir is deleted either way — this only bounds the in-memory
+/// read). Expected outputs are authored at a much smaller size, so these
+/// caps never trip a legitimate run.
+pub(crate) const MAX_OUTPUT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_OUTPUT_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+
+struct Collection {
+    files: BTreeMap<String, Vec<u8>>,
+    total: u64,
+}
+
 /// Recursively collect files under `dir` as relative-path → bytes (sorted by
 /// path). Missing dir ⇒ empty map.
 pub(crate) fn collect_files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, JudgeError> {
-    let mut out = BTreeMap::new();
-    visit(dir, dir, &mut out)?;
-    Ok(out)
+    let mut collection = Collection {
+        files: BTreeMap::new(),
+        total: 0,
+    };
+    visit(dir, dir, &mut collection)?;
+    Ok(collection.files)
 }
 
-fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result<(), JudgeError> {
+fn visit(root: &Path, dir: &Path, collection: &mut Collection) -> Result<(), JudgeError> {
     if !dir.is_dir() {
         return Ok(());
     }
@@ -140,7 +186,7 @@ fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if path.is_dir() {
-            visit(root, &path, out)?;
+            visit(root, &path, collection)?;
         } else if path.is_file() {
             let rel = path.strip_prefix(root).unwrap_or(&path);
             let rel_str = rel
@@ -150,23 +196,65 @@ fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result
             if name.starts_with('.') {
                 continue;
             }
+            let len = entry
+                .metadata()
+                .map_err(|e| JudgeError::Staging(e.to_string()))?
+                .len();
+            if len > MAX_OUTPUT_FILE_BYTES {
+                return Err(JudgeError::Staging(format!(
+                    "output file {rel_str} exceeds the per-file cap ({} bytes)",
+                    MAX_OUTPUT_FILE_BYTES
+                )));
+            }
+            if collection.total + len > MAX_OUTPUT_TOTAL_BYTES {
+                return Err(JudgeError::Staging(format!(
+                    "output total exceeds {} bytes",
+                    MAX_OUTPUT_TOTAL_BYTES
+                )));
+            }
             let bytes = std::fs::read(&path).map_err(|e| JudgeError::Staging(e.to_string()))?;
-            out.insert(rel_str, bytes);
+            collection.total += bytes.len() as u64;
+            collection.files.insert(rel_str, bytes);
         }
     }
     Ok(())
 }
 
-/// Read stdin/stdout capture files (small text files — capped).
+/// Read a text capture file, taking at most `cap_bytes` (bounded read — never
+/// loads more than the cap into memory; useful for diff summaries and logs,
+/// where silent truncation is acceptable).
 pub(crate) fn read_text_file(path: &Path, cap_bytes: usize) -> String {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let s = String::from_utf8_lossy(&bytes);
-            let truncated: String = s.chars().take(cap_bytes).collect();
-            truncated
-        }
+    match read_capped(path, cap_bytes) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) => String::new(),
     }
+}
+
+/// Read a text capture file for SCORING: errors out when the file exceeds
+/// `cap_bytes` rather than silently truncating a comparison (diff/verdicts
+/// for a run with oversized output must fail loudly, not score wrongly).
+pub(crate) fn read_text_file_checked(path: &Path, cap_bytes: usize) -> Result<String, JudgeError> {
+    let bytes = read_capped(path, cap_bytes)?;
+    if bytes.len() as u64 > cap_bytes as u64 {
+        return Err(JudgeError::Staging(format!(
+            "output file {} exceeds {} bytes",
+            path.display(),
+            cap_bytes
+        )));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn read_capped(path: &Path, cap: usize) -> Result<Vec<u8>, JudgeError> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .map_err(|e| JudgeError::Staging(format!("read {}: {e}", path.display())))?;
+    let mut buf = Vec::new();
+    let mut limited = file.take(cap as u64 + 1);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| JudgeError::Staging(format!("read {}: {e}", path.display())))?;
+    Ok(buf)
 }
 
 pub(crate) fn base64_decode(s: &str) -> Result<Vec<u8>, JudgeError> {
@@ -229,7 +317,7 @@ pub(crate) async fn prepare_and_compile(
         config,
         language,
         &image,
-        staging.root(),
+        staging,
         &compile_name,
         &source_name,
         config.compile_time_limit_ms,
@@ -299,9 +387,8 @@ pub async fn process_submission(
     let source = std::fs::read_to_string(&source_path)
         .map_err(|e| JudgeError::Source(format!("read {}: {e}", source_path.display())))?;
 
-    // Staging root (tmp dir — per-submission; never reused across submissions).
-    let staging_root = std::env::temp_dir().join(format!("prepass-judging-{submission_id}"));
-    let staging = StagingGuard::new(staging_root)?;
+    // Staging root (per-submission; never reused across submissions).
+    let staging = create_run_staging(config, &format!("prepass-judging-{submission_id}"))?;
 
     // Judge run row + status.
     let run_id = db::insert_judge_run(pool, submission_id, SubmissionStatus::Compiling).await?;
@@ -462,7 +549,7 @@ pub(crate) async fn execute_subtask(
             config.image_for(language),
             &run_name,
             &wrapper,
-            staging.root(),
+            staging.host_root(),
             st.memory_limit_mb as i64,
             st.time_limit_ms as u64,
         )
@@ -640,7 +727,10 @@ async fn compare_outputs(
         ComparisonType::Exact
         | ComparisonType::UnorderedLines
         | ComparisonType::NumericTolerance => {
-            let actual = read_text_file(&sub_dir.join("stdout.txt"), usize::MAX);
+            let actual = read_text_file_checked(
+                &sub_dir.join("stdout.txt"),
+                MAX_OUTPUT_FILE_BYTES as usize,
+            )?;
             let expected = st.expected_output.as_deref().unwrap_or("");
             match st.comparison {
                 ComparisonType::Exact => Ok(if scoring::exact_match(expected, &actual) {
@@ -775,7 +865,7 @@ async fn run_custom_evaluator(
         .map_err(|e| JudgeError::Staging(e.to_string()))?;
 
     let wrapper = format!(
-        "set +e\ncd /work/eval/{pos}\npython3 ./evaluator.py /work/eval/{pos}/submission /work/eval/{pos}/expected > ./stdout.txt 2> ./stderr.txt\nrc=$?\ncat /sys/fs/cgroup/memory.peak > ./.peakmem 2>/dev/null\nexit $rc"
+        "set +e\nulimit -f 16384\ncd /work/eval/{pos}\npython3 ./evaluator.py /work/eval/{pos}/submission /work/eval/{pos}/expected > ./stdout.txt 2> ./stderr.txt\nrc=$?\ncat /sys/fs/cgroup/memory.peak > ./.peakmem 2>/dev/null\nexit $rc"
     );
     let eval_name = container_name(ctx.name_seed, "eval", pos);
     let params = SandboxParams {
@@ -784,7 +874,7 @@ async fn run_custom_evaluator(
             config.image_python.as_str(),
             &eval_name,
             &wrapper,
-            staging.root(),
+            staging.host_root(),
             st.memory_limit_mb as i64,
             config.evaluator_time_limit_ms,
         )
@@ -839,10 +929,10 @@ fn run_wrapper(io: IoMode, launch: &str, pos: i32) -> String {
     let sub = format!("/work/sub/{pos}");
     match io {
         IoMode::Stdin => format!(
-            "set +e\ncd {sub}\n{launch} < ./input.txt > ./stdout.txt 2> ./stderr.txt\nrc=$?\ncat /sys/fs/cgroup/memory.peak > ./.peakmem 2>/dev/null\necho $rc > ./.exit\nexit $rc"
+            "set +e\nulimit -f 16384\ncd {sub}\n{launch} < ./input.txt > ./stdout.txt 2> ./stderr.txt\nrc=$?\ncat /sys/fs/cgroup/memory.peak > ./.peakmem 2>/dev/null\necho $rc > ./.exit\nexit $rc"
         ),
         IoMode::Files => format!(
-            "set +e\ncd {sub}\n{launch} > ./stdout.txt 2> ./stderr.txt\nrc=$?\ncat /sys/fs/cgroup/memory.peak > ./.peakmem 2>/dev/null\necho $rc > ./.exit\nexit $rc"
+            "set +e\nulimit -f 16384\ncd {sub}\n{launch} > ./stdout.txt 2> ./stderr.txt\nrc=$?\ncat /sys/fs/cgroup/memory.peak > ./.peakmem 2>/dev/null\necho $rc > ./.exit\nexit $rc"
         ),
         IoMode::Both => unreachable!("both mode is rejected by run_subtask"),
     }

@@ -5,6 +5,12 @@
 //! auto-checks. This worker BRPOPs the list and processes jobs one at a time
 //! (concurrency can be raised later; the sandbox does not benefit from
 //! over-subscription on a typical self-hosted box).
+//!
+//! Ops-grade behavior on startup:
+//!   - a docker CLI probe (fail fast when the daemon is unreachable)
+//!   - a reaper that fails any submissions stuck in compiling/running (the
+//!     previous worker died mid-run — the jobs must not linger forever)
+//!   - a periodic heartbeat file (drives the compose healthcheck)
 
 use std::sync::Arc;
 
@@ -20,6 +26,16 @@ pub async fn run_queue(
     config: Arc<WorkerConfig>,
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Fail fast when the docker daemon is unreachable — a worker that cannot
+    // spawn sandboxes is useless and would only log errors forever.
+    probe_docker(&config)?;
+
+    // Fail anything the previous worker left in flight. `queued` jobs are
+    // left alone — a new worker will pick them up.
+    fail_stale_in_flight(&pool).await?;
+
+    write_heartbeat(&config);
+
     let client = redis::Client::open(config.redis_url.clone())?;
     let mut conn = client
         .get_multiplexed_async_connection()
@@ -39,8 +55,11 @@ pub async fn run_queue(
                 }
             };
         let Some((_key, payload)) = popped else {
+            write_heartbeat(&config);
             continue; // timeout — no job arrived
         };
+
+        write_heartbeat(&config);
 
         let job: JobPayload = match serde_json::from_str(&payload) {
             Ok(j) => j,
@@ -57,6 +76,70 @@ pub async fn run_queue(
         } else {
             tracing::warn!(payload = %payload, "discarding job with neither submission_id nor curation_request_id");
         }
+    }
+}
+
+/// Fail fast when the docker CLI cannot talk to a daemon. Jobs would waste
+/// resources and the submission would rot in some non-terminal state.
+fn probe_docker(config: &WorkerConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let out = std::process::Command::new(&config.docker_bin)
+        .args(["info"])
+        .output()
+        .map_err(|e| format!("docker CLI probe failed to spawn: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "docker CLI probe failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Mark submissions that were in flight when the previous worker died as
+/// failed, with a reason. Queued jobs are left alone.
+///
+/// Public so integration tests can drive it directly.
+pub async fn fail_stale_in_flight(
+    pool: &sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let reason = "worker restarted — the submission was interrupted";
+    let rows = sqlx::query(
+        "UPDATE submissions SET status = 'failed', failure_reason = $1 \
+         WHERE status IN ('compiling', 'running') \
+         RETURNING id",
+    )
+    .bind(reason)
+    .fetch_all(pool)
+    .await?;
+
+    // A submission's in-flight judge runs must end too.
+    sqlx::query(
+        "UPDATE judge_runs SET status = 'failed' WHERE status IN ('compiling', 'running') \
+         AND submission_id IN (SELECT id FROM submissions WHERE status = 'failed')",
+    )
+    .execute(pool)
+    .await?;
+
+    if !rows.is_empty() {
+        tracing::warn!(
+            count = rows.len(),
+            "marked stale in-flight submissions as failed (previous worker died)"
+        );
+    }
+    Ok(())
+}
+
+/// Write the liveness heartbeat (current unix epoch seconds) so the compose
+/// healthcheck can report the worker as alive. Never fails the queue loop.
+fn write_heartbeat(config: &WorkerConfig) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Err(e) = std::fs::write(&config.heartbeat_file, now.to_string()) {
+        tracing::warn!(path = %config.heartbeat_file, error = %e, "could not write worker heartbeat");
     }
 }
 

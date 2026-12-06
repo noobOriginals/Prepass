@@ -39,6 +39,8 @@ fn app(db: &TestDb) -> Router {
             .to_string_lossy()
             .into_owned(),
         max_upload_bytes: 262_144,
+        static_dir: None,
+        environment: "test".to_string(),
     };
     let state = AppState::new(db.pool.clone(), config);
     prepass_api::router(state)

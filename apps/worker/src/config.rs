@@ -23,6 +23,19 @@ pub struct WorkerConfig {
     pub image_java: String,
     /// Path to the docker CLI used to spawn sandbox containers.
     pub docker_bin: String,
+    /// Worker-side staging root (container view). Staged files are written
+    /// under here; the sandbox bind-mounts it at `/work`.
+    pub staging_dir: String,
+    /// Host-side staging root — the `-v` argument source. When unset the
+    /// container path is used (host-run worker, dev default).
+    pub staging_host_dir: Option<String>,
+    /// Named docker volume holding the host-side staging dir. When set (and
+    /// no explicit `staging_host_dir`), the host mountpoint is resolved via
+    /// `docker volume inspect`. Used by the production compose profile.
+    pub staging_volume: Option<String>,
+    /// File the worker writes its liveness heartbeat into (epoch seconds).
+    /// The compose healthcheck reads this — see deploy/docker-compose.yml.
+    pub heartbeat_file: String,
     /// Subtask time budget for the *evaluator* run, in ms. Kept separate
     /// from the submission time limit so a slow evaluator cannot be
     /// mistaken for a slow solution.
@@ -38,6 +51,21 @@ impl WorkerConfig {
     pub fn from_env() -> Self {
         let database_url = required("DATABASE_URL");
         let redis_url = required("REDIS_URL");
+        let staging_dir = env::var("STAGING_DIR").unwrap_or_else(|_| "./var/staging".to_string());
+        let staging_host_dir = env::var("STAGING_HOST_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let staging_volume = env::var("STAGING_VOLUME")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let heartbeat_file = env::var("WORKER_HEARTBEAT_FILE")
+            .unwrap_or_else(|_| "/tmp/prepass-worker-heartbeat".to_string());
+        tracing::info!(
+            staging_dir = %staging_dir,
+            staging_host_dir = ?staging_host_dir,
+            staging_volume = ?staging_volume,
+            "staging layout"
+        );
         let redis_queue = env::var("REDIS_QUEUE").unwrap_or_else(|_| "prepass:judge".to_string());
         let harness_memory_max_mb = env::var("HARNESS_MEMORY_MAX_MB")
             .ok()
@@ -48,11 +76,19 @@ impl WorkerConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(30_000);
-        let image_python =
-            env::var("SANDBOX_IMAGE_PYTHON").unwrap_or_else(|_| "python:3.12-alpine".to_string());
-        let image_cpp = env::var("SANDBOX_IMAGE_CPP").unwrap_or_else(|_| "gcc:14".to_string());
-        let image_java = env::var("SANDBOX_IMAGE_JAVA")
-            .unwrap_or_else(|_| "eclipse-temurin:21-jdk-alpine".to_string());
+        // Defaults are digest-pinned (not floating tags) — see docs/DEPLOY.md §5.
+        let image_python = env::var("SANDBOX_IMAGE_PYTHON").unwrap_or_else(|_| {
+            "python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89"
+                .to_string()
+        });
+        let image_cpp = env::var("SANDBOX_IMAGE_CPP").unwrap_or_else(|_| {
+            "gcc:14@sha256:23d8491750e365f14d8c923822163e5d2df7668df379d848ce4838adb621f65b"
+                .to_string()
+        });
+        let image_java = env::var("SANDBOX_IMAGE_JAVA").unwrap_or_else(|_| {
+            "eclipse-temurin:21-jdk-alpine@sha256:c07bb82e004a166b5d3d63b84ad70e2e822f228505e2e0c0b8dfdc2890d22f13"
+                .to_string()
+        });
         let docker_bin = env::var("DOCKER_BIN").unwrap_or_else(|_| "docker".to_string());
         let evaluator_time_limit_ms = env::var("JUDGE_EVALUATOR_TIME_LIMIT_MS")
             .ok()
@@ -65,12 +101,16 @@ impl WorkerConfig {
             redis_queue,
             harness_memory_max_mb,
             storage_dir,
+            staging_dir,
+            staging_host_dir,
+            staging_volume,
             compile_time_limit_ms,
             image_python,
             image_cpp,
             image_java,
             docker_bin,
             evaluator_time_limit_ms,
+            heartbeat_file,
         }
     }
 

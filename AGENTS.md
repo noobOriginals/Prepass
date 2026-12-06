@@ -110,7 +110,7 @@ read it at session start. It is updated in the same commit as phase completions 
   - Deliverables: admin API/UI to manage curators (role changes), view jobs/submissions (status, throughput), edit `RateLimitConfig` (submission_per_user_hour, default 15, admin-configurable) with audit trail (`updated_by`); moderator tools as specified.
   - Acceptance: admin can change rate limit and see it enforced; role changes take effect on next request; admin sees live job/submission counts.
 
-- [ ] **Phase 8 — Hardening & deploy**
+- [x] **Phase 8 — Hardening & deploy**
   - Goal: production-ready self-hosted deployment.
   - Deliverables: production Dockerfile(s), docker-compose production profile, env-based config docs, health checks, sandbox base images pinned, README with self-hosted deployment steps, graceful degradation for worker outages, security review pass (untrusted code confinement, auth session handling, upload validation).
   - Acceptance: fresh VM can be deployed from docs; `docker compose up` works with no host-bound paths; end-to-end smoke test (register → create statement → upload → results) passes in CI or locally.

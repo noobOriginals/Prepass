@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::config::WorkerConfig;
 use crate::db::{self, CheckStatementRecord};
 use crate::models::{Language, SubtaskRecord, SubtaskVerdict};
-use crate::runner::{execute_subtask, prepare_and_compile, JudgeError, RunCtx, StagingGuard};
+use crate::runner::{create_run_staging, execute_subtask, prepare_and_compile, JudgeError, RunCtx};
 
 // Provenance ---------------------------------------------------------------
 
@@ -144,10 +144,10 @@ async fn run_one_solution(
     statement: &CheckStatementRecord,
     subtasks: &[SubtaskRecord],
 ) -> Result<SolutionCheckOutcome, CheckError> {
-    let staging_root = std::env::temp_dir().join(format!(
-        "prepass-curation-check-{request_id}-solution-{index}"
-    ));
-    let staging = StagingGuard::new(staging_root)?;
+    let staging = create_run_staging(
+        config,
+        &format!("prepass-curation-check-{request_id}-solution-{index}"),
+    )?;
 
     let (prepared, compile_failure) =
         prepare_and_compile(config, &staging, statement.language, source, request_id).await?;

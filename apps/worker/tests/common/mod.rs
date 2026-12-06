@@ -1,5 +1,9 @@
 //! Shared test helpers for the judging engine integration tests.
 //!
+//! Not every test binary uses every helper — dead-code warnings are expected.
+#![allow(dead_code)]
+
+//!
 //! These tests only run when the sandbox is available:
 //!   - PREPASS_RUN_DOCKER_TESTS=1
 //!   - docker CLI on PATH and a running Docker daemon

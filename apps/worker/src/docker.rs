@@ -170,6 +170,8 @@ pub async fn run_sandbox(
     let timed_out = {
         let mut child = Command::new(docker_bin)
             .args(["wait", &container_id])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| SandboxError::Spawn(e.to_string()))?;
         let done =

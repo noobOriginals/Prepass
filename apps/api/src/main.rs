@@ -27,6 +27,17 @@ async fn main() {
         .expect("failed to connect to Postgres");
 
     let state = AppState::new(pool, config);
+    if let Some(dir) = state.config.static_dir.as_deref() {
+        let index = std::path::Path::new(dir).join("index.html");
+        if index.is_file() {
+            tracing::info!(dir = %dir, "serving SPA from static directory");
+        } else {
+            tracing::warn!(
+                dir = %dir,
+                "STATIC_DIR is set but index.html is missing — static serving will 404"
+            );
+        }
+    }
     let app = prepass_api::router(state);
 
     let listener = tokio::net::TcpListener::bind(&addr)

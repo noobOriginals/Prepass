@@ -103,6 +103,15 @@ pub async fn login(
     let email = payload.email.trim().to_lowercase();
     let password = &payload.password;
 
+    // Per-email login throttle — checked before any work so brute-force
+    // attempts are rejected cheaply (argon2id cost is deliberately bounded,
+    // not zero). Attempts are recorded regardless of outcome.
+    if !state.login_throttle.check(&email) {
+        return Err(ApiError::TooManyRequests(
+            "too many login attempts — try again later".to_string(),
+        ));
+    }
+
     if password.is_empty() {
         return Err(ApiError::Unauthorized(
             "invalid email or password".to_string(),

@@ -30,9 +30,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 5 — Submissions & results | ✅ Done | `053c282` |
 | 6 — Curation workflow | ✅ Done | `5efe20f` |
 | 7 — Admin & rate limits | ✅ Done | `aeffb04` |
-| 8 — Hardening & deploy | Not started | — |
+| 8 — Hardening & deploy | ✅ Done | _(see git log)_ |
 
-**Next up: Phase 8 — Hardening & deploy**
+**Next up: done — all phases complete**
 
 ## Phase details
 
@@ -500,8 +500,38 @@ cargo test -p prepass-api --test admin                # admin suite alone
 - Role changes reuse the existing per-request role re-read (`AuthUser::from_headers`) so a
   promoted/demoted user's access flips on their very next request — asserted by tests.
 
-### Remaining phases — Not started
+### Phase 8 — Hardening & deploy — ✅ Done
 
-| Phase | One-line scope |
-|---|---|
-| 8 — Hardening & deploy | Production Dockerfiles, compose profile, env-based config, health checks, security review pass, fresh-VM deploy doc |
+**Scope**: production-ready self-hosted deployment — Dockerfiles, compose profile, env-based config, health checks, sandbox image pinning, graceful degradation, security review pass, fresh-VM deploy doc.
+
+**Done**
+- **Frontend serving redesigned to match PLAN.md §4** — the API serves the built SvelteKit SPA at `/` (`apps/web` switched from adapter-node to **adapter-static** with an SPA fallback; no gateway, one public origin). The vite dev proxy is unchanged (dev still runs the SvelteKit dev server). Unknown `/api/*` paths answer JSON 404 (never the SPA shell); SPA fallback applies only to non-API paths; real `/_app/*` assets serve correctly.
+- **API security** — security-headers middleware on every response (API + SPA + assets): CSP (`default-src 'self'`, see note on the inline SPA boot script), `nosniff`, `DENY` frame, referrer policy, permissions-policy, COOP. CSP: `script-src 'self' 'unsafe-inline'` (the SPA's inline boot script requires it — documented in docs/DEPLOY.md).
+- **Login throttle** — per-email sliding window in the API (`auth/throttle.rs`; 10 attempts / 15 min), applied to `/api/auth/login` before any expensive work; attempts recorded regardless of outcome so a success cannot reset an attacker's window. `X-Forwarded-For` is never trusted (per-email, not per-IP).
+- **Production-mode guard** — `ENVIRONMENT=production` (set by the compose profile) fails fast at startup on weak/default JWT secrets and warns loudly on relative STORAGE_DIR/missing STATIC_DIR (`config.rs`).
+- **Health/readiness** — `GET /health` (liveness) retained; `GET /health/ready` (DB check; Redis reported, not gated — a Redis blip must not take the API out). Compose healthchecks: api (`/health/ready`), worker (heartbeat file), postgres/redis (as before).
+- **Worker hardening** — digest-pinned sandbox images (defaults + Makefile + compose env); staging layout split into worker-side path (`STAGING_DIR`, e.g. `/data/staging`) vs host-side path (`STAGING_HOST_DIR` or `STAGING_VOLUME` resolved via `docker volume inspect`) — the bind-mount argument no longer depends on host paths; stale in-flight reaper (`compiling/running` → `failed` with reason at worker startup; `queued` left alone); heartbeat file (~1s) driving the compose healthcheck; docker-CLI probe at startup (fail fast); `ulimit -f` output caps in the run/compile/evaluator wrappers; per-file/total output caps (8 MiB / 32 MiB) with bounded reads (never load an unbounded file); `docker wait` stdio silenced (no more stray `0` lines).
+- **Production Dockerfiles** (`docker/`) — multi-stage builds: API image = frontend build + Rust binaries + SPA build + migrations (`migrate`/`seed` bins included, `MIGRATIONS_DIR=/app/migrations` so the path is not baked from the build tree); worker image = Rust binary + static docker CLI (x86_64; arm64 noted); both debian:bookworm-slim, non-root for the API (uid 1000), root for the worker (only because of the docker socket — untrusted code never runs in it).
+- **Production compose** (`deploy/`) — `name: prepass-prod`, explicit named volumes (`prepass-prod-pgdata`, `prepass-prod-redisdata`, `prepass-sources`, `prepass-staging`), no host-bound mounts except `/var/run/docker.sock` (documented as irreducible), loopback-only publish, restart policies, `migrate` as a one-shot service (api/worker `depends_on: service_completed_successfully`). Distinct project from the dev stack (which stays `prepass`).
+- **Smoke gate** — `scripts/smoke.sh` + `make smoke`: register → create/publish statement → upload trivial python solution → judge → results = 100% all-correct. Run locally (verified 3× including rebuilt images) and wired into CI as the `smoke` job (main branch + manual dispatch, teardown `down -v`). Also runs `./scripts/smoke.sh` locally.
+- **Docs** — `docs/DEPLOY.md` (deploy guide: first deploy, admin seeding, health checks, digest-bump procedure, upgrade/rollback, ops cheat sheet); `deploy/.env.example` (full annotated config); README deployment section; `.env.example` rewritten for the full var surface.
+
+**Tests** — 122 cargo assertions/tests green + frontend `svelte-check` + `pnpm build`. New: health/readiness + security headers (SPA + assets + APIs + 404 fallback), throttle (2 integration), reaper (1), staging layout (3), and existing suites unchanged.
+
+**Key files**: `docker/{api,worker}.Dockerfile`, `docker/healthcheck-worker.sh`, `deploy/docker-compose.yml`, `deploy/.env.example`, `docs/DEPLOY.md`, `apps/api/src/{lib.rs,config.rs,state.rs,handlers/health.rs,auth/throttle.rs}`, `apps/worker/src/{staging.rs,queue.rs,config.rs}`, `apps/api/tests/{health,throttle}.rs`, `apps/worker/tests/reaper.rs`, `scripts/smoke.sh`
+
+**Verify by**:
+```sh
+make check                                   # fmt + clippy + tests + frontend
+make deploy-up && make smoke                 # production stack + end-to-end gate
+docker compose -f deploy/docker-compose.yml ps   # all services healthy
+```
+
+**Notes / gotchas**
+- `deploy/.env` (local, gitignored) is REQUIRED by the compose file — `make deploy-up` without it fails with a clear interpolation error. CI renders a throwaway `deploy/.env` (junk values, never real secrets).
+- The dev stack (`docker-compose.yml`, project `prepass`) and the production stack (`deploy/`, project `prepass-prod`) share no containers/volumes — don't point both at the same Postgres.
+- Digest pins: the worker defaults, `Makefile`, `deploy/docker-compose.yml` env defaults and `.env.example`/`deploy/.env.example` all carry the same pins — `docs/DEPLOY.md §5` documents the bump procedure (`docker buildx imagetools inspect <tag>`).
+- `docker wait`/`docker kill` stdout was leaked into the worker's stdout — silenced (`Stdio::null()`).
+- SPA boot requires `script-src 'unsafe-inline'` — documented in docs/DEPLOY.md; a nonce-based CSP would require serving the HTML through the API with an injected nonce (not worth it for a same-origin self-hosted app).
+- Known caps: stdout/output files are bounded at read-back (8 MiB per-file / 32 MiB total) and by `ulimit -f` inside the sandbox; a program that fills the staging dir during the run between the cap and deletion is the one remaining disk-fill vector (documented; mitigated by tmpfs /tmp 24m + ulimit).
+

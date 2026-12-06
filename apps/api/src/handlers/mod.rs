@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod auth;
 pub mod curation;
+pub mod health;
 pub mod statements;
 pub mod submissions;
 pub mod users;

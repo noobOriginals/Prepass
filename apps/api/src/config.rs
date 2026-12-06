@@ -1,8 +1,21 @@
 //! Configuration loaded from environment variables (never hardcoded).
 //!
-//! See `.env.example` for the full list.
+//! See `deploy/.env.example` for the full list and `docs/DEPLOY.md` for the
+//! production deployment guide.
 
 use std::env;
+
+/// Environment names that change safety-critical behavior. Anything other
+/// than "production" is treated as development (defaults may be insecure).
+pub const ENVIRONMENT_PRODUCTION: &str = "production";
+
+/// The development-only JWT secret from `.env.example`. Refused in production.
+const KNOWN_DEV_SECRETS: &[&str] = &[
+    "dev-only-change-me-please",
+    "change-me",
+    "change-me-please",
+    "secret",
+];
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -23,6 +36,13 @@ pub struct Config {
     pub storage_dir: String,
     /// Maximum accepted upload size in bytes (docs/PLAN.md §7 — single file).
     pub max_upload_bytes: i64,
+    /// Path to the built SvelteKit SPA to serve at `/` (relative to the working
+    /// directory). When unset the API serves JSON only (dev mode — the SvelteKit
+    /// dev server is used instead).
+    pub static_dir: Option<String>,
+    /// Deployment environment. `production` turns on the fail-fast safety
+    /// guards (weak secrets, dev-default host, etc.).
+    pub environment: String,
 }
 
 impl Config {
@@ -55,8 +75,12 @@ impl Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(262_144);
+        let static_dir = env::var("STATIC_DIR").ok().filter(|v| !v.trim().is_empty());
+        let environment = env::var("ENVIRONMENT")
+            .unwrap_or_else(|_| "development".to_string())
+            .to_ascii_lowercase();
 
-        Self {
+        let config = Self {
             database_url,
             api_host,
             api_port,
@@ -67,6 +91,50 @@ impl Config {
             redis_queue,
             storage_dir,
             max_upload_bytes,
+            static_dir,
+            environment,
+        };
+
+        if config.is_production() {
+            config.validate_production();
+        }
+        config
+    }
+
+    pub fn is_production(&self) -> bool {
+        self.environment == ENVIRONMENT_PRODUCTION
+    }
+
+    /// Fail fast on safety-critical misconfigurations for production deploys.
+    /// Called only when `ENVIRONMENT=production`.
+    fn validate_production(&self) {
+        let mut problems = Vec::new();
+
+        if self.jwt_secret.len() < 32 || KNOWN_DEV_SECRETS.contains(&self.jwt_secret.as_str()) {
+            problems.push(
+                "JWT_SECRET is too weak or a known dev default (need >= 32 chars from a CSPRNG, e.g. `openssl rand -base64 48`)",
+            );
+        }
+        // A relative STORAGE_DIR resolves against the working directory of
+        // whatever process starts the API — not necessarily the deployment's
+        // intended data root. Fail-fast is overkill; warn loudly instead.
+        if self.storage_dir.starts_with('.') {
+            tracing::warn!(dir = %self.storage_dir, "STORAGE_DIR is relative — use an absolute path or a mounted volume in production");
+        }
+
+        if self.static_dir.is_none() {
+            tracing::warn!(
+                "STATIC_DIR is not set — the API serves JSON only; no frontend will be served"
+            );
+        }
+
+        if !problems.is_empty() {
+            for p in &problems {
+                eprintln!("production config error: {p}");
+            }
+            panic!(
+                "production configuration is invalid (see errors above) — do NOT deploy until fixed"
+            );
         }
     }
 }

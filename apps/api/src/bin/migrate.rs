@@ -7,7 +7,11 @@
 use std::path::PathBuf;
 
 fn migrations_dir() -> PathBuf {
-    // migrations/ lives at the repository root: apps/api/../../migrations
+    // Explicit override (production images set MIGRATIONS_DIR=/app/migrations).
+    // Otherwise, migrations/ lives at the repository root: apps/api/../../migrations
+    if let Ok(dir) = std::env::var("MIGRATIONS_DIR") {
+        return PathBuf::from(dir);
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")

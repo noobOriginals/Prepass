@@ -1,14 +1,14 @@
-.PHONY: help up down logs dev dev-web build test test-judging check lint web-check fmt clippy hooks progress clean db-migrate db-seed
+.PHONY: help up down logs dev dev-web build test test-judging check lint web-check fmt clippy hooks progress clean db-migrate db-seed deploy-up deploy-down deploy-migrate deploy-logs smoke
 
 # --- configuration -----------------------------------------------------------
 
 DC := docker compose
-# Pinned sandbox images — match the worker's defaults (docs/PLAN.md §5).
-# The worker resolves SANDBOX_IMAGE_* from the env; these defaults keep the
-# image check consistent with a stock .env. Override on the command line.
-SANDBOX_IMAGE_PYTHON ?= python:3.12-alpine
-SANDBOX_IMAGE_CPP ?= gcc:14
-SANDBOX_IMAGE_JAVA ?= eclipse-temurin:21-jdk-alpine
+# Pinned sandbox images — match the worker's defaults (docs/DEPLOY.md §5).
+# The worker resolves SANDBOX_IMAGE_* from the env; the digest-pinned defaults
+# keep the image check consistent with a stock .env. Override on the command line.
+SANDBOX_IMAGE_PYTHON ?= python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
+SANDBOX_IMAGE_CPP ?= gcc:14@sha256:23d8491750e365f14d8c923822163e5d2df7668df379d848ce4838adb621f65b
+SANDBOX_IMAGE_JAVA ?= eclipse-temurin:21-jdk-alpine@sha256:c07bb82e004a166b5d3d63b84ad70e2e822f228505e2e0c0b8dfdc2890d22f13
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -38,6 +38,20 @@ down: ## Stop dev services
 
 logs: ## Tail dev service logs
 	$(DC) logs -f
+
+# --- production deploy (Phase 8) ------------------------------------------------
+
+deploy-up: ## Build + start the production stack (requires deploy/.env — see docs/DEPLOY.md)
+	$(DC) -f deploy/docker-compose.yml up -d --build
+
+deploy-down: ## Stop the production stack (data persists in the named volumes)
+	$(DC) -f deploy/docker-compose.yml down
+
+deploy-migrate: ## One-shot: apply SQL migrations (runs automatically on deploy-up)
+	$(DC) -f deploy/docker-compose.yml run --rm migrate
+
+deploy-logs: ## Tail production logs
+	$(DC) -f deploy/docker-compose.yml logs -f
 
 # --- development -------------------------------------------------------------
 
@@ -90,6 +104,9 @@ build: ## Build Rust workspace + frontend
 
 hooks: ## Install git pre-commit/pre-push hooks (lint+frontend on commit; test+build on push)
 	./scripts/install-hooks.sh
+
+smoke: ## End-to-end production smoke test (needs the production stack running; scripts/smoke.sh)
+	./scripts/smoke.sh
 
 progress: ## Print current phase status (docs/PROGRESS.md)
 	cat docs/PROGRESS.md

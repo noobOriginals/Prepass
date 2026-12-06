@@ -1,0 +1,140 @@
+# Prepass — production profile (self-hosted single VM).
+#
+# Usage (see docs/DEPLOY.md):
+#   cp deploy/.env.example deploy/.env   # then edit — at minimum JWT_SECRET + POSTGRES_PASSWORD
+#   make deploy-up                       # or: docker compose -f deploy/docker-compose.yml up -d
+#   make deploy-migrate                  # one-shot migration (also runs via depends_on)
+#
+# Services: postgres + redis (data in named volumes) + api (serves the JSON API
+# and the built SPA at /) + worker (judge jobs; needs the host docker socket).
+# No host paths are mounted — the only host-bound anything is the docker
+# socket itself (required for sandbox spawning; documented in docs/DEPLOY.md).
+
+name: prepass-prod
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    environment:
+      POSTGRES_USER: prepass
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_DB: prepass
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [internal]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prepass -d prepass"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    volumes:
+      - redisdata:/data
+    networks: [internal]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    image: ${PREPASS_API_IMAGE:-prepass-api:latest}
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    command: ["migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://prepass:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/prepass
+    networks: [internal]
+    restart: "no"
+
+  api:
+    image: ${PREPASS_API_IMAGE:-prepass-api:latest}
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      ENVIRONMENT: production
+      DATABASE_URL: postgres://prepass:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/prepass
+      REDIS_URL: redis://redis:6379
+      REDIS_QUEUE: ${REDIS_QUEUE:-prepass:judge}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in deploy/.env}
+      JWT_ACCESS_TTL_SECS: ${JWT_ACCESS_TTL_SECS:-900}
+      API_HOST: 0.0.0.0
+      API_PORT: "8080"
+      HARNESS_MEMORY_MAX_MB: ${HARNESS_MEMORY_MAX_MB:-2048}
+      STORAGE_DIR: /data/sources
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-262144}
+      STATIC_DIR: /app/static
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      # Loopback-only by default: front with a reverse proxy for TLS.
+      # Change the left side (e.g. "443:8080") or bind 0.0.0.0 when behind
+      # a trusted network — see docs/DEPLOY.md.
+      - "127.0.0.1:${WEB_PORT:-8080}:8080"
+    volumes:
+      - sources:/data/sources
+    networks: [internal]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/ready"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  worker:
+    image: ${PREPASS_WORKER_IMAGE:-prepass-worker:latest}
+    build:
+      context: ..
+      dockerfile: docker/worker.Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://prepass:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/prepass
+      REDIS_URL: redis://redis:6379
+      REDIS_QUEUE: ${REDIS_QUEUE:-prepass:judge}
+      HARNESS_MEMORY_MAX_MB: ${HARNESS_MEMORY_MAX_MB:-2048}
+      STORAGE_DIR: /data/sources
+      STAGING_DIR: /data/staging
+      STAGING_VOLUME: prepass-staging
+      WORKER_HEARTBEAT_FILE: /tmp/prepass-worker-heartbeat
+      SANDBOX_IMAGE_PYTHON: ${SANDBOX_IMAGE_PYTHON:-python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89}
+      SANDBOX_IMAGE_CPP: ${SANDBOX_IMAGE_CPP:-gcc:14@sha256:23d8491750e365f14d8c923822163e5d2df7668df379d848ce4838adb621f65b}
+      SANDBOX_IMAGE_JAVA: ${SANDBOX_IMAGE_JAVA:-eclipse-temurin:21-jdk-alpine@sha256:c07bb82e004a166b5d3d63b84ad70e2e822f228505e2e0c0b8dfdc2890d22f13}
+      JUDGE_COMPILE_TIME_LIMIT_MS: ${JUDGE_COMPILE_TIME_LIMIT_MS:-30000}
+      JUDGE_EVALUATOR_TIME_LIMIT_MS: ${JUDGE_EVALUATOR_TIME_LIMIT_MS:-10000}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - staging:/data/staging
+      - sources:/data/sources
+      # Host docker socket — required for spawning sandbox containers.
+      # This is the ONE host-bound mount and it is irreducible (see docs/DEPLOY.md §4).
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [internal]
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+    name: prepass-prod-pgdata
+  redisdata:
+    name: prepass-prod-redisdata
+  sources:
+    name: prepass-sources
+  staging:
+    name: prepass-staging
+
+networks:
+  internal:
+    driver: bridge

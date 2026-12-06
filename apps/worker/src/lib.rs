@@ -13,3 +13,4 @@ pub mod models;
 pub mod queue;
 pub mod runner;
 pub mod scoring;
+pub mod staging;

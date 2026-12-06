@@ -6,8 +6,6 @@
 //! compile is harness machinery — it is NOT scored, and uses the harness
 //! memory ceiling rather than a subtask's (tight) runtime limit.
 
-use std::path::Path;
-
 use crate::config::WorkerConfig;
 use crate::docker::{run_sandbox, SandboxParams};
 use crate::models::Language;
@@ -24,7 +22,7 @@ pub struct CompileOutcome {
 /// file (e.g. `solution.cpp` or `Main.java` — javac requires the file name
 /// to match the public class).
 pub fn compile_command(language: Language, source_file: &str) -> String {
-    match language {
+    let command = match language {
         Language::Cpp => {
             format!(
                 "g++ -O2 -std=c++20 -o /work/compiled/solution.bin /work/{source_file} 2> /work/compiled/.compiler_stderr"
@@ -36,16 +34,19 @@ pub fn compile_command(language: Language, source_file: &str) -> String {
             )
         }
         Language::Python => unreachable!("python is never compiled"),
-    }
+    };
+    // Per-file output cap (SIGXFSZ) — compiler stderr and artifacts are
+    // bounded by this so a pathological source cannot fill the host disk.
+    format!("set +e\nulimit -f 16384\n{command}")
 }
 
 /// Run the compile in its own sandbox and report the outcome. Never runs
 /// host-side.
-pub async fn compile_source(
+pub(crate) async fn compile_source(
     config: &WorkerConfig,
     language: Language,
     image: &str,
-    staging_dir: &Path,
+    staging: &crate::runner::StagingGuard,
     container_name: &str,
     source_file: &str,
     time_limit_ms: u64,
@@ -55,13 +56,13 @@ pub async fn compile_source(
         image,
         container_name,
         &command,
-        staging_dir,
+        staging.host_root(),
         config.harness_memory_max_mb,
         time_limit_ms,
     );
     let outcome = run_sandbox(&config.docker_bin, &params).await?;
     let compiler_stderr_tail =
-        std::fs::read_to_string(staging_dir.join("compiled").join(".compiler_stderr"))
+        std::fs::read_to_string(staging.root().join("compiled").join(".compiler_stderr"))
             .unwrap_or_default();
     let ok = !outcome.timed_out && !outcome.oom_killed && outcome.exit_code == 0;
     Ok(CompileOutcome {

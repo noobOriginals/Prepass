@@ -6,6 +6,7 @@
 
 pub mod jwt;
 pub mod password;
+pub mod throttle;
 
 use axum::http::{header::AUTHORIZATION, HeaderMap};
 use uuid::Uuid;
