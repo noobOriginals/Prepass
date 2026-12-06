@@ -14,7 +14,7 @@ pub mod state;
 pub mod storage;
 pub mod validation;
 
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::Router;
 use state::AppState;
 
@@ -29,6 +29,16 @@ pub fn router(state: AppState) -> Router {
             get(handlers::auth::me).patch(handlers::auth::update_me),
         )
         .route("/api/users", get(handlers::users::list_users))
+        // Admin & moderator tooling (Phase 7).
+        .route("/api/admin/stats", get(handlers::admin::get_stats))
+        .route(
+            "/api/admin/rate-limit",
+            get(handlers::admin::get_rate_limit).put(handlers::admin::update_rate_limit),
+        )
+        .route(
+            "/api/admin/users/{id}/role",
+            patch(handlers::admin::update_user_role),
+        )
         // Submissions & results (Phase 5).
         .route(
             "/api/statements/{slug}/submissions",

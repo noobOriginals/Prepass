@@ -52,3 +52,15 @@ pub async fn enqueue_curation_check(
     })?;
     Ok(())
 }
+
+/// Number of jobs waiting in the judging queue. Returns `None` when the
+/// queue is unreachable or not configured — the admin overview renders this
+/// as "unknown", never as a crash.
+pub async fn queue_depth(redis_url: &str, queue: &str) -> Option<i64> {
+    if redis_url.is_empty() {
+        return None;
+    }
+    let client = redis::Client::open(redis_url).ok()?;
+    let mut conn = client.get_multiplexed_async_connection().await.ok()?;
+    conn.llen::<_, i64>(queue).await.ok()
+}

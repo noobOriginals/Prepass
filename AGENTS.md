@@ -105,7 +105,7 @@ read it at session start. It is updated in the same commit as phase completions 
   - Deliverables: "submit for curation" flow (statement text + subtasks + reference solutions + evaluator); auto-check: reference solution(s) run in sandbox against all subtasks (failure → rejected with detail); curator review screen (text, scorer, example, hidden subtasks) with approve/reject + note; approval moves statement to Curated category (author remains original uploader); rejection returns to author with feedback; user-created statements carry "not curator-verified" badge + liability disclaimer everywhere they appear; approval flips badge to "curator-verified".
   - Acceptance: auto-check blocks broken statements; curator approve/reject works end-to-end; badges/disclaimers render in browse, statement header, and results.
 
-- [ ] **Phase 7 — Admin & rate limits**
+- [x] **Phase 7 — Admin & rate limits**
   - Goal: admin tooling.
   - Deliverables: admin API/UI to manage curators (role changes), view jobs/submissions (status, throughput), edit `RateLimitConfig` (submission_per_user_hour, default 15, admin-configurable) with audit trail (`updated_by`); moderator tools as specified.
   - Acceptance: admin can change rate limit and see it enforced; role changes take effect on next request; admin sees live job/submission counts.

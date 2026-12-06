@@ -264,3 +264,43 @@ export interface CurationRequestDetail {
   request: CurationRequest;
   statement: AuthorStatement;
 }
+
+// ---------------------------------------------------------------- admin (Phase 7)
+
+export interface AuditActor {
+  id: string;
+  handle: string;
+}
+
+export interface RateLimitView {
+  key: string;
+  value: number;
+  updated_by: AuditActor | null;
+  updated_at: string;
+}
+
+export interface SubmissionStats {
+  total: number;
+  queued: number;
+  compiling: number;
+  running: number;
+  scored: number;
+  failed: number;
+  last_hour: number;
+  last_24h: number;
+  last_7d: number;
+}
+
+export interface JudgeRunStats {
+  total: number;
+  last_24h: number;
+  avg_duration_ms: number | null;
+}
+
+export interface AdminStats {
+  users: number;
+  submissions: SubmissionStats;
+  judge_runs: JudgeRunStats;
+  /** Jobs waiting in the judging queue right now; null when unreachable/unconfigured. */
+  queue_depth: number | null;
+}

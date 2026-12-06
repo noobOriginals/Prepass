@@ -29,10 +29,10 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 4 — Judging engine | ✅ Done | `65d359d` |
 | 5 — Submissions & results | ✅ Done | `053c282` |
 | 6 — Curation workflow | ✅ Done | `5efe20f` |
-| 7 — Admin & rate limits | Not started | — |
+| 7 — Admin & rate limits | ✅ Done | (this commit) |
 | 8 — Hardening & deploy | Not started | — |
 
-**Next up: Phase 7 — Admin & rate limits**
+**Next up: Phase 8 — Hardening & deploy**
 
 ## Phase details
 
@@ -445,10 +445,63 @@ pnpm --dir apps/web build
   default body limit and then by the handler — the handler is the one that
   produces the clear 413 message.
 
+### Phase 7 — Admin & rate limits — ✅ Done
+
+**Scope**: admin UI/API for manage curators (role changes), view jobs/submissions
+(status, throughput), and edit `RateLimitConfig` with an audit trail (`updated_by`).
+
+**Done**
+- **API** (`apps/api/src/handlers/admin.rs`):
+  - `GET /api/admin/stats` — admin + moderator (read-only). Users total, submissions
+    by status (queued/compiling/running/scored/failed) + throughput (last hour /
+    24h / 7d), judge-run totals + avg duration, and the current queue depth
+    (Redis `LLEN`; `null` when unreachable/unconfigured — never a crash).
+  - `GET /api/admin/rate-limit` — admin + moderator. Returns `{key, value, updated_by, updated_at}`.
+  - `PUT /api/admin/rate-limit` — admin only. Validates 1..=1000 (rejects 0/negative/typo-scale
+    values), upserts into `rate_limit_configs`, sets `updated_by = caller` (audit trail; the
+    migration already had the column, and the `updated_at` trigger bumps the timestamp).
+  - `PATCH /api/admin/users/{id}/role` — admin only. 400 on own-role change, 404 on unknown
+    user, 400 on unknown role. Change takes effect on the target's next request (roles are
+    re-read from the DB per request).
+- **Shared users list** — `users.rs::query_users` extracted; `GET /api/users` now allows
+  admin + moderator (read-only oversight). Plain users still get 403.
+- **Frontend** — `/admin` page (`apps/web/src/routes/admin/+page.svelte`): overview cards
+  (users / submissions / throughput / queue depth / judge runs), rate-limit editor
+  (admin: input + Save, moderator: read-only), users table with per-row role dropdown
+  (admin only; own row disabled), role filter tabs, pagination, global notice/error boxes.
+  Nav gains an "Admin" link for moderator/admin.
+- Tests — 13 integration tests (`tests/admin.rs`): role-change authz/effect/guards,
+  moderator read-vs-write rules, stats authz + live-count reflection, rate-limit
+  default/update/audit/validation, and an end-to-end check that the configured limit is
+  honored by the submission path (PUT 1 → first submit 503 (queue down) → second submit 429).
+
+**Key files**: `handlers/admin.rs`, `handlers/users.rs` (shared `query_users`), `queue.rs`
+(`queue_depth`), `models.rs` (admin DTOs), `lib.rs` (routes), `tests/admin.rs`,
+frontend `routes/admin/+page.svelte`, `lib/types.ts` (admin types), `lib/api.ts` (unchanged)
+
+**Verify by**:
+```sh
+make check                                            # 13 admin + 17 auth + 19 curation + ... all green
+cargo test -p prepass-api --test admin                # admin suite alone
+# end-to-end: sign in as admin (make seed) → /admin shows stats + rate limit,
+# change the limit, change a user's role in the table, observe the 429 on the next submit
+```
+
+**Notes / gotchas**
+- **Moderator tools are read-only oversight** (stats + rate-limit view + users list);
+  PLAN.md §7 specifies no moderator-specific write actions, so none were invented.
+  Writes stay admin-only.
+- The "cannot demote the last admin" guard is intentionally absent: it cannot be reached
+  through `PATCH /api/admin/users/{id}/role` (the caller is always an admin and self-
+  demotion is rejected above it). A future multi-admin deploy should do the count check
+  inside the same transaction as the update, not check-then-act.
+- `queue_depth` is best-effort: in tests (no Redis) the field is `null`; on an
+  unreachable queue the page shows "—". Never fakes a number.
+- Role changes reuse the existing per-request role re-read (`AuthUser::from_headers`) so a
+  promoted/demoted user's access flips on their very next request — asserted by tests.
+
 ### Remaining phases — Not started
 
 | Phase | One-line scope |
 |---|---|
-| 6 — Curation workflow | Submit-for-curation, auto-check vs reference solutions, curator approve/reject, badges + liability disclaimer |
-| 7 — Admin & rate limits | Admin UI/API: manage curators, view jobs/submissions, edit RateLimitConfig with audit trail |
 | 8 — Hardening & deploy | Production Dockerfiles, compose profile, env-based config, health checks, security review pass, fresh-VM deploy doc |

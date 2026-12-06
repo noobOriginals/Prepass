@@ -49,6 +49,9 @@
       {#if user && (user.role === 'curator' || user.role === 'admin')}
         <a class="nav-link" class:active={active('/curation')} href="/curation">Review</a>
       {/if}
+      {#if user && (user.role === 'moderator' || user.role === 'admin')}
+        <a class="nav-link" class:active={active('/admin')} href="/admin">Admin</a>
+      {/if}
       <a class="nav-link" class:active={active('/statements/new')} href="/statements/new">New statement</a>
       <span class="spacer"></span>
       <span class="handle">{user!.handle}</span>

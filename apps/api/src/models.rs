@@ -641,3 +641,70 @@ pub struct CurationRequestDetail {
     pub request: CurationRequest,
     pub statement: AuthorStatement,
 }
+
+// ---------------------------------------------------------------- admin (Phase 7)
+
+/// The role an admin is allowed to assign (any role; the admin guards the
+/// destructive cases). Kept as a plain string at the transport boundary and
+/// parsed/validated server-side.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateUserRoleRequest {
+    pub role: String,
+}
+
+/// Body for PUT /api/admin/rate-limit.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRateLimitRequest {
+    pub value: i32,
+}
+
+/// Who last changed the rate limit (audit trail).
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditActor {
+    pub id: Uuid,
+    pub handle: String,
+}
+
+/// The admin-facing view of the global submission rate limit.
+#[derive(Debug, Clone, Serialize)]
+pub struct RateLimitView {
+    pub key: String,
+    pub value: i32,
+    pub updated_by: Option<AuditActor>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Submission throughput/status counts (judge jobs).
+#[derive(Debug, Clone, Serialize)]
+pub struct SubmissionStats {
+    pub total: i64,
+    pub queued: i64,
+    pub compiling: i64,
+    pub running: i64,
+    pub scored: i64,
+    pub failed: i64,
+    pub last_hour: i64,
+    pub last_24h: i64,
+    pub last_7d: i64,
+}
+
+/// Judge-run aggregate. `avg_duration_ms` is rounded to the nearest ms.
+#[derive(Debug, Clone, Serialize)]
+pub struct JudgeRunStats {
+    pub total: i64,
+    pub last_24h: i64,
+    pub avg_duration_ms: Option<i64>,
+}
+
+/// Admin overview: jobs/submissions, status and throughput (Phase 7).
+/// `queue_depth` is the number of jobs waiting in the judging queue right
+/// now; `null` when the queue is unreachable (or not configured).
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminStats {
+    pub users: i64,
+    pub submissions: SubmissionStats,
+    pub judge_runs: JudgeRunStats,
+    pub queue_depth: Option<i64>,
+}

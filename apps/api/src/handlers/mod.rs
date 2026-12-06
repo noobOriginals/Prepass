@@ -1,5 +1,6 @@
 //! HTTP handlers, grouped by resource.
 
+pub mod admin;
 pub mod auth;
 pub mod curation;
 pub mod statements;
