@@ -15,7 +15,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | Phase | Status | Commit |
 |---|---|---|
 | 0 — Repository bootstrap & tooling | ✅ Done | `3fc82da` (+ CI fix `37fecfc`) |
-| 1 — Database schema & migrations | ✅ Done | (this commit) |
+| 1 — Database schema & migrations | ✅ Done | `69919ec` |
 | 2 — Auth & API foundation | Not started | — |
 | 3 — Statements & subtasks (authoring & browse) | Not started | — |
 | 4 — Judging engine | Not started | — |
