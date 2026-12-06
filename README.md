@@ -15,7 +15,7 @@ performance, and memory usage.
 | Frontend | SvelteKit (TypeScript) |
 | API server | Rust + `axum` (serves JSON; frontend served by it in later phases) |
 | Worker | Rust (`prepass-worker`, judge sandbox adapter) |
-| Queue | Redis + `apalis` (Phase 4) |
+| Queue | Redis (list-based; `prepass:judge`) |
 | Storage | Postgres (metadata) + local disk / S3-compatible (Phase 8) |
 
 ## Repository layout
@@ -57,9 +57,43 @@ draft statement (example + ≥1 hidden subtasks) and publish it from
 (input + expected output + requirements); hidden subtasks, evaluator sources
 and reference solutions never leave the server.
 
+## Judging
+
+`prepass-worker` consumes judging jobs from the Redis list (`prepass:judge`)
+and executes each hidden subtask in a Docker sandbox (`--network none`,
+`--read-only`, non-root `1000:1000`, CPU/PID/memory limits, swap disabled) with
+pinned base images. It persists `judge_runs`, per-subtask `subtask_results`
+and the cached aggregate in `scores`. Python is compiled in no step; C++ uses
+`g++ -O2 -std=c++20` and Java uses `javac` (javac requires the file name to
+match the public class, so sources are staged as `<ClassName>.java`).
+
+Each run writes stdout/stderr and (in file mode) output files under a per-run
+staging directory, plus `.peakmem` from `/sys/fs/cgroup/memory.peak`. The
+scoring curve and memory gate are in `apps/worker/src/scoring.rs`; verdicts
+follow docs/PLAN.md §5.
+
+Testing the engine (requires Postgres + Docker with the pinned images pulled):
+
+```sh
+make test-judging   # or: PREPASS_RUN_DOCKER_TESTS=1 cargo test -p prepass-worker
+```
+
+Quick manual check:
+
+```sh
+prepass-worker --once <submission_id>   # single-submission mode
+```
+
+Note: per-subtask `time_ms` is measured on the host (includes container boot
+overhead); target thresholds should leave headroom. The `io_mode = both`
+statement mode is accepted at authoring time but is rejected by the judge
+(fail-fast, not silently scored) until the semantics are defined — see
+docs/PROGRESS.md.
+
 `make help` lists all targets. `make check` runs the quality gates
 (cargo check/test + frontend check). `make test-schema` runs the schema
-integration tests (needs a running Postgres). `make hooks` installs git hooks
+integration tests (needs a running Postgres). `make test-judging` runs the
+judging-engine tests (needs Docker + Postgres). `make hooks` installs git hooks
 that run the gates on commit/push (`SKIP_PRE_COMMIT=1` /
 `SKIP_PRE_PUSH=1` to bypass in an emergency).
 

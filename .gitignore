@@ -19,3 +19,4 @@ apps/web/.vite/
 
 # Local data
 data/
+var/

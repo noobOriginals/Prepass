@@ -1,0 +1,796 @@
+//! Per-submission judging pipeline (docs/PLAN.md §5).
+//!
+//! Flow: load rows → stage source → (compile once for cpp/java) → per
+//! hidden subtask: stage inputs → run sandbox → score → persist results →
+//! aggregate → persist (cached score). Example subtasks are never executed:
+//! they are a preview, excluded from the aggregate.
+//!
+//! Verdicts:
+//!   timed_out              → time_limit_exceeded   (score 0)
+//!   OOM / peak > limit     → memory_limit_exceeded  (score 0)
+//!   non-zero exit          → runtime_error / crash  (score 0)
+//!   built-in comparison    → correct / wrong_answer
+//!   custom evaluator       → correct iff score >= 1.0 else wrong_answer;
+//!                           evaluator failure     → runtime_error
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use base64::Engine;
+
+use crate::compile::{self, java_main_class};
+use crate::config::WorkerConfig;
+use crate::db::{self, SubtaskResultRow};
+use crate::docker::{read_peak_memory_bytes, run_sandbox, SandboxParams};
+use crate::models::{
+    ComparisonType, IoMode, Language, SubmissionStatus, SubtaskRecord, SubtaskVerdict,
+};
+use crate::scoring;
+
+#[derive(Debug, thiserror::Error)]
+pub enum JudgeError {
+    #[error("submission not found")]
+    SubmissionNotFound,
+    // Badly stored source (missing/traversal path) — treated as submission
+    // failure, not a pipeline crash.
+    #[error("source file error: {0}")]
+    Source(String),
+    #[error("staging error: {0}")]
+    Staging(String),
+    #[error("docker sandbox error: {0}")]
+    Sandbox(#[from] crate::docker::SandboxError),
+    #[error("database error: {0}")]
+    Db(#[from] sqlx::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Outcome of judging one submission.
+pub struct JudgeOutcome {
+    /// true → results persisted; false → failed (compile error or unsupported).
+    pub scored: bool,
+    pub aggregate_pct: f64,
+    pub duration_ms: u64,
+}
+
+/// A per-submission staging dir (sources, inputs, outputs). Deleted on drop.
+struct StagingGuard {
+    root: PathBuf,
+}
+
+impl StagingGuard {
+    fn new(root: PathBuf) -> Result<Self, JudgeError> {
+        std::fs::create_dir_all(&root).map_err(|e| JudgeError::Staging(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777))
+                .map_err(|e| JudgeError::Staging(e.to_string()))?;
+        }
+        Ok(Self { root })
+    }
+
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn subtask_dir(&self, pos: i32) -> PathBuf {
+        self.root.join("sub").join(pos.to_string())
+    }
+
+    fn eval_dir(&self, pos: i32) -> PathBuf {
+        self.root.join("eval").join(pos.to_string())
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Shared context for one submission's judging (fewer, longer signatures).
+struct RunCtx<'a> {
+    pool: &'a sqlx::PgPool,
+    config: &'a WorkerConfig,
+    staging: &'a StagingGuard,
+    run_id: uuid::Uuid,
+    submission_id: uuid::Uuid,
+}
+
+/// The captured result of one sandbox invocation.
+struct Captured {
+    outcome: crate::docker::SandboxOutcome,
+    peak: Option<u64>,
+    wall_time_ms: u64,
+}
+
+/// Unique container name (the short uuid suffix prevents collisions across
+/// concurrent runs; the kind+pos suffix distinguishes compile/run/eval).
+fn container_name(submission_id: uuid::Uuid, kind: &str, pos: i32) -> String {
+    format!(
+        "prepass-{}-{}-{}",
+        &submission_id.to_string()[..8],
+        kind,
+        pos
+    )
+}
+
+/// Create a writable (0777) staging dir recursively.
+fn create_writable_dir(path: &Path) -> Result<(), JudgeError> {
+    std::fs::create_dir_all(path).map_err(|e| JudgeError::Staging(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))
+            .map_err(|e| JudgeError::Staging(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Recursively collect files under `dir` as relative-path → bytes (sorted by
+/// path). Missing dir ⇒ empty map.
+fn collect_files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, JudgeError> {
+    let mut out = BTreeMap::new();
+    visit(dir, dir, &mut out)?;
+    Ok(out)
+}
+
+fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result<(), JudgeError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir).map_err(|e| JudgeError::Staging(e.to_string()))? {
+        let entry = entry.map_err(|e| JudgeError::Staging(e.to_string()))?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            visit(root, &path, out)?;
+        } else if path.is_file() {
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            let rel_str = rel
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            // Hidden intermediate artifacts never leak into comparisons.
+            if name.starts_with('.') {
+                continue;
+            }
+            let bytes = std::fs::read(&path).map_err(|e| JudgeError::Staging(e.to_string()))?;
+            out.insert(rel_str, bytes);
+        }
+    }
+    Ok(())
+}
+
+/// Read stdin/stdout capture files (small text files — capped).
+fn read_text_file(path: &Path, cap_bytes: usize) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let s = String::from_utf8_lossy(&bytes);
+            let truncated: String = s.chars().take(cap_bytes).collect();
+            truncated
+        }
+        Err(_) => String::new(),
+    }
+}
+
+fn base64_decode(s: &str) -> Result<Vec<u8>, JudgeError> {
+    base64::engine::general_purpose::STANDARD
+        .decode(s)
+        .map_err(|e| JudgeError::Staging(e.to_string()))
+}
+
+/// Persist compile-failure verdicts for every graded subtask.
+async fn record_compile_failures(
+    pool: &sqlx::PgPool,
+    run_id: uuid::Uuid,
+    subtasks: &[SubtaskRecord],
+    compiler_stderr_tail: &str,
+) -> Result<(), JudgeError> {
+    let trimmed = compiler_stderr_tail.trim();
+    let reason = if trimmed.is_empty() {
+        "compilation failed".to_string()
+    } else {
+        let truncated: String = trimmed.chars().take(2000).collect();
+        format!("compilation failed: {truncated}")
+    };
+    for st in subtasks {
+        db::insert_subtask_result(
+            pool,
+            &SubtaskResultRow {
+                judge_run_id: run_id,
+                subtask_id: st.id,
+                verdict: SubtaskVerdict::CompileError,
+                time_ms: None,
+                memory_kb: None,
+                output_score: 0.0,
+                time_factor: 0.0,
+                memory_ok: true,
+                score: 0.0,
+                diff_summary: Some(reason.clone()),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The main entry point. `submission_id` must exist (else SubmissionNotFound).
+pub async fn process_submission(
+    pool: &sqlx::PgPool,
+    config: &WorkerConfig,
+    submission_id: uuid::Uuid,
+) -> Result<JudgeOutcome, JudgeError> {
+    let started = Instant::now();
+
+    let (submission, statement, subtasks) = db::load_submission(pool, submission_id)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::RowNotFound => JudgeError::SubmissionNotFound,
+            other => JudgeError::Db(other),
+        })?;
+
+    let graded: Vec<SubtaskRecord> = subtasks.iter().filter(|s| s.hidden).cloned().collect();
+
+    // Resolve the stored source.
+    let source_path = db::resolve_source_path(&config.storage_dir, &submission.source_file)
+        .map_err(JudgeError::Source)?;
+    let source = std::fs::read_to_string(&source_path)
+        .map_err(|e| JudgeError::Source(format!("read {}: {e}", source_path.display())))?;
+
+    // Staging root (tmp dir — per-submission; never reused across submissions).
+    let staging_root = std::env::temp_dir().join(format!("prepass-judging-{submission_id}"));
+    let staging = StagingGuard::new(staging_root)?;
+
+    // Stage the source — under the public class name for Java (javac requires
+    // the file name to match), otherwise as solution.<ext>.
+    let java_main_name = if statement.language == Language::Java {
+        Some(java_main_class(&source, "solution"))
+    } else {
+        None
+    };
+    let source_name = if statement.language == Language::Java {
+        let class_name = java_main_name
+            .clone()
+            .unwrap_or_else(|| "solution".to_string());
+        format!("{class_name}.java")
+    } else {
+        format!("solution.{}", statement.language.extension())
+    };
+    std::fs::write(staging.root().join(&source_name), &source)
+        .map_err(|e| JudgeError::Staging(e.to_string()))?;
+    create_writable_dir(&staging.root().join("compiled"))?;
+
+    // Judge run row + status.
+    let run_id = db::insert_judge_run(pool, submission_id, SubmissionStatus::Compiling).await?;
+    db::mark_status(
+        pool,
+        submission_id,
+        Some(run_id),
+        SubmissionStatus::Compiling,
+    )
+    .await?;
+    let ctx = RunCtx {
+        pool,
+        config,
+        staging: &staging,
+        run_id,
+        submission_id,
+    };
+
+    // ---- compile phase (skip for python) ----
+    let mut java_class: Option<String> = None;
+    if statement.language != Language::Python {
+        let image = config.image_for(statement.language).to_string();
+        let compile_time_limit = config.compile_time_limit_ms;
+        let compile_name = container_name(submission_id, "compile", -1);
+        let compile = compile::compile_source(
+            config,
+            statement.language,
+            &image,
+            staging.root(),
+            &compile_name,
+            &source_name,
+            compile_time_limit,
+        )
+        .await?;
+        if !compile.ok {
+            record_compile_failures(pool, run_id, &graded, &compile.compiler_stderr_tail).await?;
+            let duration_ms = started.elapsed().as_millis() as u64;
+            db::finalize_judge_run(
+                pool,
+                run_id,
+                0.0,
+                duration_ms as i64,
+                SubmissionStatus::Failed,
+            )
+            .await?;
+            db::mark_status(pool, submission_id, None, SubmissionStatus::Failed).await?;
+            return Ok(JudgeOutcome {
+                scored: false,
+                aggregate_pct: 0.0,
+                duration_ms,
+            });
+        }
+        if statement.language == Language::Java {
+            java_class = java_main_name.clone();
+        }
+    }
+
+    // ---- per-subtask scoring phase ----
+    db::mark_status(pool, submission_id, Some(run_id), SubmissionStatus::Running).await?;
+
+    let mut parts: Vec<(f64, f64)> = Vec::new(); // (weight, score 0..100)
+    for st in &graded {
+        let effective_io = st.io_mode.unwrap_or(statement.io_mode);
+        let score_pct = run_subtask(
+            &ctx,
+            st,
+            effective_io,
+            statement.language,
+            java_class.as_deref(),
+        )
+        .await?;
+        parts.push((st.weight, score_pct));
+    }
+
+    let aggregate_pct = scoring::aggregate_pct(&parts);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    db::finalize_judge_run(
+        pool,
+        run_id,
+        aggregate_pct,
+        duration_ms as i64,
+        SubmissionStatus::Scored,
+    )
+    .await?;
+    db::upsert_score(
+        pool,
+        submission.user_id,
+        submission.statement_id,
+        aggregate_pct,
+    )
+    .await?;
+    db::mark_status(pool, submission_id, None, SubmissionStatus::Scored).await?;
+
+    Ok(JudgeOutcome {
+        scored: true,
+        aggregate_pct,
+        duration_ms,
+    })
+}
+
+/// Run one graded subtask: stage inputs → run sandbox → score → persist.
+async fn run_subtask(
+    ctx: &RunCtx<'_>,
+    st: &SubtaskRecord,
+    io: IoMode,
+    language: Language,
+    java_class: Option<&str>,
+) -> Result<f64, JudgeError> {
+    let pool = ctx.pool;
+    let config = ctx.config;
+    let staging = ctx.staging;
+    let run_id = ctx.run_id;
+    let pos = st.position;
+    let sub_dir = staging.subtask_dir(pos);
+    create_writable_dir(&sub_dir)?;
+
+    // ---- stage inputs ----
+    match io {
+        IoMode::Stdin => {
+            let input = st.input_text.clone().unwrap_or_default();
+            std::fs::write(sub_dir.join("input.txt"), input)
+                .map_err(|e| JudgeError::Staging(e.to_string()))?;
+        }
+        IoMode::Files => {
+            let files = st.input_files.clone().unwrap_or_default();
+            for f in &files {
+                let dest = sub_dir.join("input").join(&f.path);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| JudgeError::Staging(e.to_string()))?;
+                }
+                let bytes = base64_decode(&f.content_b64)?;
+                std::fs::write(&dest, bytes).map_err(|e| JudgeError::Staging(e.to_string()))?;
+            }
+            create_writable_dir(&sub_dir.join("output"))?;
+        }
+        IoMode::Both => {
+            // Authoring accepts "both"; the judge does not yet (see
+            // PROGRESS.md notes). Record a clear failure and continue.
+            db::insert_subtask_result(
+                pool,
+                &SubtaskResultRow {
+                    judge_run_id: run_id,
+                    subtask_id: st.id,
+                    verdict: SubtaskVerdict::RuntimeError,
+                    time_ms: None,
+                    memory_kb: None,
+                    output_score: 0.0,
+                    time_factor: 0.0,
+                    memory_ok: true,
+                    score: 0.0,
+                    diff_summary: Some(
+                        "io_mode 'both' is not supported by the judge yet".to_string(),
+                    ),
+                },
+            )
+            .await?;
+            return Ok(0.0);
+        }
+    }
+
+    // ---- run the sandbox ----
+    let launch = launch_command(language, java_class);
+    let wrapper = run_wrapper(io, &launch, pos);
+    let run_name = container_name(ctx.submission_id, "run", pos);
+    let params = SandboxParams {
+        capture_dir: &sub_dir,
+        ..SandboxParams::new(
+            config.image_for(language),
+            &run_name,
+            &wrapper,
+            staging.root(),
+            st.memory_limit_mb as i64,
+            st.time_limit_ms as u64,
+        )
+    };
+
+    let run_outcome = run_sandbox(&config.docker_bin, &params).await?;
+    let peak = read_peak_memory_bytes(&sub_dir);
+    let wall_time_ms = run_outcome.wall_time_ms;
+
+    // ---- classify the run ----
+    let captured = Captured {
+        outcome: run_outcome,
+        peak,
+        wall_time_ms,
+    };
+    let (verdict, time_factor, output_score, diff_summary, memory_ok) =
+        classify_run(ctx, st, io, language, &captured, &sub_dir, pos).await?;
+
+    // Hard failures (timeouts / OOM / crashes) already encode output_score
+    // 0 and time_factor 0 in classify_run, so the weighted score below is 0.
+    let score_pct = scoring::subtask_score(output_score, time_factor) * 100.0;
+
+    db::insert_subtask_result(
+        pool,
+        &SubtaskResultRow {
+            judge_run_id: run_id,
+            subtask_id: st.id,
+            verdict,
+            time_ms: Some(captured.wall_time_ms.min(i32::MAX as u64) as i32),
+            memory_kb: captured.peak.map(|b| (b / 1024) as i64),
+            output_score,
+            time_factor,
+            memory_ok,
+            score: score_pct,
+            diff_summary,
+        },
+    )
+    .await?;
+
+    Ok(score_pct)
+}
+
+/// Classify one run and compute its score components (verdict, time_factor,
+/// output_score, diff_summary, memory_ok).
+async fn classify_run(
+    ctx: &RunCtx<'_>,
+    st: &SubtaskRecord,
+    io: IoMode,
+    language: Language,
+    captured: &Captured,
+    sub_dir: &Path,
+    pos: i32,
+) -> Result<(SubtaskVerdict, f64, f64, Option<String>, bool), JudgeError> {
+    let run_outcome = &captured.outcome;
+    let peak = captured.peak;
+    let wall_time_ms = captured.wall_time_ms;
+
+    let limit_bytes = (st.memory_limit_mb as u64) * 1024 * 1024;
+    let peak_over = run_outcome.oom_killed || peak.map(|p| p > limit_bytes).unwrap_or(false);
+
+    // 1. Hard kills (time/memory) — score stays 0.
+    if run_outcome.timed_out {
+        let time_factor = 0.0;
+        return Ok((
+            SubtaskVerdict::TimeLimitExceeded,
+            time_factor,
+            0.0,
+            Some(format!(
+                "killed after {} ms (limit {} ms)",
+                wall_time_ms, st.time_limit_ms
+            )),
+            true,
+        ));
+    }
+    if peak_over {
+        return Ok((
+            SubtaskVerdict::MemoryLimitExceeded,
+            0.0,
+            0.0,
+            Some(match peak {
+                Some(p) => format!(
+                    "peak memory {p} bytes exceeded limit {} MB",
+                    st.memory_limit_mb
+                ),
+                None => format!("peak memory exceeded limit {} MB", st.memory_limit_mb),
+            }),
+            false,
+        ));
+    }
+
+    // 2. Program non-zero exit.
+    if run_outcome.exit_code != 0 {
+        let stderr_tail = read_text_file(&sub_dir.join("stderr.txt"), 2000);
+        let crash = run_outcome.exit_code >= 128;
+        return Ok((
+            if crash {
+                SubtaskVerdict::Crash
+            } else {
+                SubtaskVerdict::RuntimeError
+            },
+            0.0,
+            0.0,
+            Some(if stderr_tail.trim().is_empty() {
+                format!("exit code {}", run_outcome.exit_code)
+            } else {
+                format!(
+                    "exit code {}: {}",
+                    run_outcome.exit_code,
+                    stderr_tail.trim()
+                )
+            }),
+            true,
+        ));
+    }
+
+    // 3. Clean run — compare outputs.
+    let time_factor = scoring::time_factor(
+        wall_time_ms.min(st.time_limit_ms as u64),
+        st.time_target_ms as u64,
+        st.time_limit_ms as u64,
+    );
+
+    let (output_score, diff_summary) = compare_outputs(ctx, st, io, language, sub_dir, pos).await?;
+
+    let (verdict, memory_ok) = if output_score >= 1.0 {
+        (SubtaskVerdict::Correct, true)
+    } else {
+        (SubtaskVerdict::WrongAnswer, true)
+    };
+
+    Ok((verdict, time_factor, output_score, diff_summary, memory_ok))
+}
+
+/// Built-in or custom-evaluator comparison over the captured outputs.
+async fn compare_outputs(
+    ctx: &RunCtx<'_>,
+    st: &SubtaskRecord,
+    io: IoMode,
+    language: Language,
+    sub_dir: &Path,
+    pos: i32,
+) -> Result<(f64, Option<String>), JudgeError> {
+    match st.comparison {
+        ComparisonType::FileDiff => {
+            let expected = expected_files_map(st)?;
+            let actual = collect_files(&sub_dir.join("output"))?;
+            match scoring::file_diff_match(&expected, &actual) {
+                Ok(()) => Ok((1.0, None)),
+                Err(summary) => Ok((0.0, Some(summary))),
+            }
+        }
+        ComparisonType::Exact
+        | ComparisonType::UnorderedLines
+        | ComparisonType::NumericTolerance => {
+            let actual = read_text_file(&sub_dir.join("stdout.txt"), usize::MAX);
+            let expected = st.expected_output.as_deref().unwrap_or("");
+            match st.comparison {
+                ComparisonType::Exact => Ok(if scoring::exact_match(expected, &actual) {
+                    (1.0, None)
+                } else {
+                    (
+                        0.0,
+                        Some(format!(
+                            "output mismatch (expected {} bytes, got {})",
+                            expected.len(),
+                            actual.len()
+                        )),
+                    )
+                }),
+                ComparisonType::UnorderedLines => {
+                    Ok(if scoring::unordered_lines_match(expected, &actual) {
+                        (1.0, None)
+                    } else {
+                        (
+                            0.0,
+                            Some(format!(
+                                "unordered-line mismatch (expected {} lines, got {})",
+                                expected.lines().count(),
+                                actual.lines().count()
+                            )),
+                        )
+                    })
+                }
+                ComparisonType::NumericTolerance => {
+                    let tol = st.tolerance.unwrap_or(0.0);
+                    Ok(
+                        if scoring::numeric_tolerance_match(expected, &actual, tol) {
+                            (1.0, None)
+                        } else {
+                            (0.0, Some("numeric mismatch within tolerance".to_string()))
+                        },
+                    )
+                }
+                _ => unreachable!(),
+            }
+        }
+        ComparisonType::CustomEvaluator => {
+            run_custom_evaluator(ctx, st, io, language, sub_dir, pos).await
+        }
+    }
+}
+
+/// Decode expected files into a path → bytes map.
+fn expected_files_map(st: &SubtaskRecord) -> Result<BTreeMap<String, Vec<u8>>, JudgeError> {
+    let mut out = BTreeMap::new();
+    for f in st.expected_files.as_deref().unwrap_or(&[]) {
+        let bytes = base64_decode(&f.content_b64)?;
+        out.insert(f.path.clone(), bytes);
+    }
+    Ok(out)
+}
+
+/// Stage the expected outputs + evaluator script and run the evaluator in a
+/// fresh sandbox (same limits). Returns (output_score, diff_summary).
+async fn run_custom_evaluator(
+    ctx: &RunCtx<'_>,
+    st: &SubtaskRecord,
+    io: IoMode,
+    _language: Language,
+    sub_dir: &Path,
+    pos: i32,
+) -> Result<(f64, Option<String>), JudgeError> {
+    let config = ctx.config;
+    let staging = ctx.staging;
+    // evaluator image is language-independent (python)
+    let eval_dir = staging.eval_dir(pos);
+    create_writable_dir(&eval_dir)?;
+
+    // submission output dir
+    let submission_out = eval_dir.join("submission");
+    create_writable_dir(&submission_out)?;
+    match io {
+        IoMode::Stdin => {
+            let src = sub_dir.join("stdout.txt");
+            if let Ok(bytes) = std::fs::read(&src) {
+                std::fs::write(submission_out.join("output.txt"), bytes)
+                    .map_err(|e| JudgeError::Staging(e.to_string()))?;
+            }
+            if let Ok(bytes) = std::fs::read(sub_dir.join("stderr.txt")) {
+                std::fs::write(submission_out.join("stderr.txt"), bytes)
+                    .map_err(|e| JudgeError::Staging(e.to_string()))?;
+            }
+        }
+        IoMode::Files => {
+            let produced = collect_files(&sub_dir.join("output"))?;
+            for (path, bytes) in produced {
+                let dest = submission_out.join(&path);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| JudgeError::Staging(e.to_string()))?;
+                }
+                std::fs::write(&dest, bytes).map_err(|e| JudgeError::Staging(e.to_string()))?;
+            }
+        }
+        IoMode::Both => return Ok((0.0, Some("io_mode 'both' not supported".to_string()))),
+    }
+
+    // expected output dir
+    let expected_dir = eval_dir.join("expected");
+    create_writable_dir(&expected_dir)?;
+    match io {
+        IoMode::Stdin => {
+            let expected = st.expected_output.as_deref().unwrap_or("");
+            std::fs::write(expected_dir.join("output.txt"), expected)
+                .map_err(|e| JudgeError::Staging(e.to_string()))?;
+        }
+        IoMode::Files => {
+            for f in st.expected_files.as_deref().unwrap_or(&[]) {
+                let bytes = base64_decode(&f.content_b64)?;
+                let dest = expected_dir.join(&f.path);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| JudgeError::Staging(e.to_string()))?;
+                }
+                std::fs::write(&dest, bytes).map_err(|e| JudgeError::Staging(e.to_string()))?;
+            }
+        }
+        IoMode::Both => return Ok((0.0, Some("io_mode 'both' not supported".to_string()))),
+    }
+
+    // evaluator script
+    let evaluator_source = st
+        .evaluator_source
+        .clone()
+        .ok_or_else(|| JudgeError::Staging("missing evaluator_source".into()))?;
+    std::fs::write(eval_dir.join("evaluator.py"), &evaluator_source)
+        .map_err(|e| JudgeError::Staging(e.to_string()))?;
+
+    let wrapper = format!(
+        "set +e\ncd /work/eval/{pos}\npython3 ./evaluator.py /work/eval/{pos}/submission /work/eval/{pos}/expected > ./stdout.txt 2> ./stderr.txt\nrc=$?\ncat /sys/fs/cgroup/memory.peak > ./.peakmem 2>/dev/null\nexit $rc"
+    );
+    let eval_name = container_name(ctx.run_id, "eval", pos);
+    let params = SandboxParams {
+        capture_dir: &eval_dir,
+        ..SandboxParams::new(
+            config.image_python.as_str(),
+            &eval_name,
+            &wrapper,
+            staging.root(),
+            st.memory_limit_mb as i64,
+            config.evaluator_time_limit_ms,
+        )
+    };
+    let outcome = run_sandbox(&config.docker_bin, &params).await?;
+
+    let stdout_txt = read_text_file(&eval_dir.join("stdout.txt"), 4096);
+    let stderr_txt = read_text_file(&eval_dir.join("stderr.txt"), 4000);
+
+    if outcome.timed_out {
+        return Ok((0.0, Some("evaluator timed out".to_string())));
+    }
+    if outcome.exit_code != 0 {
+        let tail: String = stderr_txt.chars().take(1200).collect();
+        return Ok((0.0, Some(format!("evaluator failed: {tail}"))));
+    }
+
+    // First line of stdout must be the JSON result.
+    let first_line = stdout_txt.lines().next().unwrap_or("").trim();
+    let parsed: serde_json::Value =
+        serde_json::from_str(first_line).unwrap_or(serde_json::Value::Null);
+    let score = parsed.get("score").and_then(|v| v.as_f64());
+    let reason = parsed.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+    match score {
+        Some(s) => {
+            let clamped = s.clamp(0.0, 1.0);
+            Ok((
+                clamped,
+                if reason.is_empty() {
+                    None
+                } else {
+                    Some(reason.to_string())
+                },
+            ))
+        }
+        None => Ok((0.0, Some("evaluator produced no JSON score".to_string()))),
+    }
+}
+
+fn launch_command(language: Language, java_class: Option<&str>) -> String {
+    match language {
+        Language::Python => "python3 /work/solution.py".to_string(),
+        Language::Cpp => "/work/compiled/solution.bin".to_string(),
+        Language::Java => {
+            let class = java_class.unwrap_or("solution");
+            format!("java -cp /work/compiled {class}")
+        }
+    }
+}
+
+fn run_wrapper(io: IoMode, launch: &str, pos: i32) -> String {
+    let sub = format!("/work/sub/{pos}");
+    match io {
+        IoMode::Stdin => format!(
+            "set +e\ncd {sub}\n{launch} < ./input.txt > ./stdout.txt 2> ./stderr.txt\nrc=$?\ncat /sys/fs/cgroup/memory.peak > ./.peakmem 2>/dev/null\necho $rc > ./.exit\nexit $rc"
+        ),
+        IoMode::Files => format!(
+            "set +e\ncd {sub}\n{launch} > ./stdout.txt 2> ./stderr.txt\nrc=$?\ncat /sys/fs/cgroup/memory.peak > ./.peakmem 2>/dev/null\necho $rc > ./.exit\nexit $rc"
+        ),
+        IoMode::Both => unreachable!("both mode is rejected by run_subtask"),
+    }
+}

@@ -1,4 +1,4 @@
-.PHONY: help up down logs dev dev-web build check fmt hooks progress clean db-migrate db-seed test-schema
+.PHONY: help up down logs dev dev-web build check fmt hooks progress clean db-migrate db-seed test-schema test-judging
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -26,6 +26,9 @@ db-seed: ## Seed dev admin user (requires a running Postgres)
 
 test-schema: ## Run schema integration tests (requires a running Postgres)
 	cargo test -p prepass-api
+
+test-judging: ## Run judging-engine integration tests (requires Postgres + Docker)
+	PREPASS_RUN_DOCKER_TESTS=1 cargo test -p prepass-worker
 
 build: ## Build Rust workspace + frontend
 	cargo build --workspace

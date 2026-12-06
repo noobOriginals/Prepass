@@ -90,7 +90,7 @@ read it at session start. It is updated in the same commit as phase completions 
   - Deliverables: create/update statement (text, language, io_mode, category, curation state, status), example subtask + ≥1 hidden subtasks, per-subtask `time_target_ms`, `time_limit_ms`, `memory_limit_mb` (validated ≤ `HARNESS_MEMORY_MAX_MB`), built-in comparison specs (exact, numeric tolerance, unordered lines, file diff) and custom evaluator spec; browse tabs (Curated / User-created) with category badges; example subtask view with expected output; no hidden subtask data ever sent to the frontend.
   - Acceptance: author creates statement; example visible; hidden subtasks absent from API responses; authoring validation rejects memory > max and missing example subtask.
 
-- [ ] **Phase 4 — Judging engine**
+- [x] **Phase 4 — Judging engine**
   - Goal: compile/run and score submissions in a sandbox.
   - Deliverables: Redis queue + worker; Docker sandbox per run (pinned images, `--network none`, cpu/mem/pids limits, read-only rootfs, tmpfs workdir, non-root, seccomp); Python + C++ + Java pipelines; stdin/stdout and file-based I/O; per-subtask execution; scoring — output (exact/numeric/unordered-lines/file-diff/custom evaluator), time curve (≤ target → 1.0; target..limit → linear decay 1.0→0.25; beyond limit → killed → 0.0), memory hard gate (exceed → terminate → 0.0, verdict `memory_limit_exceeded`); aggregate formula over hidden subtasks only (example excluded); verdicts per PLAN.md §5.
   - Acceptance: a trivial Python program scores 100%; time/memory limit cases score 0; stdin and file-based modes both work; custom evaluator returns JSON `{score, reason}`; results persisted.

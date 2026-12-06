@@ -72,3 +72,34 @@ jobs:
         run: cargo run -q -p prepass-api --bin migrate
       - name: Schema integration tests
         run: cargo test -p prepass-api
+
+  judging:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: prepass
+          POSTGRES_PASSWORD: prepass
+          POSTGRES_DB: prepass
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgres://prepass:prepass@localhost:5432/prepass
+      PREPASS_RUN_DOCKER_TESTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Pull sandbox images
+        run: |
+          docker pull python:3.12-alpine
+          docker pull gcc:14
+          docker pull eclipse-temurin:21-jdk-alpine
+      - name: Judging engine integration tests
+        run: cargo test -p prepass-worker

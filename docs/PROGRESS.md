@@ -18,13 +18,13 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 1 — Database schema & migrations | ✅ Done | `69919ec` |
 | 2 — Auth & API foundation | ✅ Done | `2d9486c` |
 | 3 — Statements & subtasks (authoring & browse) | ✅ Done | `29dd3a6` |
-| 4 — Judging engine | Not started | — |
+| 4 — Judging engine | ✅ Done | (this commit) |
 | 5 — Submissions & results | Not started | — |
 | 6 — Curation workflow | Not started | — |
 | 7 — Admin & rate limits | Not started | — |
 | 8 — Hardening & deploy | Not started | — |
 
-**Next up: Phase 4 — Judging engine** (not started)
+**Next up: Phase 5 — Submissions & results** (not started)
 
 ## Phase details
 
@@ -223,13 +223,110 @@ make check                        # cargo check/test + pnpm check
   curators in Phase 6.
 - `DELETE` is draft-only; published statements cannot be deleted (close an
   error instead once Phase 6 exists).
-- Not wired to the worker yet — judging starts in Phase 4.
+- Judge wiring landed in Phase 4 (worker + sandbox + scoring); the upload
+  endpoint still lands in Phase 5.
+
+### Phase 4 — Judging engine — ✅ Done
+
+**Scope**: Redis queue + worker, Docker sandbox, Python/C++/Java pipelines,
+stdin/stdout + file-based I/O, per-subtask scoring (output/time/memory),
+aggregate over hidden subtasks.
+
+**Done**
+- **Worker crate (`apps/worker`)** restructured into lib + thin binary:
+  `config.rs` (env-based: DATABASE_URL/REDIS_URL/REDIS_QUEUE/images/
+  compile+evaluator budgets), `queue.rs` (BRPOP loop, `--once <uuid>` mode),
+  `runner.rs` (pipeline), `docker.rs` (sandbox), `compile.rs` (cpp/java),
+  `scoring.rs` (pure), `db.rs`, `models.rs`.
+- **Queue**: Redis list `prepass:judge` (payload `{"submission_id": "<uuid>"}`);
+  `prepass-worker` BRPOPs and processes submissions sequentially. A `--once`
+  mode processes a single submission (ops/testing). Phase 5 will push the
+  enqueue from the API.
+- **Sandbox** (per-run Docker container): `--network none`, `--read-only`
+  rootfs, `--cap-drop ALL`, `--security-opt no-new-privileges`, non-root
+  `1000:1000`, `--cpus 1`, `--pids-limit 256`, `--memory` + `--memory-swap`
+  equal (swap off), pinned images (`python:3.12-alpine`, `gcc:14`,
+  `eclipse-temurin:21-jdk-alpine`). Per-run staging dir host-mounted at
+  `/work` (uid 1000 can write it; nothing outside it is reachable).
+  No explicit seccomp flag (OrbStack rejects `seccomp=default`; the daemon
+  applies the default profile). **Memory** measured from
+  `/sys/fs/cgroup/memory.peak` (docker stats reports 0B on OrbStack);
+  **timeout** enforced via `docker kill` + `docker wait`.
+- **Pipelines**: Python (no compile); C++ (`g++ -O2 -std=c++20`); Java
+  (`javac -d compiled <ClassName>.java` — file name must match the public
+  class, so sources are staged as `<PublicClass>.java`; launch via
+  `java -cp /work/compiled <ClassName>`, class name parsed from the source).
+  Compile happens once per submission (shared across subtasks) and is NOT
+  scored; failure → every hidden subtask result is `compile_error`, run
+  finalizes with aggregate 0.
+- **Scoring** (`scoring.rs`, pure + unit-tested): `exact` (whitespace-
+  normalized), `unordered_lines` (sort lines), `numeric_tolerance`
+  (tokenwise |diff| ≤ tolerance), `file_diff` (path-set + content compare
+  with LF normalization), `custom_evaluator` (Python script run in a fresh
+  sandbox with the same limits, JSON `{score: 0..1, reason}` on stdout;
+  correct iff score ≥ 1.0 else wrong_answer; evaluator failure →
+  runtime_error). Time curve: ≤ target → 1.0; target..limit → linear decay
+  1.0 → 0.25; beyond limit → killed → 0.0. Memory is a hard gate
+  (peak > limit or OOMKilled → `memory_limit_exceeded`, score 0).
+  Aggregate = weighted mean of per-subtask scores (0..100) over **hidden**
+  subtasks only; example excluded; cached in `scores(user_id, statement_id)`.
+- **Staged layout**: `/work/solution.<ext>` (Java: `<Class>.java`),
+  `/work/compiled/`, `/work/sub/<pos>/{input.txt|input/, output/, stdout.txt,
+  stderr.txt, .peakmem}`, `/work/eval/<pos>/` (evaluator staging). Staging
+  dir deleted after the run.
+- **Results persisted**: `judge_runs` (status/aggregate/duration),
+  `subtask_results` (verdict, time_ms, memory_kb, output_score, time_factor,
+  memory_ok, score 0..100, diff_summary), `scores` cache, `submissions.status`.
+- **DB enums** bound as typed values (enum columns). Verdicts stored via a
+  local `SubtaskVerdict` enum.
+- 13 unit tests (scoring/math/compile-arg helpers) + 12 integration tests
+  (real Docker + throwaway Postgres; gated behind
+  `PREPASS_RUN_DOCKER_TESTS=1`): Python trivial program → 100%, wrong answer
+  → 0, time/memory limits → 0, numeric tolerance, unordered lines, file
+  mode, custom evaluator (full + partial), example excluded + weights
+  (75%), C++ trivial → 100%, Java trivial → 100%.
+- CI: new `judging` job (postgres service + docker + `cargo test -p
+  prepass-worker`). `make test-judging` added.
+
+**Key files**: `apps/worker/src/{lib,config,queue,runner,docker,compile,scoring,db,models}.rs`, `apps/worker/tests/{sandbox.rs,common/mod.rs}`
+
+**Verify by**:
+```sh
+make test-judging    # needs Docker + Postgres (images pinned)
+cargo test --workspace
+prepass-worker --once <submission_id>
+```
+
+**Notes / gotchas**
+- **Time measurement includes container boot overhead** (~50–300 ms host-side
+  `docker run` → `docker wait`); authors should set `time_target_ms` with
+  headroom. Documented; not solved in MVP.
+- **`io_mode = both` is authoring-accepted but rejected by the judge**
+  (fails that subtask with verdict `runtime_error`, scored 0; other subtasks
+  still judge normally). The semantics (mixed text+file I/O in one run) are
+  undefined — define before accepting in the UI. Phase 5 should surface this
+  loudly.
+- **Compiles** use harness memory (not the tight subtask limit) — the memory
+  gate applies to the submitted program's runtime.
+- **Java** staging treats the public class name as the file name — a
+  non-public-class source falls back to `solution.java` and fails javac /
+  class-name resolution with a readable error.
+- No enqueue path exists from the API yet — Phase 5 adds `POST
+  /api/statements/{slug}/submissions` pushing the job. The engine is tested
+  via `process_submission` directly.
+- Docker backend quirks: OrbStack rejects `--security-opt seccomp=default`
+  (dropped, daemon default remains); `docker cp` does not serve tmpfs mounts
+  on macOS (host bind mount used instead); `docker stats` reports 0B (peak
+  memory read from cgroup directly instead).
+- Images are pinned by tag (matches docs/PLAN.md examples), not by digest:
+  tags float across upstream rebuilds. Digest pinning is a Phase 8 hardening
+  item — note that digest pinning must be per-architecture on multi-arch
+  manifests.
 
 ### Remaining phases — Not started
 
 | Phase | One-line scope |
 |---|---|
-| 4 — Judging engine | Redis queue + worker, Docker sandbox, Python/C++/Java pipelines, stdin/stdout + file-based I/O, scoring (output/time/memory), aggregate over hidden subtasks |
 | 5 — Submissions & results | Upload flow, status tracking, results page, rate limiting (15/user/hr default), reference solution behind explicit spoiler prompt |
 | 6 — Curation workflow | Submit-for-curation, auto-check vs reference solutions, curator approve/reject, badges + liability disclaimer |
 | 7 — Admin & rate limits | Admin UI/API: manage curators, view jobs/submissions, edit RateLimitConfig with audit trail |

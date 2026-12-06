@@ -1,0 +1,619 @@
+//! Phase 4 integration tests: the judging engine end-to-end (real Docker
+//! sandbox, throwaway Postgres).
+//!
+//! Skipped unless PREPASS_RUN_DOCKER_TESTS=1 and the environment is healthy;
+//! see tests/common/mod.rs.
+//!
+//! Coverage:
+//!   - Python/C++/Java pipelines each produce 100% on a trivial program
+//!   - Wrong answer, time limit, memory limit, numeric tolerance,
+//!     unordered lines, file-based I/O, custom evaluator (full + partial)
+//!   - Example subtask excluded from scoring; weights; aggregate persistence
+
+mod common;
+
+use common::{sandbox_available, seed_submission, storage_tmpdir, SubtaskSpec, TestDb};
+use prepass_worker::config::WorkerConfig;
+use prepass_worker::runner::process_submission;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+fn test_config(storage_dir: std::path::PathBuf) -> WorkerConfig {
+    WorkerConfig {
+        database_url: String::new(),
+        redis_url: String::new(),
+        redis_queue: "prepass:judge".into(),
+        harness_memory_max_mb: 2048,
+        storage_dir: storage_dir.to_string_lossy().to_string(),
+        compile_time_limit_ms: 60_000,
+        image_python: "python:3.12-alpine".into(),
+        image_cpp: "gcc:14".into(),
+        image_java: "eclipse-temurin:21-jdk-alpine".into(),
+        docker_bin: "docker".into(),
+        evaluator_time_limit_ms: 15_000,
+    }
+}
+
+async fn fetch_results(pool: &PgPool, submission_id: Uuid) -> Vec<ResultRow> {
+    sqlx::query_as::<_, ResultRow>(
+        "SELECT r.verdict::text AS verdict, r.score, r.time_ms, r.memory_kb, r.diff_summary, r.memory_ok \
+         FROM subtask_results r \
+         JOIN judge_runs jr ON jr.id = r.judge_run_id \
+         WHERE jr.submission_id = $1 \
+         ORDER BY r.subtask_id",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+    .expect("fetch results")
+}
+
+#[derive(sqlx::FromRow)]
+struct ResultRow {
+    verdict: String,
+    score: f64,
+    time_ms: Option<i32>,
+    memory_kb: Option<i64>,
+    diff_summary: Option<String>,
+    memory_ok: bool,
+}
+
+async fn fetch_aggregate(pool: &PgPool, submission_id: Uuid) -> Option<f64> {
+    sqlx::query_scalar::<_, f64>("SELECT aggregate_score FROM judge_runs WHERE submission_id = $1")
+        .bind(submission_id)
+        .fetch_optional(pool)
+        .await
+        .expect("fetch aggregate")
+}
+
+async fn fetch_cached_score(pool: &PgPool, user_id: Uuid, statement_id: Uuid) -> Option<f64> {
+    sqlx::query_scalar::<_, f64>(
+        "SELECT aggregate_pct FROM scores WHERE user_id = $1 AND statement_id = $2",
+    )
+    .bind(user_id)
+    .bind(statement_id)
+    .fetch_optional(pool)
+    .await
+    .expect("fetch cached score")
+}
+
+fn stdin_spec(weight: f64) -> SubtaskSpec {
+    SubtaskSpec {
+        is_example: false,
+        weight,
+        io_mode: None,
+        input_text: None,
+        input_files: None,
+        expected_output: None,
+        expected_files: None,
+        time_target_ms: 1_000,
+        time_limit_ms: 5_000,
+        memory_limit_mb: 512,
+        comparison: "exact",
+        tolerance: None,
+        evaluator_source: None,
+    }
+}
+
+// ------------------------------------------------------------------
+// Tests
+// ------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_hello_world_scores_100() {
+    if !sandbox_available() {
+        eprintln!("skipping python_hello_world_scores_100");
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping python_hello_world_scores_100 (no DATABASE_URL)");
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = stdin_spec(1.0);
+    let spec = SubtaskSpec {
+        input_text: Some("anything\n".to_string()),
+        expected_output: Some("hello".to_string()),
+        ..spec
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "print('hello')",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+
+    assert!(outcome.scored);
+    assert!((outcome.aggregate_pct - 100.0).abs() < 0.01);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].verdict, "correct");
+    assert!(
+        (results[0].score - 100.0).abs() < 0.5,
+        "score was {}",
+        results[0].score
+    );
+    assert!(results[0].memory_ok);
+    assert!(results[0].time_ms.is_some(), "time_ms should be recorded");
+    assert!(
+        results[0].memory_kb.is_some(),
+        "memory_kb should be recorded"
+    );
+
+    let cached = fetch_cached_score(&db.pool, seeded.user_id, seeded.statement_id).await;
+    assert!(cached.is_some());
+    assert!((cached.unwrap() - 100.0).abs() < 0.5);
+
+    let aggregate = fetch_aggregate(&db.pool, seeded.submission_id).await;
+    assert!((aggregate.unwrap() - 100.0).abs() < 0.01);
+
+    let status: prepass_worker::models::SubmissionStatus =
+        sqlx::query_scalar("SELECT status FROM submissions WHERE id = $1")
+            .bind(seeded.submission_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(matches!(
+        status,
+        prepass_worker::models::SubmissionStatus::Scored
+    ));
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_wrong_answer_scores_0() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: Some("ignored".to_string()),
+        expected_output: Some("hello".to_string()),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "print('goodbye')",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!(outcome.scored);
+    assert!(outcome.aggregate_pct == 0.0);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].verdict, "wrong_answer");
+    assert_eq!(results[0].score, 0.0);
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_time_limit_exceeded_scores_0() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: Some("".to_string()),
+        expected_output: Some("done".to_string()),
+        time_target_ms: 100,
+        time_limit_ms: 400,
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "import time; time.sleep(10); print('done')",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!(outcome.scored);
+    assert_eq!(outcome.aggregate_pct, 0.0);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].verdict, "time_limit_exceeded");
+    assert_eq!(results[0].score, 0.0);
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_memory_limit_exceeded_scores_0() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: Some("".to_string()),
+        expected_output: Some("survived".to_string()),
+        time_target_ms: 500,
+        time_limit_ms: 10_000,
+        memory_limit_mb: 96,
+        ..stdin_spec(1.0)
+    };
+    // Allocate ~400 MB — must trip the memory gate.
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "x = bytearray(400 * 1024 * 1024)\nprint('survived')",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!(outcome.scored);
+    assert_eq!(outcome.aggregate_pct, 0.0);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].verdict, "memory_limit_exceeded");
+    assert_eq!(results[0].score, 0.0);
+    assert!(!results[0].memory_ok);
+    assert!(
+        results[0].diff_summary.is_some(),
+        "diff_summary should explain the kill"
+    );
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_numeric_tolerance_matches_within_tolerance() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: Some("".to_string()),
+        expected_output: Some("3.14".to_string()),
+        comparison: "numeric_tolerance",
+        tolerance: Some(0.01),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "print('3.145')",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!((outcome.aggregate_pct - 100.0).abs() < 0.5);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "correct");
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_unordered_lines_match_regardless_of_order() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: Some("".to_string()),
+        expected_output: Some("a\nb\nc".to_string()),
+        comparison: "unordered_lines",
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "print('c\\nb\\na')",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!((outcome.aggregate_pct - 100.0).abs() < 0.5);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "correct");
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_file_mode_works() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: None,
+        input_files: Some(vec![("in.txt".to_string(), b"hello\n".to_vec())]),
+        expected_output: None,
+        expected_files: Some(vec![("out.txt".to_string(), b"hello\n".to_vec())]),
+        io_mode: Some("files".to_string()),
+        comparison: "file_diff",
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "files",
+        "import os\nos.makedirs('output', exist_ok=True)\nprint(open('input/in.txt').read(), end='', file=open('output/out.txt','w'))",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!((outcome.aggregate_pct - 100.0).abs() < 0.5);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "correct");
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_custom_evaluator_full_credit() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let evaluator = "import sys\nprint('{\"score\": 1.0, \"reason\": \"all good\"}')".to_string();
+    let spec = SubtaskSpec {
+        input_text: Some("hello".to_string()),
+        expected_output: Some("hello".to_string()),
+        comparison: "custom_evaluator",
+        evaluator_source: Some(evaluator),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "print('hello')",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!((outcome.aggregate_pct - 100.0).abs() < 0.5);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "correct");
+    assert!((results[0].score - 100.0).abs() < 0.5);
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_custom_evaluator_partial_credit() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let evaluator = "print('{\"score\": 0.5, \"reason\": \"half\"}')".to_string();
+    let spec = SubtaskSpec {
+        input_text: Some("".to_string()),
+        expected_output: Some("hello".to_string()),
+        comparison: "custom_evaluator",
+        evaluator_source: Some(evaluator),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "print('hello')",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!(
+        (outcome.aggregate_pct - 50.0).abs() < 1.0,
+        "aggregate was {}",
+        outcome.aggregate_pct
+    );
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "wrong_answer");
+    assert!((results[0].score - 50.0).abs() < 1.0);
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn example_subtask_is_excluded_and_weights_apply() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+
+    // One example (excluded) + two hidden subtasks with different weights.
+    let example = SubtaskSpec {
+        is_example: true,
+        weight: 1.0,
+        input_text: Some("abc".to_string()),
+        expected_output: Some("abc".to_string()),
+        ..stdin_spec(1.0)
+    };
+    let hidden_a = SubtaskSpec {
+        weight: 1.0,
+        input_text: Some("abc".to_string()),
+        expected_output: Some("xyz".to_string()), // wrong → score 0
+        ..stdin_spec(1.0)
+    };
+    let hidden_b = SubtaskSpec {
+        weight: 3.0,
+        input_text: Some("abc".to_string()),
+        expected_output: Some("abc".to_string()), // correct → score 100
+        ..stdin_spec(3.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "import sys\nprint(sys.stdin.read().strip())",
+        &[example, hidden_a, hidden_b],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!(outcome.scored);
+    // weighted mean of hidden-only scores: (1*0 + 3*100) / 4 = 75
+    assert!(
+        (outcome.aggregate_pct - 75.0).abs() < 1.0,
+        "aggregate was {}",
+        outcome.aggregate_pct
+    );
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    // only the two hidden subtasks are scored (example excluded)
+    assert_eq!(results.len(), 2);
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpp_trivial_program_scores_100() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: Some("ignored".to_string()),
+        expected_output: Some("hello".to_string()),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "cpp",
+        "stdin",
+        "#include <iostream>\nint main() { std::cout << \"hello\"; return 0; }\n",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!(outcome.scored);
+    assert!((outcome.aggregate_pct - 100.0).abs() < 0.5);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "correct");
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn java_trivial_program_scores_100() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: Some("ignored".to_string()),
+        expected_output: Some("hello".to_string()),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "java",
+        "stdin",
+        "public class Main {\n  public static void main(String[] args) { System.out.print(\"hello\"); }\n}\n",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!(outcome.scored);
+    assert!((outcome.aggregate_pct - 100.0).abs() < 0.5);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "correct");
+
+    db.cleanup().await;
+}
