@@ -80,13 +80,15 @@ fn containment_available() -> bool {
 struct ResultRow {
     verdict: String,
     score: f64,
+    time_ms: Option<i32>,
+    memory_kb: Option<i64>,
     diff_summary: Option<String>,
     memory_ok: bool,
 }
 
 async fn fetch_results(pool: &PgPool, submission_id: Uuid) -> Vec<ResultRow> {
     sqlx::query_as::<_, ResultRow>(
-        "SELECT r.verdict::text AS verdict, r.score, r.diff_summary, r.memory_ok \
+        "SELECT r.verdict::text AS verdict, r.score, r.time_ms, r.memory_kb, r.diff_summary, r.memory_ok \
          FROM subtask_results r \
          JOIN judge_runs jr ON jr.id = r.judge_run_id \
          WHERE jr.submission_id = $1 \
@@ -132,24 +134,51 @@ async fn fork_bomb_is_contained_by_pids_cap() {
     };
     let storage = storage_tmpdir();
     // The fixture forks until fork(2) fails (EAGAIN/ENOSPC once the cgroup
-    // pids cap is hit), with each child sleeping so pids accumulate. If the
-    // cap holds it observes the failure within a small budget and prints
-    // "contained"; a sandbox without an effective pids cap would keep
+    // pids cap is hit), with each child sleeping so pids accumulate — then
+    // SIGKILLs and reaps EVERY child before printing, so no task lingers on
+    // any runtime (under runc the pid-namespace teardown would kill them on
+    // init exit anyway; under gVisor the sandbox may outlive the parent —
+    // deterministic teardown keeps the probe honest on both). If the cap
+    // holds, the program observes the fork failure within a small budget and
+    // prints "contained"; a sandbox without an effective pids cap would keep
     // forking past the budget and print "runaway".
+    //
+    // Runtime note (research 2026-12-09, CI run 48189283499): gVisor does
+    // not document end-to-end enforcement of Docker's --pids-limit, and a
+    // gVisor maintainer states sentry does not enforce the process count
+    // (gvisor/gvisor#2490 — fork-bomb workloads under runsc + pids-limit are
+    // reported to panic host-side rather than return clean EAGAIN; still
+    // reproducible on late-2026 releases, i.e. our CI pin 20261207.0). The
+    // strict expectation below is therefore expected to hold under runc; the
+    // runsc verdict (diagnostics in the failure path) decides how that
+    // branch is calibrated — see docs/SECURITY.md §3/§9.
     let bomb = "\
-import os
+import os, signal, time
+children = []
 count = 0
+capped = False
 while count < 4096:
     try:
         pid = os.fork()
     except OSError:
+        capped = True
         break
     if pid == 0:
-        import time
         time.sleep(60)
         os._exit(0)
+    children.append(pid)
     count += 1
-print('contained' if count < 4096 else 'runaway')
+for pid in children:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+for pid in children:
+    try:
+        os.waitpid(pid, 0)
+    except OSError:
+        pass
+print('contained' if capped else 'runaway')
 ";
     let spec = SubtaskSpec {
         input_text: Some("".to_string()),
@@ -161,19 +190,67 @@ print('contained' if count < 4096 else 'runaway')
     };
     let seeded = seed_submission(&db.pool, &storage, "python", "stdin", bomb, &[spec]).await;
 
-    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
-        .await
-        .expect("the run itself must complete (the bomb is contained, not killed)");
-    assert!(outcome.scored);
+    let outcome =
+        match process_submission(&db.pool, &test_config(storage), seeded.submission_id).await {
+            Ok(o) => o,
+            Err(e) => panic!(
+                "the bomb run must complete (a pipeline error would mean a containment \
+             failure): runtime={} error={}",
+                runtime_for_tests(),
+                e
+            ),
+        };
     assert!(
-        (outcome.aggregate_pct - 100.0).abs() < 0.5,
-        "aggregate was {} — expected the pids cap to contain the bomb (verdict 'correct')",
-        outcome.aggregate_pct
+        outcome.scored,
+        "the run must be scored: runtime={}",
+        runtime_for_tests()
     );
 
     let results = fetch_results(&db.pool, seeded.submission_id).await;
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].verdict, "correct");
+    assert_eq!(
+        results.len(),
+        1,
+        "expected one subtask result: runtime={}",
+        runtime_for_tests()
+    );
+    let r = &results[0];
+    // Cheap success-path trace; the same fields make every failure path
+    // below diagnostic (CI run 48189283499 failed with an opaque
+    // "aggregate was 0" — the verdict under the runtime is what tells us
+    // which containment mechanism, if any, applied).
+    eprintln!(
+        "fork-bomb probe: runtime={} verdict={} score={} aggregate={} time_ms={:?} memory_kb={:?} memory_ok={} diff_summary={:?}",
+        runtime_for_tests(),
+        r.verdict,
+        r.score,
+        outcome.aggregate_pct,
+        r.time_ms,
+        r.memory_kb,
+        r.memory_ok,
+        r.diff_summary
+    );
+    assert!(
+        (outcome.aggregate_pct - 100.0).abs() < 0.5,
+        "aggregate was {} — expected the pids cap to contain the bomb. \
+         diagnostics: runtime={} verdict={} score={} time_ms={:?} memory_kb={:?} \
+         memory_ok={} diff_summary={:?}",
+        outcome.aggregate_pct,
+        runtime_for_tests(),
+        r.verdict,
+        r.score,
+        r.time_ms,
+        r.memory_kb,
+        r.memory_ok,
+        r.diff_summary
+    );
+    assert_eq!(
+        r.verdict,
+        "correct",
+        "verdict must be 'correct' (the fixture prints 'contained' only when \
+         fork failed before the budget): runtime={} diff_summary={:?}",
+        runtime_for_tests(),
+        r.diff_summary
+    );
 
     db.cleanup().await;
 }

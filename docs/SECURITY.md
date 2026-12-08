@@ -57,7 +57,7 @@ Each container invocation (compile, run, and evaluator alike — all go through
 | Runtime | `--runtime=<SANDBOX_RUNTIME>` (`runc` or `runsc`) | Always passed explicitly; probed at worker startup (§3). |
 | CPU | `--cpus 1` | One core per run. |
 | Memory | `--memory N --memory-swap N` (equal → swap off) | Hard gate; OOM detection in §5. |
-| Pids | `--pids-limit 256` | Fork-bomb containment. |
+| Pids | `--pids-limit 256` | Fork-bomb containment (runc: host cgroup enforcement; gVisor: not documented end-to-end — see §3) |
 | File size | `--ulimit fsize=8388608` (bytes) + in-wrapper `ulimit -f 16384` (512-byte blocks — same 8 MiB) | Bounds per-file writes; core dumps disabled with `--ulimit core=0`. Units verified empirically (docker 29 / alpine): the docker `--ulimit` value is raw bytes; shell `ulimit -f` counts 512-byte blocks (16384 × 512 = 8 MiB; the container reports `ulimit -f` = 16384 for an 8 MiB fsize limit). |
 | Disk | Staging disk watchdog, default 256 MB per run (`SANDBOX_DISK_MAX_MB`) | §6. |
 | Time | Hard kill at the subtask limit (+ compile/evaluator budgets) | Verdict `time_limit_exceeded`. |
@@ -91,8 +91,21 @@ containment suites under `SANDBOX_RUNTIME=runsc` on every push.
 - **Timing** — runsc container boot is slower; per-subtask time limits should
   leave headroom (same caveat as runc's docker-spawn overhead). Tracked for
   Phase 11's timing work.
-- **pids cap** — enforced by gVisor's task limit; the containment suite's
-  fork-bomb probe asserts it under both runtimes.
+- **pids cap** — under runc the pids cap is the host cgroup's `pids.max`,
+  enforced by the kernel. Under gVisor there is **no official documentation
+  confirming end-to-end enforcement of Docker's `--pids-limit`**: a gVisor
+  maintainer has stated that sentry does not enforce the process count
+  (gvisor/gvisor#2490), and fork-bomb-style workloads under runsc +
+  pids-limit are reported to panic host-side rather than return a clean
+  `EAGAIN` on `fork(2)` — the issue is still open and reproducible on
+  late-2026 releases (verified 2026-12-09 against the CI pin
+  `20261207.0`; note gVisor PR #17501, merged 2026-11-13, fixed bugs in
+  gVisor's own cgroup `pids.max` *emulation*, which is a separate mechanism
+  from the OCI `linux.resources.pids` mapping). The containment suite's
+  fork-bomb probe therefore carries rich diagnostics (runtime + verdict +
+  diff_summary) so the runsc behaviour is calibrated by CI data, not
+  assumed; the strict "fork fails within budget → `correct`" expectation is
+  the runc guarantee.
 
 ## 4. Seccomp
 
@@ -282,12 +295,16 @@ runtime via `SANDBOX_RUNTIME`:
 
 | Probe | Mechanism asserted | Expected |
 |---|---|---|
-| Fork bomb (forks until `fork(2)` fails; children sleep) | `--pids-limit 256` | contained within a small fork budget → verdict `correct` |
+| Fork bomb (forks until `fork(2)` fails; children sleep; parent SIGKILLs + reaps every child before printing — deterministic teardown on any runtime) | `--pids-limit 256` | contained within a small fork budget → verdict `correct` (strict guarantee under runc; the runsc branch is calibrated by CI diagnostics — §3) |
 | Memory hog (400 MB vs 96 MB limit) | memory limit + OOM verdict (both runtimes; §5 fallback) | `memory_limit_exceeded`, score 0 |
 | Disk filler (writes 1 MiB files in a loop; test cap 16 MB) | staging disk watchdog | run **failed** with a disk-limit detail |
 | Network probe (TCP connect 1.1.1.53:53 + DNS) | `--network none` | both channels fail → `correct` |
 | Escape probes (write outside /work, `..` traversal, symlink into rootfs, `mount`, `ptrace` to pid 1, read `/etc/shadow`, host-pid visibility) | ro rootfs + bind mount + seccomp + cap-drop + pid namespace + file perms | every channel denied → `correct` |
 | Infinite loop (`while True: pass`) | hard time kill | `time_limit_exceeded`, score 0 |
+
+Every probe failure carries diagnostics (runtime under test, verdict,
+diff_summary, time/memory) so a red CI run says *which* containment
+mechanism failed, not just that the score was 0.
 
 Run it:
 
