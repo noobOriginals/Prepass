@@ -32,7 +32,14 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 7 — Admin & rate limits | ✅ Done | `aeffb04` |
 | 8 — Hardening & deploy | ✅ Done | `0ff2576` |
 
-**Next up: done — all phases complete**
+**Next up: Phase 9 — sandbox hardening, gVisor support & containment**
+
+> **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
+> `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
+> (9–12), foundations/design/E2E/ops (13–16), content integrity & authoring
+> (17–23), curation v2 (24), community (25–27), competitive features (28–32),
+> release (33–34). Work them strictly in order; each phase is one commit with
+> its acceptance criteria verified via the make gates.
 
 ## Phase details
 

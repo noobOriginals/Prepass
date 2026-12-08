@@ -207,9 +207,68 @@ graded subtasks only.
 - Admin: manage curators, view jobs/submissions, edit rate limit.
 - Rate limit: 15/user/hour (admin-configurable).
 
-## 8. Later (v2+)
+## 8. Later (v3+ candidates)
 
-Leaderboards (curated vs user-created separately), contests/scheduled rounds,
-teams, multi-file submissions, hidden-test anti-cheat, plagiarism detection,
-public sharing, streaming compilation logs, observability dashboards,
-gVisor/microVM sandboxing, cloud deployment configs, per-statement tag/difficulty curve.
+Partly superseded by §9 — the v2 roadmap now schedules leaderboards, contests,
+gVisor sandboxing, tags/difficulty, profiles, collections and discussions.
+Still deferred: teams, multi-file submissions, hidden-test anti-cheat,
+plagiarism detection, public sharing, streaming compilation logs, observability
+dashboards, microVM (Firecracker) sandboxing, cloud deployment configs,
+dynamic per-statement difficulty curves.
+
+## 9. v2 roadmap (approved 2026-12-08)
+
+The next development wave is organised around five roadmap categories plus a
+dedicated security track. Implementation order and acceptance criteria live in
+`AGENTS.md` §4 (phases 9–34); this section is the product-design record of
+**what** and **why**.
+
+### 9.1 Confirmed decisions
+
+| Decision | Choice |
+|---|---|
+| Audience | Public-ready, private-first |
+| Sandbox isolation | runc default; **gVisor (runsc) fully supported** — one env var away (`SANDBOX_RUNTIME`), CI-tested, recommended for public deployments |
+| Judge languages | Python, C++, Java (existing) **+ Rust, C, Go** |
+| Test generators | CP-style generator programs (seed → input, expected computed by reference solutions) **and** lightweight authoring helpers |
+| Reputation | Lean curation-based points (curator-accepted statement +10, first publish +1), shown on profiles |
+| Leaderboards | Public by default + per-user opt-out |
+| `io_mode=both` | Deferred — authoring API rejects it until semantics are defined |
+| Statement edits | Always allowed; editing a curator-verified statement removes its verified badge until re-approved; edits blocked while a curation request is pending |
+| Email/SMTP | Deferred — admin password-reset tool is the recovery path |
+| File-based I/O | Full authoring + display UI (completes decision 2) |
+| UI | Design-system refresh, dark mode, polished landing page |
+| Storage | Driver abstraction now (S3 later); docs corrected |
+| Testing | Playwright E2E in CI (main + manual), extended per feature phase |
+
+### 9.2 Roadmap categories → phases
+
+1. **Reliable judging infrastructure** (phases 9–12): production-grade
+   isolation incl. gVisor support, accurate timing, multiple workers, queue
+   recovery, more languages (Rust, C, Go).
+2. **Problem-setting toolkit** (phases 20, 23): test generators, stress
+   testing, special judges (custom evaluators polished), multiple reference
+   solutions, problem validation + quality lint.
+3. **Better curation** (phases 19, 24): editorial review checklists, revision
+   history with diffs, reviewer comments, quality checks surfaced to curators.
+4. **Community features** (phases 25–27): user profiles, contribution history,
+   lean reputation, favourites, problem collections, per-statement discussions
+   with reporting/moderation.
+5. **Competitive programming features** (phases 28–32): tags, difficulty
+   ratings, leaderboards (best-score based, opt-out privacy), timed practice
+   sessions, and finally contests (scheduled windows + live standings).
+
+Security is a first-class track: dedicated phases 9–10 (sandbox hardening +
+gVisor; sessions/throttles/audit/CSP), woven through later phases (sanitized
+markdown, rate limits, moderation queues), and verified end-to-end in phase 34
+(authz matrix, hidden-data leak scans, CI audits). `docs/SECURITY.md` (phase 9)
+carries the threat model, isolation tiers (runc vs runsc) and disclosure policy.
+
+### 9.3 Still deferred (v3+ candidates)
+
+Email/SMTP (verification, reset links, notifications); S3-compatible storage
+driver implementation; `io_mode=both` semantics; dynamic/community difficulty
+ratings; contest freeze rules & announcements; private messaging; multi-file
+submissions; plagiarism detection; OpenAPI-generated types; streaming compile
+logs; metrics dashboards; statement-version rollback (revision history is
+read-only diffing).
