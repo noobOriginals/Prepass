@@ -1,0 +1,26 @@
+# Dependabot configuration (Phase 9): keep dependencies current so security
+# patches land without manual chasing — the `make audit` gate (cargo audit +
+# pnpm audit, also in CI) then verifies no known vulnerabilities remain.
+version: 2
+updates:
+  # Rust workspace — Cargo.lock lives at the repo root.
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+
+  # Frontend — pnpm workspace; the lockfile (pnpm-lock.yaml) and the
+  # workspace manifest live at the repo root.
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+
+  # GitHub Actions used by the workflows themselves.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10

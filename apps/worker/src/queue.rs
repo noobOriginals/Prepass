@@ -176,7 +176,7 @@ async fn process_submission_job(
         }
         Err(e) => {
             tracing::error!(%submission_id, error = %e, "judging failed — submission marked failed");
-            mark_failed(pool, submission_id).await;
+            mark_failed(pool, submission_id, Some(&e.to_string())).await;
         }
     }
 }
@@ -208,13 +208,26 @@ async fn process_curation_check_job(
     }
 }
 
-async fn mark_failed(pool: &sqlx::PgPool, submission_id: uuid::Uuid) {
-    let _ = sqlx::query(
-        "UPDATE submissions SET status = 'failed' WHERE id = $1 AND status IN ('queued', 'compiling', 'running')",
-    )
-    .bind(submission_id)
-    .execute(pool)
-    .await;
+/// Mark a submission (and its in-flight judge runs) failed. When a reason
+/// is given it is stored on the submission (`failure_reason`) so the user
+/// sees WHY the run failed — e.g. the Phase 9 staging disk watchdog kill.
+async fn mark_failed(pool: &sqlx::PgPool, submission_id: uuid::Uuid, reason: Option<&str>) {
+    if let Some(reason) = reason {
+        let _ = sqlx::query(
+            "UPDATE submissions SET status = 'failed', failure_reason = $1 WHERE id = $2 AND status IN ('queued', 'compiling', 'running')",
+        )
+        .bind(reason)
+        .bind(submission_id)
+        .execute(pool)
+        .await;
+    } else {
+        let _ = sqlx::query(
+            "UPDATE submissions SET status = 'failed' WHERE id = $1 AND status IN ('queued', 'compiling', 'running')",
+        )
+        .bind(submission_id)
+        .execute(pool)
+        .await;
+    }
     let _ = sqlx::query(
         "UPDATE judge_runs SET status = 'failed' WHERE submission_id = $1 AND status IN ('queued', 'compiling', 'running')",
     )

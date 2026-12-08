@@ -31,8 +31,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 6 — Curation workflow | ✅ Done | `5efe20f` |
 | 7 — Admin & rate limits | ✅ Done | `aeffb04` |
 | 8 — Hardening & deploy | ✅ Done | `0ff2576` |
+| 9 — Sandbox hardening, gVisor support & containment | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 9 — sandbox hardening, gVisor support & containment**
+**Next up: Phase 10 — sessions, throttles & admin security tooling**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -544,3 +545,147 @@ docker compose -f deploy/docker-compose.yml ps   # all services healthy
 - SPA boot requires `script-src 'unsafe-inline'` — documented in docs/DEPLOY.md; a nonce-based CSP would require serving the HTML through the API with an injected nonce (not worth it for a same-origin self-hosted app).
 - Known caps: stdout/output files are bounded at read-back (8 MiB per-file / 32 MiB total) and by `ulimit -f` inside the sandbox; a program that fills the staging dir during the run between the cap and deletion is the one remaining disk-fill vector (documented; mitigated by tmpfs /tmp 24m + ulimit).
 
+
+### Phase 9 — Sandbox hardening, gVisor support & containment — ✅ Done
+
+**Scope**: production-grade isolation for untrusted code, proven by attack tests — runtime switching (runc/gVisor) with fail-fast probe, explicit seccomp profile with graceful daemon fallback, staging disk watchdog, file-size/core ulimits, containment suite, `docs/SECURITY.md`, `make audit` gate, Dependabot.
+
+**Done**
+- **`SANDBOX_RUNTIME=runc|runsc`** (default `runc`) — validated at config load
+  (an invalid value fails loudly, never normalized); every sandbox container is
+  spawned with an explicit `--runtime=<configured>`; the worker probes the
+  daemon at startup (`docker info` runtimes map) **before** any DB/queue work
+  (both queue and `--once` modes) and exits 1 with full install guidance
+  (apt repo + release tarball + `runsc install` commands) when the runtime is
+  missing. **Never a silent fallback** — the isolation tier must be explicit.
+  Fail-fast verified locally (runsc absent → exit 1 + guidance).
+- **gVisor peak-memory/OOM scoring** — the run/evaluator wrappers now probe a
+  cgroup chain (`memory.peak` → v1 `memory.max_usage_in_bytes` →
+  `memory.current`/`memory.usage_in_bytes` lower bounds) instead of hardcoding
+  `memory.peak`; `classify_run` adds an exit-137 fallback (SIGKILL without our
+  timeout kill ⇒ `memory_limit_exceeded`) for runtimes whose cgroup layout
+  lacks peak files. `memory_kb` may be NULL under such runtimes (verdict still
+  correct). Documented in docs/SECURITY.md §5 + code comments.
+- **Explicit seccomp profile** — `docker/seccomp-sandbox.json`, derived from
+  Docker's default profile (moby/profiles) with dangerous allow rules removed
+  (ptrace/process_vm_*, mount family, init_module family, bpf,
+  perf_event_open, setns/unshare, reboot/acct/syslog/quotactl/kcmp,
+  iopl/ioperm/modify_ldt, clock/time setting, NUMA, s390 MMIO). Embedded via
+  `include_str!` (worker Dockerfile COPYs it), staged per-run into the staging
+  dir (dotfile) and passed as `--security-opt seccomp=<host path>`. Unit test
+  guards the dangerous-name denylist + runtime essentials. Graceful daemon
+  fallback: on a seccomp-related daemon error the worker warns, remembers the
+  limitation, and retries without the flag (fake-daemon unit test) —
+  intentional per spec, unlike the runtime probe. Empirically verified on
+  OrbStack: the profile **is** applied (mount/ptrace → EPERM; python/fork/
+  threads fine); the `seccomp=default` quirk is confirmed.
+- **Staging disk watchdog** — default 256 MB per run (`SANDBOX_DISK_MAX_MB`,
+  0 disables), implemented inside `run_sandbox` so it covers **compile + run +
+  evaluator**; polls the worker-side staging view every 200 ms (symlink-safe
+  walk), kills the container on exceed, and the run is **failed** (never
+  scored) with a detail naming cap + observed bytes; `queue.rs::mark_failed`
+  now stores the reason in `failure_reason`. Best-effort overshoot (≤ one poll
+  interval of writes) documented. Closes the disk-fill "known cap" from the
+  Phase 8 notes.
+- **`--ulimit fsize=8388608` + `--ulimit core=0`** on every sandbox container,
+  in addition to the in-wrapper `ulimit -f 16384`. Units verified empirically
+  and documented: shell `ulimit -f` counts **512-byte blocks** (16384 → 8 MiB),
+  docker `--ulimit` values are **raw bytes**; both enforce the same 8 MiB cap
+  (matches `MAX_OUTPUT_FILE_BYTES`).
+- **Containment suite** (`apps/worker/tests/containment.rs`, gated like the
+  other Docker tests) — 6 probes, all green under runc: fork bomb → pids cap;
+  memory hog → `memory_limit_exceeded`; disk filler (16 MB test cap) →
+  watchdog kill + failed run; network probe (TCP + DNS) → blocked; escape
+  probes (write outside /work, traversal, symlink→/etc, mount, ptrace,
+  /etc/shadow read, host-pid visibility) → all denied; infinite loop → TLE.
+  Runtime selected via `SANDBOX_RUNTIME` (CI runs the suite twice: runc +
+  runsc); skips with a warning when the runtime isn't registered.
+- **CI** — new `judging-runsc` job: pinned gVisor release tarball
+  (`20261207.0`, sha512-verified) → `/usr/local/bin`, `runsc install`,
+  `systemctl restart docker`, hard `docker info` verification, then
+  `SANDBOX_RUNTIME=runsc make test-judging`. New `audit` job runs `make
+  audit`. The runc `judging` job is unchanged.
+- **`docs/SECURITY.md`** — threat model, defense-in-depth table, runc-vs-runsc
+  isolation tiers, seccomp derivation + fallback, memory/OOM measurement under
+  both runtimes, disk watchdog, residual risks, disclosure policy, operator
+  checklist. Cross-linked from README (new Security section).
+- **`make audit`** — `cargo audit` (RustSec) + `pnpm audit`; fails on
+  vulnerabilities. **cargo-audit chosen over cargo-deny** (justified in the
+  Makefile): this gate is about known vulnerabilities only; license/source
+  policy is a separate concern. Tool resolution: PATH `cargo-audit` or
+  workspace-local `.cargo-home/bin` fallback (gitignored). Wired into CI.
+- **Dependabot** — `.github/dependabot.yml`: cargo (workspace root), npm
+  (pnpm workspace root), github-actions; weekly.
+- **Lockfile hygiene for the gate** — serde_json 1.0.154 → 1.0.157 (fixes the
+  three Dec-2026 advisories), serde/serde_core/serde_derive 1.0.229 → 1.0.230
+  (clears the yanked warning). Exactly 4 version bumps, nothing else.
+
+**Key files**: `apps/worker/src/{runtime,seccomp,docker,runner,compile,config,main,queue,lib}.rs`,
+`apps/worker/tests/{containment.rs,hardening.rs,common/mod.rs,sandbox.rs}`,
+`docker/seccomp-sandbox.json`, `docker/worker.Dockerfile`, `Makefile`,
+`.github/workflows/ci.yml`, `.github/dependabot.yml`, `docs/SECURITY.md`,
+`README.md`, `.env.example`, `deploy/{docker-compose.yml,.env.example}`
+
+**Verify by**:
+```sh
+make lint && make test && make test-judging   # runc path (containment suite included)
+SANDBOX_RUNTIME=runsc make test-judging        # gVisor path (CI: judging-runsc job)
+make audit                                      # cargo audit + pnpm audit
+SANDBOX_RUNTIME=runsc cargo run -p prepass-worker   # fail-fast probe on a runsc-less host
+```
+
+**Notes / gotchas**
+- **runsc verification is CI-authoritative.** This dev machine is macOS/OrbStack:
+  gVisor is Linux-only (no darwin build) and OrbStack's daemon runs inside its
+  managed VM (`orb` machines are separate VMs — their runsc cannot register
+  with it), so local runsc is impossible without reconfiguring Docker (not
+  done, per phase rules). The fail-fast probe is fully verified locally; the
+  `judging-runsc` CI job is the authoritative runsc verification — **first run
+  pending at commit time**. Watch on that first run: (a) runtime registration
+  on GitHub runners (`runsc install` + `systemctl restart docker`; the job
+  verifies via `docker info` and fails loudly), (b) the fork-bomb probe
+  assumes gVisor enforces the pids cap, (c) the ptrace probe assumes runsc
+  applies the seccomp profile. If the pids cap isn't enforced under runsc,
+  gate or lower that probe.
+- **Two documented audit ignores** (visible in the Makefile `audit` target +
+  SECURITY.md §8): `RUSTSEC-2026-0459` (libsqlite3-sys, via sqlx-sqlite) and
+  `RUSTSEC-2023-0071` (rsa, via sqlx-mysql) sit in sqlx's **optional
+  mysql/sqlite backends, which this workspace never enables** (postgres only) —
+  the vulnerable code is in no build artifact, and both are unfixable within
+  sqlx 0.8.x. **Follow-up suggestion:** a sqlx 0.9.x upgrade clears both
+  (sqlx-sqlite 0.9.1 accepts libsqlite3-sys <0.41; sqlx-mysql 0.9.1 uses
+  rsa ^0.10) — do it with a full test run, then remove the ignores. The
+  chrono "unmaintained" advisory is a non-fatal warning (no fixed upgrade).
+- **Deferred to Phase 34** (review finding, do not touch in this phase): the
+  output read-back (`collect_files`/`read_capped`) follows symlinks — a
+  sandbox program can create a symlink in `/work` with an absolute target;
+  when the worker reads it back **on the host**, the target resolves against
+  the host filesystem (pre-existing since Phase 4/8). Phase 34's security
+  review owns the fix.
+- **CARGO_HOME quirk (agent environments)**: in locked-down sessions where
+  `~/.cargo` is read-only, cargo commands cannot fetch new crate versions —
+  run them with `CARGO_HOME=$PWD/.cargo-home` (gitignored; seeded from
+  `~/.cargo/registry`). `make audit` has a built-in fallback to
+  `.cargo-home/bin/cargo-audit`; git hooks inherit `CARGO_HOME` from the
+  committing/pushing shell.
+- **Seccomp fallback is dormant on standard daemons** — OrbStack and stock
+  dockerd/containerd accept profile paths, so the explicit profile applies
+  (empirically confirmed). The fallback fires only on daemons that reject
+  profiles, and the worker log says so plainly.
+- **Exit-137 OOM heuristic**: a program that deliberately kills itself with
+  SIGKILL is scored `memory_limit_exceeded` (conventional judge
+  interpretation; documented in SECURITY.md §7).
+- **Worker image**: `docker/worker.Dockerfile` now COPYs
+  `docker/seccomp-sandbox.json` (required by `include_str!` at build time);
+  the image build is exercised by the CI `smoke` job on main (not built
+  locally in this session).
+- Reviewer-added `apps/worker/tests/hardening.rs` (9 tests, run in every
+  `make test`/`make test-judging` — no Docker/Postgres needed): runtime-probe
+  fail-fast + guidance, malformed/unreachable-daemon error paths, and the disk
+  watchdog semantics (strict-greater cap, kill reporting, cap 0 disables,
+  symlink-safe walk, hardening flags on every `docker run`).
+- Containment-suite results under runc: 6/6 green (verified twice, including
+  a `--nocapture` run to rule out silent skips); full worker suite 59/59
+  (31 unit + 12 sandbox + 6 containment + 9 hardening + 1 reaper),
+  API suite 106/106, `make audit` green (0 vulnerabilities + the documented
+  exceptions above).

@@ -130,6 +130,21 @@ pub fn sandbox_available() -> bool {
     out.status.success()
 }
 
+/// The sandbox runtime the tests should exercise (`SANDBOX_RUNTIME` env,
+/// default `runc`). CI runs the suite twice: once with runc (default) and
+/// once with `SANDBOX_RUNTIME=runsc` after installing gVisor.
+pub fn runtime_for_tests() -> String {
+    std::env::var("SANDBOX_RUNTIME").unwrap_or_else(|_| "runc".to_string())
+}
+
+/// True when the configured runtime is registered with the docker daemon —
+/// tests skip (with a warning) when it is missing, mirroring the
+/// `sandbox_available` gating philosophy.
+pub fn runtime_available() -> bool {
+    let docker = std::env::var("DOCKER_BIN").unwrap_or_else(|_| "docker".to_string());
+    prepass_worker::runtime::is_available(&docker, &runtime_for_tests()).unwrap_or(false)
+}
+
 pub fn storage_tmpdir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "prepass-test-storage-{}",

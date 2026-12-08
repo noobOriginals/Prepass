@@ -123,7 +123,7 @@ better curation, community features, competitive programming features — plus a
 first-class security track. Work the phases below **strictly in order**, one
 phase per commit, each reviewed before the next starts.
 
-- [ ] **Phase 9 — Sandbox hardening, gVisor support & containment**
+- [x] **Phase 9 — Sandbox hardening, gVisor support & containment**
   - Goal: production-grade isolation for untrusted code, proven by attack tests.
   - Deliverables: `SANDBOX_RUNTIME=runc|runsc` (default `runc`; worker probes at startup and fails fast with install guidance when runsc is missing — never a silent fallback); gVisor verification for peak-memory/OOM scoring (documented fallback if cgroup files differ under runsc); explicit seccomp profile with graceful daemon fallback; staging disk watchdog (default 256 MB cap, kill on exceed); `--ulimit fsize` + `core=0`; containment test suite (fork bomb → pids cap, memory hog → OOM, disk filler → watchdog, network probe → blocked, escape probes → denied, infinite loop → TLE) run under runc and runsc; CI job installing gVisor; `docs/SECURITY.md` (threat model, isolation tiers, residual risks, disclosure policy, operator checklist); `make audit` (cargo deny/audit + pnpm audit) in CI; Dependabot config.
   - Acceptance: containment tests green under runc **and** runsc (CI-verified); runtime switch works end-to-end with fail-fast on missing runsc; memory/OOM scoring correct on both runtimes; audit gate green.

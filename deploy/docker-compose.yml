@@ -134,6 +134,9 @@ services:
       SANDBOX_IMAGE_JAVA: ${SANDBOX_IMAGE_JAVA:-eclipse-temurin:21-jdk-alpine@sha256:c07bb82e004a166b5d3d63b84ad70e2e822f228505e2e0c0b8dfdc2890d22f13}
       JUDGE_COMPILE_TIME_LIMIT_MS: ${JUDGE_COMPILE_TIME_LIMIT_MS:-30000}
       JUDGE_EVALUATOR_TIME_LIMIT_MS: ${JUDGE_EVALUATOR_TIME_LIMIT_MS:-10000}
+      # Phase 9: sandbox runtime + staging disk watchdog (docs/SECURITY.md).
+      SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runc}
+      SANDBOX_DISK_MAX_MB: ${SANDBOX_DISK_MAX_MB:-256}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - staging:/data/staging

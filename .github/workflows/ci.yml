@@ -59,6 +59,61 @@ jobs:
       - name: Judging-engine integration tests
         run: make test-judging
 
+  judging-runsc:
+    # Phase 9 gate: the SAME judging + containment suites, but every sandbox
+    # container runs under gVisor (runsc). gVisor is installed from the
+    # official release tarball (version pinned below — artifacts are
+    # immutable) and registered with the Docker daemon, then
+    # `SANDBOX_RUNTIME=runsc make test-judging` exercises the fail-fast-free
+    # path end to end (the worker probes the runtime at startup).
+    runs-on: ubuntu-latest
+    env:
+      GVISOR_VERSION: "20261207.0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install gVisor (pinned release tarball)
+        run: |
+          set -euo pipefail
+          ARCH=x86_64
+          BASE="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_VERSION}/${ARCH}"
+          curl -fsSL -o gvisor.tar.zstd "${BASE}/gvisor.tar.zstd"
+          curl -fsSL -o gvisor.tar.zstd.sha512 "${BASE}/gvisor.tar.zstd.sha512"
+          sha512sum -c gvisor.tar.zstd.sha512
+          # Extracts runsc + containerd-shim-runsc-v1 + gvisor-bin/ together.
+          sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
+          # Registers the runsc runtime with Docker (daemon.json).
+          sudo /usr/local/bin/runsc install
+          # Restart (not reload) so the daemon picks up the new runtime —
+          # the documented gVisor post-install step.
+          sudo systemctl restart docker
+          # Hard verification before the (slow) test run.
+          docker info --format '{{json .Runtimes}}'
+          docker info --format '{{json .Runtimes}}' | grep -q '"runsc"'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Judging + containment tests under runsc
+        run: SANDBOX_RUNTIME=runsc make test-judging
+
+  audit:
+    # Phase 9 gate: dependency vulnerability audit — cargo audit (RustSec)
+    # + pnpm audit. Fails on vulnerabilities; see the Makefile `audit`
+    # target for the cargo-audit-vs-cargo-deny rationale.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.26.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - name: Audit dependencies
+        run: make audit
+
   compose:
     runs-on: ubuntu-latest
     steps:

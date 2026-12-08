@@ -12,5 +12,7 @@ pub mod docker;
 pub mod models;
 pub mod queue;
 pub mod runner;
+pub mod runtime;
 pub mod scoring;
+pub mod seccomp;
 pub mod staging;

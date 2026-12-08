@@ -134,21 +134,29 @@ make smoke                           # end-to-end: register → publish → uplo
 
 `prepass-worker` consumes judging jobs from the Redis list (`prepass:judge`)
 and executes each hidden subtask in a Docker sandbox (`--network none`,
-`--read-only`, non-root `1000:1000`, CPU/PID/memory limits, swap disabled) with
+`--read-only`, non-root `1000:1000`, CPU/PID/memory limits, swap disabled,
+explicit seccomp profile, file-size/core ulimits, staging disk watchdog) with
 pinned base images. It persists `judge_runs`, per-subtask `subtask_results`
 and the cached aggregate in `scores`. Python is compiled in no step; C++ uses
 `g++ -O2 -std=c++20` and Java uses `javac` (javac requires the file name to
 match the public class, so sources are staged as `<ClassName>.java`).
 
 Each run writes stdout/stderr and (in file mode) output files under a per-run
-staging directory, plus `.peakmem` from `/sys/fs/cgroup/memory.peak`. The
-scoring curve and memory gate are in `apps/worker/src/scoring.rs`; verdicts
-follow docs/PLAN.md §5.
+staging directory, plus `.peakmem` from the cgroup peak-memory file (probe
+chain — see docs/SECURITY.md). The scoring curve and memory gate are in
+`apps/worker/src/scoring.rs`; verdicts follow docs/PLAN.md §5.
+
+Sandbox isolation is one env var away from stronger: `SANDBOX_RUNTIME=runsc`
+runs every sandbox under gVisor (user-space kernel). The worker probes the
+runtime at startup and fails fast with install guidance when it is missing —
+never a silent fallback. Full threat model, isolation tiers and operator
+checklist: **docs/SECURITY.md**.
 
 Testing the engine (requires Postgres + Docker with the pinned images pulled):
 
 ```sh
 make test-judging   # or: PREPASS_RUN_DOCKER_TESTS=1 cargo test -p prepass-worker (after `make up`)
+SANDBOX_RUNTIME=runsc make test-judging   # same suites under gVisor (CI: judging-runsc job)
 ```
 
 Quick manual check:
@@ -166,11 +174,23 @@ docs/PROGRESS.md.
 `make help` lists all targets. `make test` runs the full suite
 (unit + schema + API + curation + judge-integration tests, Postgres via make).
 `make check` runs the full gate (fmt + clippy + `make test` + frontend check).
-`make test-judging` adds the Docker-sandbox scoring tests (images pulled on
-demand). `make test-schema` was folded into `make test` — one target covers the
-whole suite. `make hooks` installs git hooks that run `make lint` + frontend
-check on commit and `make test` + frontend build on push (`SKIP_PRE_COMMIT=1` /
+`make test-judging` adds the Docker-sandbox scoring + containment tests
+(images pulled on demand). `make audit` runs the dependency vulnerability
+gate (`cargo audit` + `pnpm audit`; also a CI job). `make test-schema` was
+folded into `make test` — one target covers the whole suite. `make hooks`
+installs git hooks that run `make lint` + frontend check on commit and
+`make test` + frontend build on push (`SKIP_PRE_COMMIT=1` /
 `SKIP_PRE_PUSH=1` to bypass in an emergency).
+
+## Security
+
+Untrusted code only ever runs inside the Docker sandbox (or gVisor when
+`SANDBOX_RUNTIME=runsc`). The threat model, isolation tiers (runc vs runsc),
+seccomp profile + fallback behavior, memory/OOM measurement under both
+runtimes, staging disk watchdog, residual risks, disclosure policy and the
+operator checklist live in **docs/SECURITY.md**. Dependency vulnerabilities
+are gated by `make audit` (CI: `audit` job) and kept current by Dependabot
+(`.github/dependabot.yml`).
 
 ## Development workflow
 

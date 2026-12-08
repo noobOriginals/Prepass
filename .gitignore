@@ -20,3 +20,7 @@ apps/web/.vite/
 # Local data
 data/
 var/
+
+# Workspace-local tool installs (e.g. `make audit` falls back to
+# .cargo-home/bin/cargo-audit when cargo-audit is not on PATH)
+.cargo-home/

@@ -52,6 +52,18 @@ async fn main() {
     }
 
     let config = Arc::new(WorkerConfig::from_env());
+
+    // Phase 9: fail fast when the configured sandbox runtime
+    // (SANDBOX_RUNTIME=runc|runsc) is not registered with the Docker daemon.
+    // Never a silent fallback — the isolation tier must be explicit (see
+    // docs/SECURITY.md). Runs before any DB/queue work so even --once mode
+    // refuses to start on a misconfigured host.
+    if let Err(e) = prepass_worker::runtime::probe(&config.docker_bin, &config.sandbox_runtime) {
+        tracing::error!(error = %e, "sandbox runtime probe failed — refusing to start");
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+
     let pool = sqlx::PgPool::connect(&config.database_url)
         .await
         .expect("failed to connect to Postgres (DATABASE_URL)");

@@ -40,6 +40,16 @@ pub struct WorkerConfig {
     /// from the submission time limit so a slow evaluator cannot be
     /// mistaken for a slow solution.
     pub evaluator_time_limit_ms: u64,
+    /// OCI runtime for sandbox containers (`SANDBOX_RUNTIME=runc|runsc`,
+    /// default `runc`). Validated at load; the worker probes the daemon at
+    /// startup (`runtime::probe`) and fails fast when it is missing — never
+    /// a silent fallback. See docs/SECURITY.md.
+    pub sandbox_runtime: String,
+    /// Staging disk watchdog cap in MB (`SANDBOX_DISK_MAX_MB`, default 256).
+    /// While a run is in flight the worker polls the per-run staging dir;
+    /// on exceed it kills the container and fails the run. `0` disables the
+    /// watchdog (not recommended — see docs/SECURITY.md).
+    pub disk_max_mb: u64,
 }
 
 fn required(key: &str) -> String {
@@ -94,6 +104,17 @@ impl WorkerConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(10_000);
+        // Phase 9: the runtime is security-relevant — an invalid value must
+        // fail loudly here rather than be silently normalized to runc.
+        let sandbox_runtime = crate::runtime::validate(
+            &env::var("SANDBOX_RUNTIME").unwrap_or_else(|_| "runc".to_string()),
+        )
+        .unwrap_or_else(|e| panic!("{e} (see .env.example)"))
+        .to_string();
+        let disk_max_mb = env::var("SANDBOX_DISK_MAX_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256);
 
         Self {
             database_url,
@@ -111,6 +132,8 @@ impl WorkerConfig {
             docker_bin,
             evaluator_time_limit_ms,
             heartbeat_file,
+            sandbox_runtime,
+            disk_max_mb,
         }
     }
 

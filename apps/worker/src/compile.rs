@@ -9,6 +9,7 @@
 use crate::config::WorkerConfig;
 use crate::docker::{run_sandbox, SandboxParams};
 use crate::models::Language;
+use crate::runner::{apply_hardening, build_hardening, check_disk_watchdog};
 
 pub struct CompileOutcome {
     pub ok: bool,
@@ -41,7 +42,8 @@ pub fn compile_command(language: Language, source_file: &str) -> String {
 }
 
 /// Run the compile in its own sandbox and report the outcome. Never runs
-/// host-side.
+/// host-side. The Phase 9 sandbox hardening (runtime, seccomp profile,
+/// staging disk watchdog) applies to compiles exactly like to runs.
 pub(crate) async fn compile_source(
     config: &WorkerConfig,
     language: Language,
@@ -50,9 +52,10 @@ pub(crate) async fn compile_source(
     container_name: &str,
     source_file: &str,
     time_limit_ms: u64,
-) -> Result<CompileOutcome, crate::docker::SandboxError> {
+) -> Result<CompileOutcome, crate::runner::JudgeError> {
     let command = compile_command(language, source_file);
-    let params = SandboxParams::new(
+    let hardening = build_hardening(config, staging)?;
+    let mut params = SandboxParams::new(
         image,
         container_name,
         &command,
@@ -60,7 +63,9 @@ pub(crate) async fn compile_source(
         config.harness_memory_max_mb,
         time_limit_ms,
     );
+    apply_hardening(&mut params, &hardening);
     let outcome = run_sandbox(&config.docker_bin, &params).await?;
+    check_disk_watchdog(&outcome, config, "compile")?;
     let compiler_stderr_tail =
         std::fs::read_to_string(staging.root().join("compiled").join(".compiler_stderr"))
             .unwrap_or_default();

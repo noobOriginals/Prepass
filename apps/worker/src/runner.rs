@@ -22,11 +22,12 @@ use base64::Engine;
 use crate::compile::{self, java_main_class};
 use crate::config::WorkerConfig;
 use crate::db::{self, SubtaskResultRow};
-use crate::docker::{read_peak_memory_bytes, run_sandbox, SandboxParams};
+use crate::docker::{read_peak_memory_bytes, run_sandbox, SandboxOutcome, SandboxParams};
 use crate::models::{
     ComparisonType, IoMode, Language, SubmissionStatus, SubtaskRecord, SubtaskVerdict,
 };
 use crate::scoring;
+use crate::seccomp;
 use crate::staging;
 
 #[derive(Debug, thiserror::Error)]
@@ -149,6 +150,57 @@ pub(crate) fn create_writable_dir(path: &Path) -> Result<(), JudgeError> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))
             .map_err(|e| JudgeError::Staging(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Phase 9 sandbox hardening settings applied to every `SandboxParams`
+/// (compile, run and evaluator containers alike):
+/// - the configured OCI runtime (`SANDBOX_RUNTIME`, probed at startup),
+/// - the explicit seccomp profile (staged into the run's staging dir; the
+///   returned path is the HOST view the docker daemon can read),
+/// - the staging disk watchdog (worker-side staging view + cap).
+pub(crate) struct SandboxHardening {
+    pub runtime: String,
+    pub seccomp_profile: Option<PathBuf>,
+    pub watch_dir: PathBuf,
+    pub disk_max_bytes: u64,
+}
+
+pub(crate) fn build_hardening(
+    config: &WorkerConfig,
+    staging: &StagingGuard,
+) -> Result<SandboxHardening, JudgeError> {
+    let seccomp_profile = seccomp::ensure_profile(staging.root(), staging.host_root())
+        .map_err(|e| JudgeError::Staging(format!("stage seccomp profile: {e}")))?;
+    Ok(SandboxHardening {
+        runtime: config.sandbox_runtime.clone(),
+        seccomp_profile: Some(seccomp_profile),
+        watch_dir: staging.root().to_path_buf(),
+        disk_max_bytes: config.disk_max_mb.saturating_mul(1024 * 1024),
+    })
+}
+
+/// Apply the hardening settings to a freshly built params struct.
+pub(crate) fn apply_hardening<'a>(params: &mut SandboxParams<'a>, hardening: &'a SandboxHardening) {
+    params.runtime = hardening.runtime.as_str();
+    params.seccomp_profile_host_path = hardening.seccomp_profile.as_deref();
+    params.watch_dir = Some(hardening.watch_dir.as_path());
+    params.disk_max_bytes = hardening.disk_max_bytes;
+}
+
+/// When the staging disk watchdog killed the container, the run is failed
+/// with a clear reason (never scored). Phase: "compile" | "run" | "evaluator".
+pub(crate) fn check_disk_watchdog(
+    outcome: &SandboxOutcome,
+    config: &WorkerConfig,
+    phase: &str,
+) -> Result<(), JudgeError> {
+    if let Some(used) = outcome.disk_exceeded {
+        return Err(JudgeError::Staging(format!(
+            "staging disk usage exceeded the {} MB cap (observed {} bytes during {phase}) — container killed",
+            config.disk_max_mb, used
+        )));
     }
     Ok(())
 }
@@ -543,7 +595,8 @@ pub(crate) async fn execute_subtask(
     let launch = launch_command(language, java_class);
     let wrapper = run_wrapper(io, &launch, pos);
     let run_name = container_name(ctx.name_seed, "run", pos);
-    let params = SandboxParams {
+    let hardening = build_hardening(config, staging)?;
+    let mut params = SandboxParams {
         capture_dir: &sub_dir,
         ..SandboxParams::new(
             config.image_for(language),
@@ -554,8 +607,12 @@ pub(crate) async fn execute_subtask(
             st.time_limit_ms as u64,
         )
     };
+    apply_hardening(&mut params, &hardening);
 
     let run_outcome = run_sandbox(&config.docker_bin, &params).await?;
+    // Staging disk watchdog: a run that filled the staging dir is failed,
+    // never scored (compile + evaluator phases check the same way).
+    check_disk_watchdog(&run_outcome, config, "run")?;
     let peak = read_peak_memory_bytes(&sub_dir);
     let wall_time_ms = run_outcome.wall_time_ms;
 
@@ -631,7 +688,17 @@ async fn classify_run(
     let wall_time_ms = captured.wall_time_ms;
 
     let limit_bytes = (st.memory_limit_mb as u64) * 1024 * 1024;
-    let peak_over = run_outcome.oom_killed || peak.map(|p| p > limit_bytes).unwrap_or(false);
+    let peak_over_limit = peak.map(|p| p > limit_bytes).unwrap_or(false);
+    // OOM detection fallback (docs/SECURITY.md §memory): under gVisor (runsc)
+    // the container's cgroup layout may expose none of the peak-memory files
+    // the wrapper probes, and docker inspect may not report OOMKilled. When
+    // the container died from SIGKILL (exit 137) WITHOUT our timeout kill,
+    // the only remaining SIGKILL source in the sandbox is the kernel/cgroup
+    // OOM killer — classify it as memory_limit_exceeded. (A program that
+    // deliberately exits 137 is scored as memory_limit_exceeded too — the
+    // conventional judge interpretation; see docs/SECURITY.md.)
+    let sigkill_oom_fallback = !run_outcome.timed_out && run_outcome.exit_code == 137;
+    let peak_over = run_outcome.oom_killed || peak_over_limit || sigkill_oom_fallback;
 
     // 1. Hard kills (time/memory) — score stays 0.
     if run_outcome.timed_out {
@@ -652,12 +719,17 @@ async fn classify_run(
             SubtaskVerdict::MemoryLimitExceeded,
             0.0,
             0.0,
-            Some(match peak {
-                Some(p) => format!(
+            Some(match (peak, run_outcome.oom_killed) {
+                (Some(p), _) if p > limit_bytes => format!(
                     "peak memory {p} bytes exceeded limit {} MB",
                     st.memory_limit_mb
                 ),
-                None => format!("peak memory exceeded limit {} MB", st.memory_limit_mb),
+                (_, true) => format!("OOM-killed (limit {} MB)", st.memory_limit_mb),
+                _ => format!(
+                    "killed by SIGKILL (exit 137) at the {} MB memory limit — OOM \
+                     fallback for runtimes without cgroup peak files",
+                    st.memory_limit_mb
+                ),
             }),
             false,
         ));
@@ -864,11 +936,15 @@ async fn run_custom_evaluator(
     std::fs::write(eval_dir.join("evaluator.py"), &evaluator_source)
         .map_err(|e| JudgeError::Staging(e.to_string()))?;
 
-    let wrapper = format!(
-        "set +e\nulimit -f 16384\ncd /work/eval/{pos}\npython3 ./evaluator.py /work/eval/{pos}/submission /work/eval/{pos}/expected > ./stdout.txt 2> ./stderr.txt\nrc=$?\ncat /sys/fs/cgroup/memory.peak > ./.peakmem 2>/dev/null\nexit $rc"
-    );
+    let wrapper = {
+        let peak_probe = peak_probe();
+        format!(
+        "set +e\nulimit -f 16384\ncd /work/eval/{pos}\npython3 ./evaluator.py /work/eval/{pos}/submission /work/eval/{pos}/expected > ./stdout.txt 2> ./stderr.txt\nrc=$?\n{peak_probe}\nexit $rc"
+        )
+    };
     let eval_name = container_name(ctx.name_seed, "eval", pos);
-    let params = SandboxParams {
+    let hardening = build_hardening(config, staging)?;
+    let mut params = SandboxParams {
         capture_dir: &eval_dir,
         ..SandboxParams::new(
             config.image_python.as_str(),
@@ -879,7 +955,9 @@ async fn run_custom_evaluator(
             config.evaluator_time_limit_ms,
         )
     };
+    apply_hardening(&mut params, &hardening);
     let outcome = run_sandbox(&config.docker_bin, &params).await?;
+    check_disk_watchdog(&outcome, config, "evaluator")?;
 
     let stdout_txt = read_text_file(&eval_dir.join("stdout.txt"), 4096);
     let stderr_txt = read_text_file(&eval_dir.join("stderr.txt"), 4000);
@@ -927,13 +1005,37 @@ fn launch_command(language: Language, java_class: Option<&str>) -> String {
 
 fn run_wrapper(io: IoMode, launch: &str, pos: i32) -> String {
     let sub = format!("/work/sub/{pos}");
+    let peak_probe = peak_probe();
     match io {
         IoMode::Stdin => format!(
-            "set +e\nulimit -f 16384\ncd {sub}\n{launch} < ./input.txt > ./stdout.txt 2> ./stderr.txt\nrc=$?\ncat /sys/fs/cgroup/memory.peak > ./.peakmem 2>/dev/null\necho $rc > ./.exit\nexit $rc"
+            "set +e\nulimit -f 16384\ncd {sub}\n{launch} < ./input.txt > ./stdout.txt 2> ./stderr.txt\nrc=$?\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
         ),
         IoMode::Files => format!(
-            "set +e\nulimit -f 16384\ncd {sub}\n{launch} > ./stdout.txt 2> ./stderr.txt\nrc=$?\ncat /sys/fs/cgroup/memory.peak > ./.peakmem 2>/dev/null\necho $rc > ./.exit\nexit $rc"
+            "set +e\nulimit -f 16384\ncd {sub}\n{launch} > ./stdout.txt 2> ./stderr.txt\nrc=$?\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
         ),
         IoMode::Both => unreachable!("both mode is rejected by run_subtask"),
     }
+}
+
+/// Shell snippet that captures peak memory into `./.peakmem`, probing the
+/// cgroup files that exist (docs/SECURITY.md §memory):
+///
+/// 1. `/sys/fs/cgroup/memory.peak` — cgroup v2 peak counter (kernel ≥ 6.1;
+///    present on modern Linux hosts incl. OrbStack's VM and CI runners, and
+///    what Phase 4 used once `docker stats` proved unusable there).
+/// 2. `/sys/fs/cgroup/memory/memory.max_usage_in_bytes` — cgroup v1 peak.
+/// 3. `/sys/fs/cgroup/memory.current` / `.../memory.usage_in_bytes` —
+///    cgroup v2/v1 *current* usage: a lower bound of the peak. Only used
+///    when no peak counter exists; an exceeded program is OOM-killed by the
+///    cgroup anyway (the memory limit is enforced), so a lower bound can
+///    never let a truly over-limit run pass the gate unkillled — and the OOM
+///    verdict itself falls back to inspect state + exit 137 (classify_run).
+///
+/// Under gVisor (runsc) the synthetic cgroup layout may expose NONE of these
+/// (no `.peakmem` is written → `memory_peak_bytes` is None); the OOM verdict
+/// then relies on the exit-137 fallback. The `memory_kb` column is simply
+/// NULL for such runs.
+fn peak_probe() -> String {
+    "for f in /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory/memory.usage_in_bytes; do if [ -r \"$f\" ]; then cat \"$f\" > ./.peakmem 2>/dev/null && break; fi; done"
+        .to_string()
 }

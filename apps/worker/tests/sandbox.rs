@@ -12,7 +12,9 @@
 
 mod common;
 
-use common::{sandbox_available, seed_submission, storage_tmpdir, SubtaskSpec, TestDb};
+use common::{
+    runtime_for_tests, sandbox_available, seed_submission, storage_tmpdir, SubtaskSpec, TestDb,
+};
 use prepass_worker::config::WorkerConfig;
 use prepass_worker::runner::process_submission;
 use sqlx::PgPool;
@@ -41,6 +43,8 @@ fn test_config(storage_dir: std::path::PathBuf) -> WorkerConfig {
         staging_volume: None,
         heartbeat_file: "/tmp/prepass-worker-test-heartbeat".into(),
         evaluator_time_limit_ms: 15_000,
+        sandbox_runtime: runtime_for_tests(),
+        disk_max_mb: 256,
     }
 }
 

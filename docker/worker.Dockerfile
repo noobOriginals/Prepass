@@ -20,6 +20,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY apps/api/Cargo.toml apps/api/Cargo.toml
 COPY apps/worker/Cargo.toml apps/worker/Cargo.toml
 COPY apps/worker/src apps/worker/src
+# The explicit seccomp profile is embedded into the worker binary at compile
+# time (include_str!) — it must be present in the build context.
+COPY docker/seccomp-sandbox.json docker/seccomp-sandbox.json
 RUN cargo build --release -p prepass-worker
 
 # ---- runtime ------------------------------------------------------------------

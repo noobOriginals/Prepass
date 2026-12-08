@@ -1,4 +1,4 @@
-.PHONY: help up down logs dev dev-web build test test-judging check lint web-check fmt clippy hooks progress clean db-migrate db-seed deploy-up deploy-down deploy-migrate deploy-logs deploy-seed smoke
+.PHONY: help up down logs dev dev-web build test test-judging check lint web-check fmt clippy hooks progress clean db-migrate db-seed deploy-up deploy-down deploy-migrate deploy-logs deploy-seed smoke audit
 
 # --- configuration -----------------------------------------------------------
 
@@ -110,6 +110,47 @@ hooks: ## Install git pre-commit/pre-push hooks (lint+frontend on commit; test+b
 
 smoke: ## End-to-end production smoke test (needs the production stack running; scripts/smoke.sh)
 	./scripts/smoke.sh
+
+# --- security audit (Phase 9) ---------------------------------------------------
+
+# cargo-audit is chosen over cargo-deny deliberately: this gate is about
+# KNOWN VULNERABILITIES (the RustSec advisory DB) and nothing else. cargo-deny
+# would additionally enforce license/source policies — a separate concern that
+# can block on non-security issues; it can be layered on later without
+# replacing this gate. The gate FAILS on vulnerabilities; if a dependency ever
+# carries an unfixable advisory, document it here/PROGRESS.md rather than
+# weakening the check silently.
+#
+# Tool resolution: prefer a cargo-audit on PATH (`cargo install cargo-audit
+# --locked`); fall back to the workspace-local .cargo-home/bin (useful on
+# locked-down machines where ~/.cargo/bin is not writable — gitignored). The
+# fallback also points CARGO_HOME at .cargo-home so the advisory DB has a
+# writable home; the PATH form uses the default (writable) ~/.cargo.
+CARGO_AUDIT_ON_PATH := $(shell command -v cargo-audit 2>/dev/null)
+
+# DOCUMENTED AUDIT EXCEPTIONS (do not widen without a review):
+# - RUSTSEC-2026-0459 (libsqlite3-sys, via sqlx-sqlite) and
+#   RUSTSEC-2023-0071 (rsa, via sqlx-mysql) live in sqlx's OPTIONAL
+#   mysql/sqlite backends, which this workspace never enables (postgres
+#   only) — the vulnerable code is not part of any build artifact. They are
+#   unfixable within sqlx 0.8.x (sqlx-sqlite pins libsqlite3-sys ^0.30.1,
+#   sqlx-mysql pins rsa ^0.9). Upgrading sqlx to 0.9.x would clear both
+#   (sqlx-sqlite 0.9.1 accepts libsqlite3-sys <0.41; sqlx-mysql 0.9.1 uses
+#   rsa ^0.10) — tracked as a follow-up, not done here to keep this phase
+#   scoped. If either ignore becomes stale (the advisory stops matching or
+#   sqlx moves to 0.9), remove it.
+CARGO_AUDIT_IGNORES := --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2023-0071
+
+audit: ## Security audit: cargo audit (RustSec advisories) + pnpm audit — fails on vulnerabilities
+	@if [ -n "$(CARGO_AUDIT_ON_PATH)" ]; then \
+		cargo audit $(CARGO_AUDIT_IGNORES); \
+	elif [ -x ./.cargo-home/bin/cargo-audit ]; then \
+		CARGO_HOME="$(CURDIR)/.cargo-home" ./.cargo-home/bin/cargo-audit audit $(CARGO_AUDIT_IGNORES); \
+	else \
+		echo 'cargo-audit not found — install it first: cargo install cargo-audit --locked' >&2; \
+		exit 1; \
+	fi
+	pnpm audit
 
 progress: ## Print current phase status (docs/PROGRESS.md)
 	cat docs/PROGRESS.md
