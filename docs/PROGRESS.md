@@ -31,7 +31,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 6 — Curation workflow | ✅ Done | `5efe20f` |
 | 7 — Admin & rate limits | ✅ Done | `aeffb04` |
 | 8 — Hardening & deploy | ✅ Done | `0ff2576` |
-| 9 — Sandbox hardening, gVisor support & containment | ✅ Done | _(this commit)_ |
+| 9 — Sandbox hardening, gVisor support & containment | ✅ Done | `01ed51c` |
 
 **Next up: Phase 10 — sessions, throttles & admin security tooling**
 
