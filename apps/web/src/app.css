@@ -431,8 +431,12 @@ h3 { font-size: var(--text-base); margin: 0 0 var(--space-2); }
   gap: var(--space-3);
 }
 
-/* Whole-Card link (browse/curation list items): block anchor that inherits
-   text styling; the global :focus-visible ring still applies. */
+/* Card link: block anchor that inherits text styling; the global
+   :focus-visible ring still applies. TWO usages since Phase 25: the
+   curation-inbox cards are WHOLE-CARD links (the anchor wraps the card),
+   while the browse cards are STRETCHED links — the anchor is the title and
+   a scoped ::after overlay on the card container restores the whole-card
+   click (see routes/statements/+page.svelte). */
 .card-link {
   display: block;
   color: inherit;

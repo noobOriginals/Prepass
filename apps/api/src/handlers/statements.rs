@@ -842,6 +842,13 @@ pub async fn update_my_statement(
 /// Phase 18: this is also the REPUBLISH path after an unpublish (draft →
 /// published again). A closed statement cannot be republished by its owner —
 /// only a moderator can reopen it (clearing the close fields).
+///
+/// Phase 25: the draft → published flip ALSO awards the author the
+/// first-publish reputation (+1) — atomic with the flip (same transaction),
+/// deduped per statement by the migration-0012 partial unique index (a
+/// republish awards nothing — "no farming"). Eligibility: user-created
+/// statements (category `user_uploaded` — the authoring API's creation
+/// classification); see the reputation module docs for the rule.
 pub async fn publish_my_statement(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -883,11 +890,27 @@ pub async fn publish_my_statement(
             let findings = crate::lint::lint_stored_statement(&state, row.id).await?;
             crate::lint::reject_if_blocked(&findings)?;
 
+            // Phase 25: the flip AND the first-publish reputation award
+            // (+1) are ONE transaction — the events row + the bump commit
+            // with the flip or roll back with it (the reputation module's
+            // atomicity contract). The award is deduped PER STATEMENT by
+            // the migration-0012 partial unique index (ON CONFLICT DO
+            // NOTHING + the affected-row count): a publish → unpublish →
+            // republish cycle awards exactly once ("no farming"). The flip
+            // itself stays idempotent (the pre-check above is the guard; a
+            // concurrent double-publish re-sets the same value and the
+            // deduped award fires once).
+            let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+
             sqlx::query("UPDATE statements SET status = 'published' WHERE id = $1")
                 .bind(row.id)
-                .execute(&state.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(ApiError::internal)?;
+
+            crate::reputation::award_first_publish(&mut tx, row.author_id, row.id).await?;
+
+            tx.commit().await.map_err(ApiError::internal)?;
         }
     }
 

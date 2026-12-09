@@ -20,6 +20,9 @@ pub mod models;
 pub mod pagination;
 pub mod queue;
 pub mod rate_limit;
+/// Phase 25: the reputation award helpers (curator-accepted +10 / first
+/// publish +1 — atomic with the mutations that fire them).
+pub mod reputation;
 pub mod revisions;
 pub mod search;
 pub mod state;
@@ -47,6 +50,13 @@ pub fn router(state: AppState) -> Router {
             get(handlers::auth::me).patch(handlers::auth::update_me),
         )
         .route("/api/users", get(handlers::users::list_users))
+        // Public user profile (Phase 25) — no auth; public surface only
+        // (the leak-scan test pins the shape). Distinct from the admin-only
+        // /api/users list above.
+        .route(
+            "/api/users/{handle}/profile",
+            get(handlers::profile::get_user_profile),
+        )
         // Admin & moderator tooling (Phase 7; generalized + audit trail in Phase 10).
         .route("/api/admin/stats", get(handlers::admin::get_stats))
         .route(

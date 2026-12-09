@@ -212,7 +212,7 @@
 
   {#if submission.statement.category === 'user_uploaded'}
     <Alert tone="warning">
-      <strong>Not curator-verified.</strong> This statement was created by <strong>{submission.statement.author_handle}</strong> and has not been reviewed by a curator. Prepass and curators assume no liability for its content, scoring, or outcomes.
+      <strong>Not curator-verified.</strong> This statement was created by <strong><a href={`/u/${submission.statement.author_handle}`}>{submission.statement.author_handle}</a></strong> and has not been reviewed by a curator. Prepass and curators assume no liability for its content, scoring, or outcomes.
     </Alert>
   {/if}
 

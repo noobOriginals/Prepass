@@ -558,6 +558,12 @@ async fn load_pending_request_for_review(
 /// UPDATE below stays as the race backstop. Rejection is NOT blocked in
 /// these states — a rejection is feedback to the author, never a public act
 /// (see reject_curation_request).
+///
+/// Phase 25: the approval transaction ALSO awards the statement's author the
+/// curator-accepted reputation (+10) — atomic with the flip (the events log
+/// row + the `users.reputation` bump commit with the decision or roll back
+/// with it). A request can only be approved once (pending-only + the guarded
+/// flip), so the award fires exactly once per curation approval.
 pub async fn approve_curation_request(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -616,23 +622,28 @@ pub async fn approve_curation_request(
     // statement awaiting review. The status/closed guards are the race
     // backstop for the lifecycle pre-check above (the author could
     // unpublish, or a moderator close, between the check and the commit).
+    // Phase 25: the guarded flip RETURNS the author — the curator-accepted
+    // reputation award (+10) below goes to the author of the statement that
+    // was just curated.
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
 
-    let updated = sqlx::query(
+    let curated_author: Option<Uuid> = sqlx::query_scalar(
         "UPDATE statements SET category = 'curated', curation_status = 'approved' \
-         WHERE id = $1 AND status = 'published' AND closed_at IS NULL AND category = 'user_uploaded' AND curation_status = 'pending'",
+         WHERE id = $1 AND status = 'published' AND closed_at IS NULL AND category = 'user_uploaded' AND curation_status = 'pending' \
+         RETURNING author_id",
     )
     .bind(row.statement_id)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(ApiError::internal)?;
 
-    if updated.rows_affected() == 0 {
+    // No row back == the guard matched nothing (the race backstop).
+    let Some(author_id) = curated_author else {
         tx.rollback().await.map_err(ApiError::internal)?;
         return Err(ApiError::Conflict(
             "this statement is no longer awaiting curation".to_string(),
         ));
-    }
+    };
 
     // COALESCE keeps a checklist-less approval from clobbering a checklist
     // the curator live-saved earlier (the payload checklist, when present,
@@ -648,6 +659,16 @@ pub async fn approve_curation_request(
     .execute(&mut *tx)
     .await
     .map_err(ApiError::internal)?;
+
+    // Phase 25: the curator-accepted reputation award (+10) — ATOMIC with
+    // the approval: the reputation_events row + the users.reputation bump
+    // commit WITH the decision or roll back with it (the reputation module's
+    // atomicity contract). Idempotent per request: a request can only be
+    // approved once (the pending-only check in load_pending_request_for_review
+    // + the guarded flip above), so the award fires exactly once per curation
+    // approval — pinned by the phase-25 tests. reputation_events IS the audit
+    // log for the award (no separate audit_events entry — see the module docs).
+    crate::reputation::award_curator_accepted(&mut tx, author_id, row.statement_id).await?;
 
     tx.commit().await.map_err(ApiError::internal)?;
 

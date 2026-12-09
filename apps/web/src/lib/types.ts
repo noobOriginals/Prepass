@@ -786,3 +786,44 @@ export interface AdminStats {
   /** Jobs claimed by workers (the processing list); null when unreachable/unconfigured. */
   processing_depth: number | null;
 }
+
+// ---------------------------------------------------------------- profiles & reputation (Phase 25)
+
+/** One statement in a public profile's contribution history — PUBLIC fields
+ *  only (the same visibility class as the browse cards). The profile lists
+ *  PUBLISHED, OPEN statements only (the browse visibility rule) with the
+ *  curation badge they would show in browse (`category`); drafts are private,
+ *  closed statements stay off the public surface. `status` rides the contract
+ *  for completeness (always 'published' under that filter). Keep in sync with
+ *  apps/api/src/models.rs `UserProfileStatement`. */
+export interface UserProfileStatement {
+  slug: string;
+  title: string;
+  category: StatementCategory;
+  curation_status: CurationStatus;
+  status: StatementStatus;
+  created_at: string;
+}
+
+/** The profile's submission activity — COUNTS ONLY (the spec's public-safe
+ *  shape: no raw submission data). Keep in sync with
+ *  apps/api/src/models.rs `UserProfileSubmissions`. */
+export interface UserProfileSubmissions {
+  total: number;
+  scored: number;
+}
+
+/** The public profile — GET /api/users/{handle}/profile (no auth). Public
+ *  surface ONLY: no email, no user id, no auth_version, nothing private (the
+ *  API's leak-scan test pins the shape). Keep in sync with
+ *  apps/api/src/models.rs `UserProfile`. */
+export interface UserProfile {
+  handle: string;
+  role: UserRole;
+  /** The account's creation date (the profile's "joined date"). */
+  joined_at: string;
+  reputation: number;
+  /** Published + open statements authored, newest first. */
+  statements: UserProfileStatement[];
+  submissions: UserProfileSubmissions;
+}

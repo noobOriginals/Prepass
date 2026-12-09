@@ -14,6 +14,11 @@
 //
 // Isolation: fresh author + unique slug/title per run; the review-page
 // assertions are scoped to the run's request/statement.
+//
+// Phase 25 extension (step 8b): after the approval, the author link on the
+// statement page leads to the public profile — which carries the two
+// reputation awards (first publish +1, curator-accepted +10 = 11), the
+// promoted role badge and the curated statement in the contribution history.
 import { test, expect } from '@playwright/test';
 import {
   adminCredentials,
@@ -124,6 +129,28 @@ test('curation path: submit → auto-check → admin promotes → approve → Cu
   await expect(page.locator('.stmt-head')).toContainText('Curator-verified');
   await expect(page.getByText('assume no liability')).toHaveCount(0);
 
+  // ---- 8b. Phase 25: the author link leads to the public profile ----------
+  // The statement page's meta line links the author handle to /u/{handle};
+  // the profile carries the reputation the two award paths produced:
+  // first publish (+1, step 1) + curator-accepted approval (+10, step 7)
+  // = 11 — and the role badge reflects the promotion (the author is now a
+  // curator). The contribution history shows the run's statement with the
+  // curated badge it carries in browse.
+  const authorLink = page.locator(`.stmt-meta a[href="/u/${identity.handle}"]`);
+  await expect(authorLink).toBeVisible();
+  await authorLink.click();
+  await expect(page).toHaveURL(new RegExp(`/u/${identity.handle}$`));
+  await expect(page.locator('h1')).toHaveText(identity.handle);
+  // Scoped to the header badges — the history's "Curator-verified" badge
+  // also contains "curator" (a bare hasText would match both).
+  await expect(page.locator('.profile-badges .pp-badge', { hasText: 'curator' })).toBeVisible();
+  await expect(page.locator('.profile-badges .pp-badge', { hasText: 'Reputation' })).toContainText(
+    '11'
+  );
+  const historyRow = page.locator('tbody tr').filter({ hasText: identity.title });
+  await expect(historyRow).toBeVisible();
+  await expect(historyRow).toContainText('Curator-verified');
+
   // ---- 9. browse: Curated tab has it; User-created tab no longer does -----
   await page.goto('/statements');
   await page.getByRole('tab', { name: 'Curated' }).click();
@@ -132,7 +159,11 @@ test('curation path: submit → auto-check → admin promotes → approve → Cu
     .filter({ hasText: identity.title })
     .first();
   await expect(curatedCard).toBeVisible();
-  await expect(curatedCard).toContainText('Curator-verified');
+  // Phase 25: the badge lives on the card container (the anchor is the
+  // title — the stretched-link card restructure).
+  await expect(
+    page.locator('.card-item').filter({ hasText: identity.title }).first()
+  ).toContainText('Curator-verified');
 
   await page.getByRole('tab', { name: 'User-created' }).click();
   // The category flip removes it from the user-uploaded filter entirely —

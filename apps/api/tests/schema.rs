@@ -2187,3 +2187,315 @@ async fn migration_0011_checklist_jsonb_deserializes_into_the_rust_dto() {
         .await;
     }
 }
+
+// ---------------------------------------------------------------- Phase 25 (migration 0012)
+
+/// Phase 25: migration 0012 must apply cleanly to a database that already
+/// holds data (the dev/prod upgrade path), not just a fresh one:
+///   * `users.reputation` exists (integer NOT NULL DEFAULT 0) and every
+///     pre-existing user backfills to 0; the CHECK rejects negatives;
+///   * the `reputation_event_type` enum carries exactly the two documented
+///     labels (the contract pin — the API's `ReputationEventType` serde
+///     labels must match);
+///   * the `reputation_events` dedup shape holds: the partial unique index
+///     rejects a SECOND `first_publish` for the same (user, statement) —
+///     the "no farming" rule — while allowing a first_publish for a
+///     different statement and repeated `curator_accepted` awards (a
+///     statement can be curated more than once; each approval awards);
+///   * the FK shapes: statement deletion SET NULLs the event's statement
+///     reference (the log survives — the spec's rule) and user deletion
+///     cascades the events away (the spec's CASCADE choice).
+#[tokio::test]
+async fn migration_0012_applies_on_a_database_with_data_and_enforces_its_rules() {
+    dotenvy::dotenv().ok();
+    let Some(base_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    let database = format!(
+        "prepass_schema_0012_test_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before UNIX epoch")
+            .as_nanos()
+    );
+    let admin = sqlx::PgPool::connect(&with_database(&base_url, "postgres"))
+        .await
+        .expect("connect to maintenance db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{database}""#))
+        .execute(&admin)
+        .await
+        .expect("create throwaway db");
+    drop(admin);
+
+    let url = with_database(&base_url, &database);
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to throwaway db");
+
+    // --- stage 1: apply migrations 0001–0011 only (the pre-Phase-25 schema).
+    let staged_dir = std::env::temp_dir().join(format!(
+        "prepass-schema-staged-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&staged_dir).expect("create staged migrations dir");
+    for name in [
+        "0001_init.sql",
+        "0002_judging.sql",
+        "0003_curation.sql",
+        "0004_submissions_failure_reason.sql",
+        "0005_sessions_audit_rate_limits.sql",
+        "0006_languages_rust_c_go.sql",
+        "0007_statement_integrity.sql",
+        "0008_revisions.sql",
+        "0009_statement_validations.sql",
+        "0010_test_generators.sql",
+        "0011_curation_v2.sql",
+    ] {
+        std::fs::copy(migrations_dir().join(name), staged_dir.join(name))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    sqlx::migrate::Migrator::new(staged_dir.clone())
+        .await
+        .expect("load staged migrations")
+        .run(&pool)
+        .await
+        .expect("apply migrations 0001-0011");
+
+    // --- stage 2: pre-Phase-25 data (a user + statement + request that
+    // 0012 must not disturb — the upgrade path).
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v25@example.com', 'hash', 'v25', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert user");
+    let statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v25-target', 't25', '# t25', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v25@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert statement");
+    let request_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO curation_requests (statement_id, submitter_id, decision)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v25@example.com'), 'pending')
+         RETURNING id",
+    )
+    .bind(statement_id)
+    .fetch_one(&pool)
+    .await
+    .expect("insert curation request");
+
+    // --- stage 3: apply the full migration set — only 0012 runs.
+    sqlx::migrate::Migrator::new(migrations_dir())
+        .await
+        .expect("load migrations")
+        .run(&pool)
+        .await
+        .expect("apply migration 0012 on a database with data");
+
+    // The pre-Phase-25 rows survive 0012 untouched (additive — the request
+    // is still pending; 0012 alters nothing but `users`).
+    let decision: Option<String> =
+        sqlx::query_scalar("SELECT decision::text FROM curation_requests WHERE id = $1")
+            .bind(request_id)
+            .fetch_optional(&pool)
+            .await
+            .expect("check request row");
+    assert_eq!(
+        decision.as_deref(),
+        Some("pending"),
+        "0012 must not disturb pre-existing curation requests"
+    );
+
+    // The backfill: the pre-existing user's reputation is 0 (the column
+    // default), integer + NOT NULL + the non-negative CHECK.
+    let reputation: i32 =
+        sqlx::query_scalar("SELECT reputation FROM users WHERE email = 'v25@example.com'")
+            .fetch_one(&pool)
+            .await
+            .expect("read backfilled reputation");
+    assert_eq!(reputation, 0, "0012 must backfill existing users to 0");
+
+    let column: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT data_type, is_nullable, column_default FROM information_schema.columns
+         WHERE table_name = 'users' AND column_name = 'reputation'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read reputation column metadata");
+    let (data_type, nullable, default) = column.expect("reputation column must exist");
+    assert_eq!(data_type, "integer");
+    assert_eq!(nullable, "NO");
+    assert_eq!(default.as_deref(), Some("0"));
+
+    // The CHECK rejects a negative reputation (the invariant backstop).
+    let negative = sqlx::query("UPDATE users SET reputation = -1 WHERE email = 'v25@example.com'")
+        .execute(&pool)
+        .await;
+    assert!(
+        negative.is_err(),
+        "reputation = -1 must violate the users_reputation_non_negative CHECK"
+    );
+
+    // The enum exists with exactly the two documented labels (the contract
+    // pin — the API's ReputationEventType serde labels must match).
+    let labels: Vec<String> = sqlx::query_scalar(
+        "SELECT e.enumlabel FROM pg_enum e \
+         JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'reputation_event_type' \
+         ORDER BY e.enumsortorder",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read reputation enum labels");
+    assert_eq!(labels, vec!["curator_accepted", "first_publish"]);
+
+    // A second statement (for the dedup-discrimination assertions).
+    let other_statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v25-other', 't25b', '# t25b', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v25@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert second statement");
+
+    // The dedup index: ONE first_publish per (user, statement)...
+    sqlx::query(
+        "INSERT INTO reputation_events (user_id, statement_id, event_type, delta)
+         VALUES ((SELECT id FROM users WHERE email = 'v25@example.com'), $1, 'first_publish', 1)",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert first_publish event");
+    let dup = sqlx::query(
+        "INSERT INTO reputation_events (user_id, statement_id, event_type, delta)
+         VALUES ((SELECT id FROM users WHERE email = 'v25@example.com'), $1, 'first_publish', 1)",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        dup.is_err(),
+        "the partial unique index must reject a second first_publish for the same (user, statement)"
+    );
+
+    // ...while a first_publish for a DIFFERENT statement is fine (the award
+    // is per statement, not per user).
+    sqlx::query(
+        "INSERT INTO reputation_events (user_id, statement_id, event_type, delta)
+         VALUES ((SELECT id FROM users WHERE email = 'v25@example.com'), $1, 'first_publish', 1)",
+    )
+    .bind(other_statement_id)
+    .execute(&pool)
+    .await
+    .expect("first_publish for a different statement must insert");
+
+    // Repeated curator_accepted awards are allowed (NO unique on the type —
+    // a statement can be curated more than once over its lifetime and each
+    // approval awards; the approval path's idempotency is per request).
+    for _ in 0..2 {
+        sqlx::query(
+            "INSERT INTO reputation_events (user_id, statement_id, event_type, delta)
+             VALUES ((SELECT id FROM users WHERE email = 'v25@example.com'), $1, 'curator_accepted', 10)",
+        )
+        .bind(statement_id)
+        .execute(&pool)
+        .await
+        .expect("repeated curator_accepted awards must insert");
+    }
+
+    // The index exists with the documented predicate (the schema pin).
+    let index: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes \
+         WHERE tablename = 'reputation_events' AND indexname = 'reputation_events_first_publish_uniq'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    let indexdef = index.expect("the partial unique index must exist");
+    assert!(
+        indexdef.contains("UNIQUE") && indexdef.contains("first_publish"),
+        "the index must be UNIQUE on the first_publish predicate: {indexdef}"
+    );
+
+    // The statement FK is SET NULL: deleting the statement keeps the event
+    // (the log survives — the spec's rule) with a NULL statement reference.
+    let events_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reputation_events")
+        .fetch_one(&pool)
+        .await
+        .expect("count events");
+    sqlx::query("DELETE FROM statements WHERE id = $1")
+        .bind(other_statement_id)
+        .execute(&pool)
+        .await
+        .expect("delete statement");
+    let (remaining, nulled): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint, COUNT(*) FILTER (WHERE statement_id IS NULL)::bigint \
+         FROM reputation_events",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count events after statement delete");
+    assert_eq!(
+        remaining, events_before,
+        "statement deletion must NOT destroy the events log (SET NULL)"
+    );
+    assert_eq!(
+        nulled, 1,
+        "the deleted statement's event must keep its row, NULLed"
+    );
+
+    // The user FK is CASCADE (the spec's shape): deleting the user removes
+    // the user's events (unobservable through the app today — no user-delete
+    // path — but pinned here as the documented choice). The user's statements
+    // go first (statements.author_id is RESTRICT — migration 0001).
+    sqlx::query("DELETE FROM statements WHERE id = $1")
+        .bind(statement_id)
+        .execute(&pool)
+        .await
+        .expect("delete remaining statement");
+    sqlx::query("DELETE FROM users WHERE email = 'v25@example.com'")
+        .execute(&pool)
+        .await
+        .expect("delete user");
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reputation_events")
+        .fetch_one(&pool)
+        .await
+        .expect("count events after user delete");
+    assert_eq!(
+        remaining, 0,
+        "the user cascade must remove the user's events"
+    );
+
+    // The pre-Phase-25 request row is gone — but NOT because of anything
+    // 0012 did: it went with the STATEMENT cascade (curation_requests
+    // .statement_id FK, migration 0003) when v25-target was deleted one
+    // step above. The request survived the migration itself (asserted right
+    // after stage 3) — 0012 altered nothing but `users`.
+    let requests: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM curation_requests WHERE id = $1")
+        .bind(request_id)
+        .fetch_one(&pool)
+        .await
+        .expect("check request row");
+    assert_eq!(
+        requests, 0,
+        "the statement cascade removed the request (0012 additive)"
+    );
+
+    let _ = std::fs::remove_dir_all(&staged_dir);
+    if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {
+        let _ = sqlx::query(&format!(
+            r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
+        ))
+        .execute(&admin)
+        .await;
+    }
+}

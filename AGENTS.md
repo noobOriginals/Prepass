@@ -203,7 +203,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: `curation_comments` (request_id, author, body markdown, soft-delete) + API + threaded UI on the review page and the author's curation panel (in-app badge — no email); rate-limited via the phase-10 limiter; markdown via the sanitized renderer; editorial checklist stored on requests (clarity, example quality, scorer correctness, test coverage, difficulty fit) with rejection requiring failed items → structured author feedback; quality panel showing latest validation + lint findings + reference timings + revision diff alongside the auto-check.
   - Acceptance: comment thread works both sides with rate limits + sanitization; checklist enforces structured rejections; quality panel renders; E2E curation spec extended; tests green.
 
-- [ ] **Phase 25 — Profiles, contribution history & reputation**
+- [x] **Phase 25 — Profiles, contribution history & reputation**
   - Goal: visible contributor identity (roadmap 4).
   - Deliverables: public profiles `/u/{handle}` (handle, role badge, joined date, contribution history — statements authored w/ curation states, submission activity); lean reputation — `users.reputation` + `reputation_events` log; awards: curator-accepted statement +10, first publish of a user-created statement +1 (dedup per statement — no farming); displayed on profiles + author links.
   - Acceptance: profiles render publicly (no private data); awards fire on curation/publish with audit log; tests green.

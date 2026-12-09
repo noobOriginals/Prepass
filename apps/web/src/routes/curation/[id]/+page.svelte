@@ -239,7 +239,7 @@
   </div>
 
   <p class="muted req-meta">
-    by {stmt.author_handle} · {stmt.language.toUpperCase()} · {stmt.io_mode} I/O · submitted {formatDate(detail.request.created_at)}
+    by <a href={`/u/${stmt.author_handle}`}>{stmt.author_handle}</a> · {stmt.language.toUpperCase()} · {stmt.io_mode} I/O · submitted {formatDate(detail.request.created_at)}
   </p>
 
   {#if stmtClosed}

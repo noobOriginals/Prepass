@@ -7,6 +7,8 @@ pub mod curation;
 /// save flow + the per-case stress report).
 pub mod generation;
 pub mod health;
+/// Phase 25: the PUBLIC user profile (no auth — public surface only).
+pub mod profile;
 pub mod revisions;
 pub mod statements;
 pub mod submissions;

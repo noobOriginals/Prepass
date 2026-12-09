@@ -57,8 +57,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 22 — Browse search, filter & account UX | ✅ Done | `eb961ba` |
 | 23 — Test generators, stress testing & special-judge polish | ✅ Done | `b6b6796` |
 | 24 — Curation v2: editorial review & comments | ✅ Done | `55b6fcb` |
+| 25 — Profiles, contribution history & reputation | ✅ Done | `_(this commit)_` |
 
-**Next up: Phase 25 — Profiles, contribution history & reputation**
+**Next up: Phase 26 — Favourites & collections**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -2726,3 +2727,157 @@ make smoke                      # register → publish → upload → 100%
   the five new endpoints (the scope 404s are pinned in curation_v2.rs) + the
   validation/lint reviewer-scope extension + the submitter-checklist line
   above (full-checklist visibility is deliberate — keep the test).
+
+### Phase 25 — Profiles, contribution history & reputation — ✅ Done
+
+**Scope**: visible contributor identity (roadmap 4) — public profiles
+`/u/{handle}` (handle, role badge, joined date, reputation, contribution
+history, submission counts) + the lean reputation (`users.reputation` +
+`reputation_events` log; curator-accepted +10, first publish +1, dedup per
+statement) + author links to the profile wherever a statement shows its author.
+
+**Done**
+- **Migration 0012 (additive)** — `users.reputation` (INTEGER NOT NULL DEFAULT
+  0, CHECK ≥0) + `reputation_events` (user_id FK CASCADE, statement_id nullable
+  FK SET NULL — a statement's deletion must not destroy the log,
+  `reputation_event_type` enum `curator_accepted`/`first_publish`, delta,
+  created_at). **Dedup**: partial unique index `(user_id, statement_id) WHERE
+  event_type = 'first_publish'` — one first-publish award per (user, statement)
+  ("no farming"); publish→unpublish→republish awards exactly once.
+  `curator_accepted` deliberately carries NO unique (a statement can be curated
+  repeatedly over its lifetime — approve → edit demotes → resubmit → approve
+  again — and each approval awards); the approval path's idempotency (a request
+  is decided once; the guarded flip is the race backstop) is the guarantee,
+  pinned by tests. Staged-on-data proof + enum-label contract pin (schema.rs).
+- **Public profile** — `GET /api/users/{handle}/profile` (no auth): handle,
+  role, joined_at, reputation, contribution history (PUBLISHED + OPEN
+  statements only — the exact browse visibility rule; drafts private, closed
+  statements never resurrect; the browse-identical curation badge), submission
+  activity = COUNTS ONLY (total + scored). 404 unknown handles; lookup
+  normalizes trim+lowercase (mirrors storage). **Leak rule pinned**: no email,
+  user id, password hash, `auth_version`, rate-limit state or submission rows
+  (the leak-scan test greps the body). Route `/u/{handle}` renders (kit Table
+  + Badge + EmptyState; tokens; both themes; mobile table-scroll).
+- **Reputation awards** — **curator-accepted +10** fires INSIDE the approve
+  transaction (the guarded flip now RETURNs the author; event row + bump commit
+  with the decision or roll back with it); **first publish +1** fires inside
+  the publish path's draft→published transaction (now transactional). Both
+  insert `reputation_events` + bump `users.reputation` atomically
+  (`reputation.rs` — the single source of award logic). First-publish
+  eligibility: category `user_uploaded` (the authoring API's creation
+  classification — "user-created"; defensive today — curation approval is the
+  only path to `curated` and requires published); roles NOT consulted (the
+  statement's creation-time classification decides, not the author's current
+  role). **Events log = audit trail** (documented): no separate `audit_events`
+  entry — every award is already recorded with user/statement/type/delta/
+  timestamp, atomically with the bump.
+- **Author links** — every place a statement shows its author now links to
+  `/u/{handle}`: browse card, statement page (meta + disclaimer), results-page
+  disclaimer, curation-review meta, submit-page disclaimer (verified: Phase 22
+  had NOT added author links — plain text). **Browse card restructure**: the
+  whole-card anchor became a STRETCHED LINK (title anchor + full-card overlay)
+  because nested anchors are invalid HTML (the parser splits them) — the author
+  handle is a real link above the overlay; whole-card click behavior + the
+  Phase 22 debounce-hijack guard preserved (both links cancel the pending
+  search). Two stale card-text e2e assertions retargeted to `.card-item`
+  (golden-path, curation step 9).
+- **Tests** — API `phase25.rs` **11** (profile public render w/o auth; leak
+  scan; 404 + case-insensitive lookup; contribution history = published+open
+  only + curation state flips on approve + reputation arithmetic; submission
+  counts only; first-publish once per statement (republish dedup) +
+  per-statement not per-user; curator-accept +10 atomic with approval (both
+  events logged, reputation == events sum); re-approval 409 + exactly one
+  award; rejection awards nothing; REVIEWER-ADDED
+  `concurrent_double_publish_awards_exactly_once` — the concurrent race the
+  sequential dedup test cannot reach: both publishes may pass the draft
+  pre-check, and the partial unique index + ON CONFLICT gating must still
+  award EXACTLY ONCE under either interleaving (both 200, or 200+409)).
+  Schema 0012 ×1 (staged-on-data: backfill 0, CHECK, enum labels, dedup-index
+  shape, SET NULL/CASCADE FKs). Workspace suite **438** (426 + 12). Vitest 157
+  unchanged (the profile is a route — covered by e2e + web-check; no new lib
+  components).
+- **E2E** — curation spec extended (**14/14**): after the approval, the
+  statement page's author link leads to `/u/{handle}` — the profile carries
+  reputation **11** (first publish +1 + curator-accepted +10), the promoted
+  curator role badge, and the curated statement in the contribution history.
+
+**Key files**: `migrations/0012_profiles_reputation.sql`,
+`apps/api/src/{reputation,models,lib}.rs`,
+`apps/api/src/handlers/{profile,curation,statements,mod}.rs`,
+`apps/api/tests/{phase25,schema}.rs`,
+`apps/web/src/routes/u/[handle]/+page.svelte`,
+`apps/web/src/routes/statements/+page.svelte`, `apps/web/src/app.css`,
+`apps/web/src/lib/types.ts`,
+`apps/e2e/tests/{curation,golden-path}.spec.ts`
+
+**Verify by**:
+```sh
+make lint && make test          # 438 cargo tests (phase25 11, schema 17)
+make web-check && make web-test # svelte-check 0/0 + build; 157 vitest
+make e2e                        # 14/14 incl. the profile-visit step
+make smoke                      # register → publish → upload → 100%
+# manual: /statements → click an author handle → /u/{handle} renders (role
+#   badge, reputation, joined date, contribution history, submission counts);
+#   approve a curation request → the author's profile reputation +10
+```
+
+**Notes / gotchas**
+- **Contribution-history scope (decision)**: published + OPEN only (the browse
+  rule). Drafts private; closed statements never resurrect (a takedown must not
+  reappear on a profile). `curation_status`/`status` ride the contract (both
+  already public on the browse DTO); the page renders the browse-identical
+  category badge.
+- **First-publish eligibility (decision)**: the `user_uploaded` category guard
+  (the authoring API's creation classification); defensive today — every
+  API-created statement carries it (curation approval is the only path to
+  `curated` and requires published). Roles NOT consulted: a user promoted to
+  curator keeps earning for statements they authored as a plain user (the e2e
+  curation spec exercises exactly this — the author is promoted, then their own
+  approval awards +10).
+- **Dedup shape (decision)**: partial unique index on first_publish only;
+  curator_accepted repeats per approval BY DESIGN. NULL statement_id rows never
+  collide (SQL NULLs distinct) — fine: a deleted statement can never re-award.
+- **Award placement**: the approve flip RETURNs the author (one query, same
+  race-backstop semantics as the old rows_affected check); the publish flip
+  moved into a transaction. A concurrent double-publish stays benign (idempotent
+  flip; deduped award fires once — pinned by the reviewer's race test).
+- **Events log = audit (decision)**: no `audit_events` entry — awards are
+  system-generated domain events, already fully recorded in `reputation_events`
+  atomically with the bump. `audit_events` stays the trail of PRIVILEGED
+  MUTATIONS (Phase 10).
+- **Stretched-link browse card**: the card was one whole-card anchor; the author
+  link forced the standard pattern (title anchor + full-card ::after overlay;
+  author link above via z-index). Whole-card clicks preserved; the `.card-link`
+  class now serves TWO usages (browse = stretched title link; curation inbox =
+  whole-card link — app.css comment updated). The Phase 22 debounce-hijack
+  cancel rides both browse links.
+- **Not linked (scope)**: admin statements-table author column (internal
+  tooling, not enumerated), curation-inbox submitter (inside a whole-card
+  anchor; not enumerated), CommentThread/RevisionHistory authors (not
+  statement-author displays).
+- **`user_id` FK CASCADE** (the spec's shape) vs the repo's "users are never
+  deleted" RESTRICT stance — unobservable through the app today (no user-delete
+  path); pinned in the schema test as the documented choice.
+- **Residual behavior (documented, NOT a farming vector)**: statements
+  published BEFORE Phase 25 have no `first_publish` event — their next
+  unpublish→republish cycle awards +1 once (the dedup index then covers them).
+  A bounded, one-time top-up for legacy content, not an exploit (each
+  pre-existing statement can gain at most one award, ever).
+- **chrono advisory (RUSTSEC-2026-0543)**: unchanged — no fixed version exists
+  ("No fixed upgrade is available!"), chrono is a transitive sqlx dep;
+  `make audit` stays green (allowed unmaintained warning). Tracked for a future
+  phase (bump or ignore-list decision).
+- **Phase 26 handoff** — (1) the profile's contribution-history query
+  (`handlers/profile.rs`) is the natural place to surface favourites (the
+  profile already joins statements per author); (2) HYGIENE CANDIDATE:
+  `scripts/e2e.sh` carries the `DOCKER_BUILDKIT=0` fallback for sandboxed
+  sessions where `~/.docker/buildx/activity` is not writable (buildx then dies
+  on its "builder last activity" bookkeeping) — the same guard belongs in the
+  Makefile `deploy-up`/`e2e` path so `make deploy-up` + `make smoke` work in
+  sandboxed sessions too (found while running the smoke gate for this phase);
+  (3) the `/u/[handle]` route fetches onMount only (no load functions — the
+  repo's route convention; the profile re-fetches per navigation, like every
+  other page).
+- **Phase 34 handoff** — the authz matrix should cover
+  `GET /api/users/{handle}/profile` (public — no auth; the 404 shape is pinned)
+  + the two award paths (atomicity/idempotency pins live in phase25.rs).

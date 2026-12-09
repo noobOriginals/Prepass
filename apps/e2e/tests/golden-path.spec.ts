@@ -44,8 +44,15 @@ test('golden path: register → author → publish → submit → scored 100%', 
   await page.getByRole('tab', { name: 'User-created' }).click();
   const card = page.locator('a.card-link').filter({ hasText: identity.title }).first();
   await expect(card).toBeVisible();
-  await expect(card).toContainText('Not curator-verified');
-  await expect(card).toContainText(`PYTHON · stdin I/O · by ${identity.handle}`);
+  // Phase 25: the browse card became a STRETCHED LINK — the anchor IS the
+  // title; the badge + meta lines live on the card container (.card-item),
+  // so the card-text assertions target the container, the click the anchor.
+  const cardBox = page
+    .locator('.card-item')
+    .filter({ hasText: identity.title })
+    .first();
+  await expect(cardBox).toContainText('Not curator-verified');
+  await expect(cardBox).toContainText(`PYTHON · stdin I/O · by ${identity.handle}`);
 
   // ---- 5. statement page: markdown + example with expected output ---------
   await card.click();

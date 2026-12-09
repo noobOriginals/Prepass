@@ -1535,3 +1535,70 @@ pub struct AdminStats {
     pub queue_depth: Option<i64>,
     pub processing_depth: Option<i64>,
 }
+
+// ---------------------------------------------------------------- profiles & reputation (Phase 25)
+
+/// Reputation award type (migrations/0012 `reputation_event_type`). The
+/// closed vocabulary of the lean reputation system (docs/PLAN.md §9 roadmap
+/// 4): `CuratorAccepted` = a statement was approved by a curator (+10, the
+/// approve transaction's award); `FirstPublish` = a user-created statement
+/// published for the first time (+1, the publish transaction's award —
+/// deduped per statement by the migration's partial unique index).
+///
+/// Never serialized into a public payload in Phase 25 (the profile shows the
+/// `users.reputation` number; the events log is the audit trail) — the enum
+/// exists so the award paths bind a typed value instead of a raw string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "reputation_event_type", rename_all = "snake_case")]
+pub enum ReputationEventType {
+    CuratorAccepted,
+    FirstPublish,
+}
+
+/// One statement in a public profile's contribution history. PUBLIC fields
+/// only — the same visibility class as the browse cards (no hidden subtasks,
+/// no reference solutions, no generator sources). The Phase 25 scope
+/// decision: the profile lists PUBLISHED, OPEN statements only (the exact
+/// browse visibility rule) with the curation badge they would show in browse
+/// (`category`); drafts are private, closed statements stay off the public
+/// surface (a takedown must not resurrect on a profile). `status` rides the
+/// contract for completeness (always `published` under that filter).
+#[derive(Debug, Clone, Serialize)]
+pub struct UserProfileStatement {
+    pub slug: String,
+    pub title: String,
+    pub category: StatementCategory,
+    pub curation_status: CurationStatus,
+    pub status: StatementStatus,
+    pub created_at: DateTime<Utc>,
+}
+
+/// The profile's submission activity — COUNTS ONLY (the spec's
+/// public-safe shape: no raw submission data, no per-submission rows, no
+/// scores). `total` = every submission the user ever made (any status);
+/// `scored` = the ones that reached a terminal scored state.
+#[derive(Debug, Clone, Serialize)]
+pub struct UserProfileSubmissions {
+    pub total: i64,
+    pub scored: i64,
+}
+
+/// The public profile payload — `GET /api/users/{handle}/profile` (no auth).
+///
+/// LEAK RULE (pinned by the phase-25 leak-scan test): the profile carries
+/// ONLY the public surface — handle, role (public: browse shows it), joined
+/// date, reputation, contribution history, submission COUNTS. No email, no
+/// user id, no password hash, no `auth_version`, no rate-limit state, no
+/// submission rows. The DTO is built explicitly from public columns only.
+#[derive(Debug, Clone, Serialize)]
+pub struct UserProfile {
+    pub handle: String,
+    pub role: Role,
+    /// The account's creation date (the profile's "joined date").
+    pub joined_at: DateTime<Utc>,
+    pub reputation: i32,
+    /// Published + open statements authored, newest first.
+    pub statements: Vec<UserProfileStatement>,
+    pub submissions: UserProfileSubmissions,
+}

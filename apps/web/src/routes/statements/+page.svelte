@@ -351,23 +351,42 @@
 {:else}
   <div class="card-list">
     {#each pageData.items as stmt (stmt.slug)}
-      <a class="card-link" href={`/statements/${stmt.slug}`} onclick={cancelPendingSearch}>
+      <!-- Phase 25: STRETCHED-LINK card. The whole card used to be one
+           anchor; the author handle now links to the public profile — and
+           nested anchors are invalid HTML (the parser would split them).
+           The title anchor keeps the whole-card click behavior via a
+           full-card overlay (the standard stretched-link pattern, see the
+           .card-item CSS below); the author link sits above the overlay as
+           a real link. The e2e selectors (a.card-link + hasText) keep
+           matching the title anchor. -->
+      <div class="card-item">
         <Card>
           <div class="stmt-head">
-            <h3>{stmt.title}</h3>
+            <h3>
+              <a
+                class="card-link"
+                href={`/statements/${stmt.slug}`}
+                onclick={cancelPendingSearch}
+              >{stmt.title}</a>
+            </h3>
             <Badge tone={stmt.category === 'curated' ? 'success' : 'warning'}>
               {stmt.category === 'curated' ? 'Curator-verified' : 'Not curator-verified'}
             </Badge>
           </div>
           <p class="muted stmt-meta">
-            {stmt.language.toUpperCase()} · {stmt.io_mode} I/O · by {stmt.author_handle}
+            {stmt.language.toUpperCase()} · {stmt.io_mode} I/O · by
+            <a
+              class="author-link"
+              href={`/u/${stmt.author_handle}`}
+              onclick={cancelPendingSearch}
+            >{stmt.author_handle}</a>
             · {formatDate(stmt.created_at)}
           </p>
           <p class="muted stmt-subs">
             1 example subtask (visible) · {stmt.hidden_subtask_count} hidden subtask{stmt.hidden_subtask_count === 1 ? '' : 's'}
           </p>
         </Card>
-      </a>
+      </div>
     {/each}
   </div>
 
@@ -422,5 +441,22 @@
   .stmt-subs {
     margin: 4px 0 0;
     font-size: 0.82rem;
+  }
+  /* Phase 25 stretched-link card: the title anchor's ::after stretches over
+     the whole card (clicking anywhere opens the statement — the pre-Phase-25
+     whole-card-anchor behavior), while the author link stays a real link
+     above the overlay. See the markup comment for the nested-anchor rule. */
+  .card-item {
+    position: relative;
+  }
+  .card-item a.card-link::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+  }
+  .author-link {
+    position: relative;
+    z-index: 2;
   }
 </style>

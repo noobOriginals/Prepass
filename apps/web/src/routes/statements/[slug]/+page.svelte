@@ -119,7 +119,7 @@
   </div>
 
   <p class="muted stmt-meta">
-    {stmt.language.toUpperCase()} · {stmt.io_mode} I/O · by {stmt.author_handle} · published {formatDate(stmt.created_at)}
+    {stmt.language.toUpperCase()} · {stmt.io_mode} I/O · by <a href={`/u/${stmt.author_handle}`}>{stmt.author_handle}</a> · published {formatDate(stmt.created_at)}
   </p>
 
   {#if isClosed}
@@ -135,7 +135,7 @@
 
   {#if stmt.category === 'user_uploaded'}
     <Alert tone="warning">
-      <strong>Not curator-verified.</strong> This statement was created by <strong>{stmt.author_handle}</strong> and has not been reviewed by a curator. Prepass and curators assume no liability for its content, scoring, or outcomes.
+      <strong>Not curator-verified.</strong> This statement was created by <strong><a href={`/u/${stmt.author_handle}`}>{stmt.author_handle}</a></strong> and has not been reviewed by a curator. Prepass and curators assume no liability for its content, scoring, or outcomes.
     </Alert>
   {/if}
 
