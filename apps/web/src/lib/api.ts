@@ -51,12 +51,6 @@ async function request<T>(
     throw new ApiError(0, 'network_error', `Could not reach the API: ${String(e)}`);
   }
 
-  if (response.status === 401) {
-    // Token rejected — drop it so the UI can fall back to logged-out state.
-    clearStoredToken();
-    throw new ApiError(401, 'unauthorized', 'Session expired — please sign in again');
-  }
-
   const text = await response.text();
   let parsed: unknown = null;
   if (text) {
@@ -78,10 +72,46 @@ async function request<T>(
       parsed && typeof parsed === 'object' && 'error' in parsed
         ? (parsed as { error?: { code?: string } }).error?.code ?? 'error'
         : 'error';
+
+    if (response.status === 401) {
+      // Token rejected — drop it so the UI can fall back to logged-out
+      // state. When the request actually carried a token, the session died
+      // mid-use (password change / admin reset / expiry): send the user to
+      // the login page with the current path and a "session expired"
+      // reason (Phase 10). Requests made while logged out (token === null,
+      // e.g. the login form itself) must NOT redirect — that would loop.
+      clearStoredToken();
+      if (token) redirectToLoginOnExpiredSession();
+    }
+
     throw new ApiError(response.status, code, message);
   }
 
   return parsed as T;
+}
+
+// Session-expired redirect: /login?next=<current-path>&reason=expired.
+// `next` is validated back on the login page (in-app relative paths only —
+// no open redirect). A full navigation is deliberate: it guarantees a
+// clean logged-out state everywhere after the token was dropped.
+//
+// Page-level `catch { goto('/login') }` handlers must check
+// [`isSessionRedirectStarted`] first — once this flag is set, the full
+// navigation is under way and a client-side goto would race it (and could
+// drop the `next`/`reason` params).
+let sessionRedirectStarted = false;
+
+export function isSessionRedirectStarted(): boolean {
+  return sessionRedirectStarted;
+}
+
+function redirectToLoginOnExpiredSession(): void {
+  if (typeof window === 'undefined') return;
+  const { pathname, search } = window.location;
+  if (pathname === '/login' || pathname.startsWith('/login/')) return;
+  sessionRedirectStarted = true;
+  const next = encodeURIComponent(pathname + search);
+  window.location.assign(`/login?next=${next}&reason=expired`);
 }
 
 interface FormOptions {

@@ -32,6 +32,8 @@ fn base_config(db: &TestDb, static_dir: Option<&str>) -> Config {
         max_upload_bytes: 262_144,
         static_dir: static_dir.map(|s| s.to_string()),
         environment: "test".to_string(),
+        register_throttle_max: 5,
+        register_throttle_window_secs: 3600,
     }
 }
 

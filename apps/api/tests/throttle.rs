@@ -33,6 +33,8 @@ fn throttle_app(db: &TestDb, max_attempts: u32) -> Router {
         max_upload_bytes: 262_144,
         static_dir: None,
         environment: "test".to_string(),
+        register_throttle_max: 5,
+        register_throttle_window_secs: 3600,
     };
     let state = AppState::with_login_throttle(
         db.pool.clone(),
@@ -121,8 +123,9 @@ async fn throttle_is_per_email() {
         return;
     };
 
-    // Register two users via their own requests (register is not throttled —
-    // only login is).
+    // Register two users via their own requests (registration is throttled
+    // per email too — Phase 10 — but these use distinct emails, so each has
+    // its own window).
     let app = throttle_app(&db, 1);
     for handle in ["first_user", "second_user"] {
         let request = axum::http::Request::builder()
@@ -147,6 +150,73 @@ async fn throttle_is_per_email() {
     // User B is unaffected.
     let (status, _) = login(app, "second_user@example.com", "password123").await;
     assert_eq!(status, StatusCode::OK);
+
+    db.cleanup().await;
+}
+
+// ------------------------------------------------- registration throttle (Phase 10)
+
+async fn register(app: Router, email: &str, password: &str, handle: &str) -> (StatusCode, Value) {
+    let request = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/register")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({ "email": email, "password": password, "handle": handle }).to_string(),
+        ))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, body)
+}
+
+#[tokio::test]
+async fn registration_is_throttled_per_email() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    // One shared app instance — the throttle window is per-process.
+    let app = throttle_app(&db, 10);
+    let email = "reg-throttled@example.com";
+
+    // Invalid payloads are rejected by validation BEFORE the throttle —
+    // they consume no budget (an attacker gains nothing from 400s, and a
+    // fumbling legitimate user is not locked out).
+    for _ in 0..3 {
+        let (status, _) = register(app.clone(), email, "password123", "x").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "invalid handle must 400");
+    }
+
+    // The default budget is 5 per email per hour: attempts 1..=5 pass the
+    // throttle (the first creates the user, the rest conflict), the 6th is
+    // throttled with 429.
+    for i in 0..5 {
+        let (status, _) = register(app.clone(), email, "password123", "reg_throttled").await;
+        assert_eq!(
+            status,
+            if i == 0 {
+                StatusCode::CREATED
+            } else {
+                StatusCode::CONFLICT
+            },
+            "attempt {i} should reach the handler"
+        );
+    }
+    let (status, body) = register(app.clone(), email, "password123", "reg_throttled").await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "attempt 6 must be throttled"
+    );
+    assert_eq!(body["error"]["code"], "rate_limited");
+
+    // A different email has its own window.
+    let (status, _) = register(app, "other@example.com", "password123", "other_user").await;
+    assert_eq!(status, StatusCode::CREATED);
 
     db.cleanup().await;
 }

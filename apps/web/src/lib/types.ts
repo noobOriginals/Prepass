@@ -279,6 +279,29 @@ export interface RateLimitView {
   updated_at: string;
 }
 
+// ---------------------------------------------------------------- audit (Phase 10)
+
+/** One privileged-mutation audit event. `detail` is action-specific (e.g.
+ * role changes carry `{from, to}`; rate-limit edits carry
+ * `{key, old_value, new_value}`). Secrets are never recorded. */
+export interface AuditEvent {
+  id: string;
+  actor_id: string | null;
+  actor_handle: string | null;
+  action: string;
+  target_type: string | null;
+  target_id: string | null;
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+
+/** Response of POST /admin/users/{id}/reset-password. The temp password is
+ * shown exactly once — never stored in plaintext, never in the audit log. */
+export interface AdminPasswordResetResponse {
+  user: AuthUser;
+  temp_password: string;
+}
+
 export interface SubmissionStats {
   total: number;
   queued: number;

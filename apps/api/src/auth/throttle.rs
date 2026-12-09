@@ -1,18 +1,27 @@
-//! In-memory login throttle (auth hardening, self-hosted deployments).
+//! In-memory sliding-window throttles (auth hardening + abuse controls).
 //!
 //! The API has no proxy-level rate limit in the self-hosted topology, so
-//! brute-force protection has to live in the application. This is deliberately
-//! simple and honest: a per-email sliding window of attempts. It is not
+//! brute-force and abuse protection has to live in the application. This is
+//! deliberately simple and honest: sliding windows of attempts. They are not
 //! per-IP — real client IPs are often hidden behind a reverse proxy, and
 //! trusting `X-Forwarded-For` would invite spoofing.
 //!
-//! Scope note: the throttle guards credential stuffing / password spraying
-//! against a single account. It is not a DoS control (argon2id cost is bounded
-//! and small); broader DoS protection remains a reverse-proxy concern
+//! Scope note: the throttles guard credential stuffing / password spraying
+//! and write-endpoint abuse. They are not DoS controls (argon2id cost is
+//! bounded and small); broader DoS protection remains a reverse-proxy concern
 //! (docs/DEPLOY.md). Throttled state is per-process: running several API
 //! replicas means each enforces its own window — acceptable for the
 //! single-process self-hosted topology this ships for, and the limit is
 //! always enforced, never spoofable.
+//!
+//! Two shapes live here:
+//!   - [`SlidingWindow`] — the generic primitive: a time-windowed counter
+//!     per key with a caller-supplied budget. Used for the registration
+//!     throttle and the generalized per-user write limiter (whose budgets
+//!     come from `rate_limit_configs`, read per check).
+//!   - [`LoginThrottle`] — a fixed-budget [`SlidingWindow`] for logins
+//!     (10 attempts / 15 min per email). Attempts are recorded regardless
+//!     of outcome, so a success cannot reset an attacker's window.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -23,43 +32,37 @@ pub const DEFAULT_MAX_ATTEMPTS: u32 = 10;
 pub const DEFAULT_WINDOW: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
-struct ThrottleState {
-    // email → timestamps of attempts inside the window.
+struct WindowState {
+    // key → timestamps of attempts inside the window.
     attempts: HashMap<String, Vec<Instant>>,
     // When the map was last pruned (to bound memory under heavy spraying).
     last_prune: Option<Instant>,
 }
 
-pub struct LoginThrottle {
-    max_attempts: u32,
+/// Generic sliding-window counter: `check(key, max)` records an attempt for
+/// `key` and returns false when the window already holds `max` attempts.
+pub struct SlidingWindow {
     window: Duration,
-    inner: Mutex<ThrottleState>,
+    inner: Mutex<WindowState>,
 }
 
-impl Default for LoginThrottle {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LoginThrottle {
-    pub fn new() -> Self {
-        Self::with_limits(DEFAULT_MAX_ATTEMPTS, DEFAULT_WINDOW)
-    }
-
-    pub fn with_limits(max_attempts: u32, window: Duration) -> Self {
+impl SlidingWindow {
+    pub fn new(window: Duration) -> Self {
         Self {
-            max_attempts,
             window,
-            inner: Mutex::new(ThrottleState::default()),
+            inner: Mutex::new(WindowState::default()),
         }
     }
 
+    pub fn window(&self) -> Duration {
+        self.window
+    }
+
     /// Returns true when the attempt for `key` is allowed (and records it).
-    /// Returns false when the window is exhausted — the caller answers 429.
-    /// Attempts are recorded regardless of outcome, so successful logins
-    /// cannot be used to reset an attacker's window.
-    pub fn check(&self, key: &str) -> bool {
+    /// Returns false when the window is exhausted at `max` — the caller
+    /// answers 429. Denied attempts are NOT recorded (they cannot extend
+    /// the lockout); allowed ones are, so the budget reflects real traffic.
+    pub fn check(&self, key: &str, max: u32) -> bool {
         let now = Instant::now();
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -76,11 +79,43 @@ impl LoginThrottle {
 
         let entry = state.attempts.entry(key.to_string()).or_default();
         entry.retain(|t| now.duration_since(*t) < self.window);
-        if entry.len() as u32 >= self.max_attempts {
+        if entry.len() as u32 >= max {
             return false;
         }
         entry.push(now);
         true
+    }
+}
+
+pub struct LoginThrottle {
+    window: SlidingWindow,
+    max_attempts: u32,
+}
+
+impl Default for LoginThrottle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoginThrottle {
+    pub fn new() -> Self {
+        Self::with_limits(DEFAULT_MAX_ATTEMPTS, DEFAULT_WINDOW)
+    }
+
+    pub fn with_limits(max_attempts: u32, window: Duration) -> Self {
+        Self {
+            window: SlidingWindow::new(window),
+            max_attempts,
+        }
+    }
+
+    /// Returns true when the attempt for `key` is allowed (and records it).
+    /// Returns false when the window is exhausted — the caller answers 429.
+    /// Attempts are recorded regardless of outcome, so successful logins
+    /// cannot be used to reset an attacker's window.
+    pub fn check(&self, key: &str) -> bool {
+        self.window.check(key, self.max_attempts)
     }
 }
 
@@ -111,5 +146,17 @@ mod tests {
         assert!(throttle.check("a@example.com"));
         assert!(!throttle.check("a@example.com"));
         assert!(throttle.check("b@example.com"));
+    }
+
+    #[test]
+    fn sliding_window_budget_is_per_call() {
+        // The generalized window takes its budget per check — the basis for
+        // reading limits from rate_limit_configs on every enforcement.
+        let window = SlidingWindow::new(Duration::from_secs(60));
+        assert!(window.check("u:action", 1)); // 1 recorded
+        assert!(!window.check("u:action", 1)); // denied at budget 1, not recorded
+        assert!(window.check("u:action", 3)); // budget raised: 2 recorded
+        assert!(window.check("u:action", 3)); // 3 recorded
+        assert!(!window.check("u:action", 3)); // denied at budget 3
     }
 }

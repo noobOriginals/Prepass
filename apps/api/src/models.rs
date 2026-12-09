@@ -667,13 +667,51 @@ pub struct AuditActor {
     pub handle: String,
 }
 
-/// The admin-facing view of the global submission rate limit.
+/// The admin-facing view of one rate-limit config row (audit trail included).
 #[derive(Debug, Clone, Serialize)]
 pub struct RateLimitView {
     pub key: String,
     pub value: i32,
     pub updated_by: Option<AuditActor>,
     pub updated_at: DateTime<Utc>,
+}
+
+// ---------------------------------------------------------------- audit (Phase 10)
+
+/// Query params for GET /api/admin/audit-events.
+#[derive(Debug, Deserialize)]
+pub struct ListAuditEventsQuery {
+    #[serde(default)]
+    pub page: Option<i64>,
+    #[serde(default)]
+    pub per_page: Option<i64>,
+    /// Optional exact-action filter (e.g. `role_changed`).
+    #[serde(default)]
+    pub action: Option<String>,
+}
+
+/// One audit event, with the actor's handle resolved (null for system
+/// actions or deleted actors). `detail` is the action-specific payload —
+/// never contains secrets (temporary passwords are not recorded).
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditEventView {
+    pub id: Uuid,
+    pub actor_id: Option<Uuid>,
+    pub actor_handle: Option<String>,
+    pub action: String,
+    pub target_type: Option<String>,
+    pub target_id: Option<Uuid>,
+    pub detail: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Response of POST /api/admin/users/{id}/reset-password. The temp password
+/// is shown exactly once — it is never stored (only its Argon2id hash) and
+/// never recorded in the audit log.
+#[derive(Debug, Serialize)]
+pub struct AdminPasswordResetResponse {
+    pub user: User,
+    pub temp_password: String,
 }
 
 /// Submission throughput/status counts (judge jobs).

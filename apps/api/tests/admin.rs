@@ -41,6 +41,8 @@ fn app(db: &TestDb) -> Router {
         max_upload_bytes: 262_144,
         static_dir: None,
         environment: "test".to_string(),
+        register_throttle_max: 5,
+        register_throttle_window_secs: 3600,
     };
     let state = AppState::new(db.pool.clone(), config);
     prepass_api::router(state)
@@ -419,7 +421,7 @@ async fn stats_reflects_submission_counts() {
 // ---------------------------------------------------------------- rate limit
 
 #[tokio::test]
-async fn rate_limit_default_is_fifteen() {
+async fn rate_limit_list_returns_all_seeded_keys() {
     let Some(db) = TestDb::new().await else {
         eprintln!("skipping: DATABASE_URL is not set or unreachable");
         return;
@@ -436,9 +438,24 @@ async fn rate_limit_default_is_fifteen() {
     .await;
 
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_eq!(body["value"], 15);
-    assert_eq!(body["key"], "submission_per_user_hour");
-    assert!(body["updated_by"].is_null(), "never modified yet: {body}");
+    let items = body
+        .as_array()
+        .expect("GET /api/admin/rate-limit returns an array");
+
+    // Every key seeded by the migrations is listed, with the documented
+    // defaults, sorted by key.
+    let by_key: serde_json::Map<String, Value> = items
+        .iter()
+        .map(|item| (item["key"].as_str().unwrap().to_string(), item.clone()))
+        .collect();
+    assert_eq!(by_key.len(), 3, "expected the 3 seeded keys: {body}");
+    assert_eq!(by_key["submission_per_user_hour"]["value"], 15);
+    assert_eq!(by_key["statement_create_per_user_hour"]["value"], 10);
+    assert_eq!(by_key["curation_submit_per_user_hour"]["value"], 5);
+    for item in items {
+        assert!(item["updated_by"].is_null(), "never modified yet: {body}");
+        assert!(item["updated_at"].is_string());
+    }
 
     db.cleanup().await;
 }
@@ -454,17 +471,18 @@ async fn rate_limit_update_sets_value_and_audit_trail() {
     let (status, body) = request(
         app(&db),
         Method::PUT,
-        "/api/admin/rate-limit",
+        "/api/admin/rate-limit/submission_per_user_hour",
         Some(json!({ "value": 7 })),
         Some(&admin_token),
     )
     .await;
 
     assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["key"], "submission_per_user_hour");
     assert_eq!(body["value"], 7);
     assert_eq!(body["updated_by"]["handle"], "root");
 
-    // Persisted and reflected on read.
+    // Persisted and reflected on read (list shape).
     let (status, body) = request(
         app(&db),
         Method::GET,
@@ -474,8 +492,31 @@ async fn rate_limit_update_sets_value_and_audit_trail() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["value"], 7);
-    assert_eq!(body["updated_by"]["handle"], "root");
+    let entry = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["key"] == "submission_per_user_hour")
+        .expect("key listed");
+    assert_eq!(entry["value"], 7);
+    assert_eq!(entry["updated_by"]["handle"], "root");
+
+    // The edit is also in the audit trail with old/new values.
+    let (status, body) = request(
+        app(&db),
+        Method::GET,
+        "/api/admin/audit-events?action=rate_limit_updated",
+        None,
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["total"], 1);
+    let event = &body["items"][0];
+    assert_eq!(event["action"], "rate_limit_updated");
+    assert_eq!(event["detail"]["key"], "submission_per_user_hour");
+    assert_eq!(event["detail"]["old_value"], 15);
+    assert_eq!(event["detail"]["new_value"], 7);
 
     db.cleanup().await;
 }
@@ -492,7 +533,7 @@ async fn rate_limit_update_validates_value() {
         let (status, _) = request(
             app(&db),
             Method::PUT,
-            "/api/admin/rate-limit",
+            "/api/admin/rate-limit/submission_per_user_hour",
             Some(json!({ "value": value })),
             Some(&admin_token),
         )
@@ -510,7 +551,36 @@ async fn rate_limit_update_validates_value() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["value"], 15);
+    let entry = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["key"] == "submission_per_user_hour")
+        .expect("key listed");
+    assert_eq!(entry["value"], 15);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn rate_limit_update_rejects_unknown_key() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (admin_token, _) = make_admin(&db, "root").await;
+
+    // The key set is code-defined: an unknown key configures nothing, so it
+    // is a 404 — not a silent upsert.
+    let (status, _) = request(
+        app(&db),
+        Method::PUT,
+        "/api/admin/rate-limit/not_a_real_key",
+        Some(json!({ "value": 5 })),
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     db.cleanup().await;
 }
@@ -528,7 +598,7 @@ async fn rate_limit_update_requires_admin() {
     let (status, _) = request(
         app(&db),
         Method::PUT,
-        "/api/admin/rate-limit",
+        "/api/admin/rate-limit/submission_per_user_hour",
         Some(json!({ "value": 5 })),
         Some(&mod_token),
     )
@@ -538,14 +608,14 @@ async fn rate_limit_update_requires_admin() {
     let (status, _) = request(
         app(&db),
         Method::PUT,
-        "/api/admin/rate-limit",
+        "/api/admin/rate-limit/submission_per_user_hour",
         Some(json!({ "value": 5 })),
         Some(&user_token),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // Moderator can still read.
+    // Moderator can still read the list.
     let (status, body) = request(
         app(&db),
         Method::GET,
@@ -555,6 +625,7 @@ async fn rate_limit_update_requires_admin() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.as_array().unwrap().len() >= 3);
 
     db.cleanup().await;
 }
@@ -620,7 +691,7 @@ async fn rate_limit_value_is_honored_by_the_submission_path() {
     let (status, _) = request(
         app(&db),
         Method::PUT,
-        "/api/admin/rate-limit",
+        "/api/admin/rate-limit/submission_per_user_hour",
         Some(json!({ "value": 1 })),
         Some(&admin_token),
     )
@@ -698,4 +769,352 @@ async fn multipart_submit(
         serde_json::from_slice(&bytes).unwrap()
     };
     (status, value)
+}
+
+// ---------------------------------------------------------------- audit events (Phase 10)
+
+#[tokio::test]
+async fn role_change_records_audit_event() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (admin_token, admin_id) = make_admin(&db, "root").await;
+    let (_user_token, user_id) = make_user(&db, "alice").await;
+
+    let (status, _) = request(
+        app(&db),
+        Method::PATCH,
+        &format!("/api/admin/users/{user_id}/role"),
+        Some(json!({ "role": "curator" })),
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = request(
+        app(&db),
+        Method::GET,
+        "/api/admin/audit-events",
+        None,
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["total"], 1);
+    let event = &body["items"][0];
+    assert_eq!(event["action"], "role_changed");
+    assert_eq!(event["actor_id"], admin_id.to_string());
+    assert_eq!(event["actor_handle"], "root");
+    assert_eq!(event["target_type"], "user");
+    assert_eq!(event["target_id"], user_id.to_string());
+    assert_eq!(event["detail"]["from"], "user");
+    assert_eq!(event["detail"]["to"], "curator");
+    assert!(event["created_at"].is_string());
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn audit_events_require_admin() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (admin_token, _) = make_admin(&db, "root").await;
+    let (mod_token, mod_id) = make_user(&db, "mod").await;
+    set_role(&db, mod_id, "moderator").await;
+    let (user_token, _) = make_user(&db, "alice").await;
+
+    // Admin reads fine.
+    let (status, _) = request(
+        app(&db),
+        Method::GET,
+        "/api/admin/audit-events",
+        None,
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Moderators and plain users are refused (the trail is admin-only).
+    let (status, _) = request(
+        app(&db),
+        Method::GET,
+        "/api/admin/audit-events",
+        None,
+        Some(&mod_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = request(
+        app(&db),
+        Method::GET,
+        "/api/admin/audit-events",
+        None,
+        Some(&user_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn audit_events_filter_and_pagination() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (admin_token, _) = make_admin(&db, "root").await;
+
+    // Produce 3 role changes + 1 rate-limit edit, interleaved.
+    for handle in ["au1", "au2", "au3"] {
+        let (_, user_id) = make_user(&db, handle).await;
+        let (status, _) = request(
+            app(&db),
+            Method::PATCH,
+            &format!("/api/admin/users/{user_id}/role"),
+            Some(json!({ "role": "curator" })),
+            Some(&admin_token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, _) = request(
+        app(&db),
+        Method::PUT,
+        "/api/admin/rate-limit/statement_create_per_user_hour",
+        Some(json!({ "value": 9 })),
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Unfiltered: all 4 events, newest first. The "newest first" contract is
+    // asserted on the timestamps themselves (monotonically non-increasing),
+    // not on a fixed position — `created_at` can tie between two fast
+    // inserts and the `id DESC` tiebreak is a random UUID, so positional
+    // assertions would be flaky. Exact per-action counts are deterministic.
+    let (status, body) = request(
+        app(&db),
+        Method::GET,
+        "/api/admin/audit-events",
+        None,
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["total"], 4);
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+
+    // Newest first: created_at is non-increasing across the page.
+    let times: Vec<chrono::DateTime<chrono::Utc>> = items
+        .iter()
+        .map(|e| {
+            chrono::DateTime::parse_from_rfc3339(e["created_at"].as_str().unwrap())
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        })
+        .collect();
+    for pair in times.windows(2) {
+        assert!(
+            pair[0] >= pair[1],
+            "audit events must be newest-first: {:?} then {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // Exact composition: 3 role changes + 1 rate-limit edit.
+    let role_changes = items
+        .iter()
+        .filter(|e| e["action"] == "role_changed")
+        .count();
+    let limit_edits = items
+        .iter()
+        .filter(|e| e["action"] == "rate_limit_updated")
+        .count();
+    assert_eq!(role_changes, 3);
+    assert_eq!(limit_edits, 1);
+
+    // Filtered by action.
+    let (status, body) = request(
+        app(&db),
+        Method::GET,
+        "/api/admin/audit-events?action=role_changed",
+        None,
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 3);
+    assert_eq!(body["items"].as_array().unwrap().len(), 3);
+
+    // Pagination: page size 2 → 2 pages.
+    let (status, body) = request(
+        app(&db),
+        Method::GET,
+        "/api/admin/audit-events?per_page=2&page=2",
+        None,
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 4);
+    assert_eq!(body["items"].as_array().unwrap().len(), 2);
+    assert_eq!(body["page"], 2);
+
+    db.cleanup().await;
+}
+
+// ---------------------------------------------------------------- admin password reset (Phase 10)
+
+#[tokio::test]
+async fn admin_reset_password_invalidates_sessions_and_audits() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (admin_token, admin_id) = make_admin(&db, "root").await;
+    let (user_token, user_id) = make_user(&db, "alice").await;
+
+    // The user's session works before the reset.
+    let (status, _) = request(app(&db), Method::GET, "/api/me", None, Some(&user_token)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = request(
+        app(&db),
+        Method::POST,
+        &format!("/api/admin/users/{user_id}/reset-password"),
+        None,
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["user"]["id"], user_id.to_string());
+
+    // A server-generated one-time temp password (spec floor ≥16 chars).
+    let temp = body["temp_password"].as_str().expect("temp password");
+    assert!(
+        temp.chars().count() >= 16,
+        "temp password too short: {temp}"
+    );
+
+    // The temp password is never stored in plaintext; the version bumped.
+    let (hash, auth_version, changed_at): (String, i32, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as(
+            "SELECT password_hash, auth_version, password_changed_at FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_ne!(hash, temp, "temp password must not be stored in plaintext");
+    assert_eq!(auth_version, 1);
+    assert!(changed_at.is_some());
+
+    // Every outstanding session of the user is dead: the old token is
+    // rejected with the distinguishable session_expired code.
+    let (status, body) = request(app(&db), Method::GET, "/api/me", None, Some(&user_token)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "session_expired");
+
+    // The user can sign in with the temp password and the new session works.
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let (status, body) = request(
+        app(&db),
+        Method::POST,
+        "/api/auth/login",
+        Some(json!({ "email": email, "password": temp })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let new_token = body["token"].as_str().unwrap();
+    let (status, _) = request(app(&db), Method::GET, "/api/me", None, Some(new_token)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The reset is in the audit trail (actor = admin, target = user, no
+    // password anywhere in the event).
+    let (status, body) = request(
+        app(&db),
+        Method::GET,
+        "/api/admin/audit-events?action=admin_password_reset",
+        None,
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 1);
+    let event = &body["items"][0];
+    assert_eq!(event["actor_id"], admin_id.to_string());
+    assert_eq!(event["target_type"], "user");
+    assert_eq!(event["target_id"], user_id.to_string());
+    assert!(
+        !body.to_string().contains(temp),
+        "audit event leaked the temp password"
+    );
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn admin_reset_password_404_for_unknown_user() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (admin_token, _) = make_admin(&db, "root").await;
+
+    let (status, _) = request(
+        app(&db),
+        Method::POST,
+        &format!("/api/admin/users/{}/reset-password", Uuid::new_v4()),
+        None,
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn admin_reset_password_requires_admin() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (mod_token, mod_id) = make_user(&db, "mod").await;
+    set_role(&db, mod_id, "moderator").await;
+    let (user_token, user_id) = make_user(&db, "alice").await;
+
+    let (status, _) = request(
+        app(&db),
+        Method::POST,
+        &format!("/api/admin/users/{user_id}/reset-password"),
+        None,
+        Some(&mod_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = request(
+        app(&db),
+        Method::POST,
+        &format!("/api/admin/users/{user_id}/reset-password"),
+        None,
+        Some(&user_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    db.cleanup().await;
 }

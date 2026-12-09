@@ -108,7 +108,34 @@ Key decisions:
 | `MAX_UPLOAD_BYTES` | Upload cap (default 262144). |
 | `JUDGE_COMPILE_TIME_LIMIT_MS` / `JUDGE_EVALUATOR_TIME_LIMIT_MS` | Compile + evaluator budgets. |
 | `REDIS_QUEUE` | Job queue key. Must match across api/worker (default `prepass:judge`). |
-| `JWT_ACCESS_TTL_SECS` | Access-token lifetime (default 900s). Roles are re-read from the DB per request — role changes take effect immediately, without waiting for expiry. |
+| `JWT_ACCESS_TTL_SECS` | Access-token lifetime (default 86400 = 24h). Sessions are revocable regardless of TTL: `users.auth_version` invalidates every outstanding token when a password changes (self-service or admin reset). Roles are re-read from the DB per request — role changes take effect immediately, without waiting for expiry. |
+| `REGISTER_THROTTLE_MAX` / `REGISTER_THROTTLE_WINDOW_SECS` | Registration throttle: max register attempts per email per window (defaults 5 / 3600). Mirrors the login throttle; invalid payloads are rejected before the throttle, so they consume no budget. |
+
+### Security headers & CSP
+
+Every response (API, SPA, assets) carries conservative security headers:
+`nosniff`, `DENY` frame options, referrer policy, permissions policy, COOP,
+and a `Content-Security-Policy`.
+
+The CSP's `script-src` is **hash-based** when the API serves a built SPA: at
+startup, every inline `<script>` in `STATIC_DIR/index.html` (the SvelteKit
+boot script) is hashed and served as `script-src 'self' 'sha256-…' …` —
+`'unsafe-inline'` is dropped. Hashes cover the entity-decoded script text
+(what browsers actually parse); the decoder handles the five common named
+entities plus numeric references — all the machine-generated boot script can
+contain. Rebuild the frontend and restart the API after any change to the
+built app; the hashes are recomputed at startup.
+
+Fallback (deliberate, logged as a warning): when `STATIC_DIR` is unset,
+`index.html` is missing/unreadable, or no inline script can be extracted, the
+policy keeps `script-src 'self' 'unsafe-inline'` — a wrong CSP that bricks the
+SPA boot is worse than the status quo. The startup log says plainly which mode
+is active.
+
+**Dev story:** `make dev-web` (the Vite dev server) is unaffected — the API's
+CSP headers only apply to responses the API itself serves. In dev the
+frontend comes from the Vite server (which proxies `/api` to the API); in
+production the API serves the built SPA with the hashed CSP above.
 
 **The ONE host-bound mount**: `/var/run/docker.sock`, mounted into the worker
 so it can spawn sandbox containers on the host daemon. This is irreducible for a

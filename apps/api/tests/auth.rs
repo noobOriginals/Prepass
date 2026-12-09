@@ -43,6 +43,8 @@ fn app(db: &TestDb) -> Router {
         max_upload_bytes: 262_144,
         static_dir: None,
         environment: "test".to_string(),
+        register_throttle_max: 5,
+        register_throttle_window_secs: 3600,
     };
     let state = AppState::new(db.pool.clone(), config);
     prepass_api::router(state)

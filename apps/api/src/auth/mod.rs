@@ -19,8 +19,26 @@ use crate::state::AppState;
 #[derive(Debug, Clone)]
 pub struct AuthUser(pub User);
 
+/// Internal row for authentication: the public user fields plus the
+/// `auth_version` gate (never serialized).
+#[derive(sqlx::FromRow)]
+struct AuthRow {
+    id: Uuid,
+    email: String,
+    handle: String,
+    role: crate::models::Role,
+    created_at: chrono::DateTime<chrono::Utc>,
+    auth_version: i32,
+}
+
 impl AuthUser {
     /// Extract and verify the bearer token, then load the user row.
+    ///
+    /// Besides signature/expiry validation, the token's `av` claim must
+    /// match the user's current `auth_version` — a password change (self or
+    /// admin reset) bumps the version and invalidates every outstanding
+    /// session with a distinguishable `session_expired` error. Tokens
+    /// without an `av` claim (pre-deploy) are treated as version 0.
     pub async fn from_headers(state: &AppState, headers: &HeaderMap) -> Result<Self, ApiError> {
         let token = headers
             .get(AUTHORIZATION)
@@ -33,8 +51,8 @@ impl AuthUser {
         let claims = jwt::decode_token(token, &state.config.jwt_secret)?;
         let user_id = Uuid::parse_str(&claims.sub)
             .map_err(|_| ApiError::Unauthorized("malformed subject in token".to_string()))?;
-        let user = sqlx::query_as::<_, User>(
-            "SELECT id, email, handle, role, created_at FROM users WHERE id = $1",
+        let row = sqlx::query_as::<_, AuthRow>(
+            "SELECT id, email, handle, role, created_at, auth_version FROM users WHERE id = $1",
         )
         .bind(user_id)
         .fetch_optional(&state.pool)
@@ -42,7 +60,19 @@ impl AuthUser {
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::Unauthorized("user no longer exists".to_string()))?;
 
-        Ok(AuthUser(user))
+        if claims.av != row.auth_version as i64 {
+            return Err(ApiError::SessionExpired(
+                "session expired — your password was changed since this session started; please sign in again".to_string(),
+            ));
+        }
+
+        Ok(AuthUser(User {
+            id: row.id,
+            email: row.email,
+            handle: row.handle,
+            role: row.role,
+            created_at: row.created_at,
+        }))
     }
 
     /// Reject the caller unless their role is in the allowed set.

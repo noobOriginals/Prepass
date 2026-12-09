@@ -198,3 +198,16 @@ form input[type=checkbox] { width: auto; margin-right: 6px; vertical-align: midd
 .notice-box { background: #e7f4ec; border: 1px solid #b7dcc3; color: #176139; border-radius: var(--radius); padding: 10px 14px; margin: 12px 0; }
 h2 { font-size: 1.25rem; margin: 26px 0 10px; }
 h2:first-of-type { margin-top: 14px; }
+
+/* Modal (Phase 10 — admin password reset; a proper component library lands in Phase 13) */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 18, 15, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 50;
+}
+.modal-card { margin: 0; width: 100%; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18); }

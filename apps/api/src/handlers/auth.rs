@@ -13,6 +13,7 @@ use axum::{
 };
 use uuid::Uuid;
 
+use crate::audit;
 use crate::auth::{jwt, password};
 use crate::error::ApiError;
 use crate::models::{AuthResponse, LoginRequest, RegisterRequest, UpdateUserRequest, User};
@@ -25,6 +26,7 @@ const HANDLE_MIN_LEN: usize = 3;
 const HANDLE_MAX_LEN: usize = 32;
 
 /// Internal user row including the password hash (never serialized).
+/// `auth_version` gates issued tokens (Phase 10) — see `auth::jwt`.
 #[derive(sqlx::FromRow)]
 struct UserRecord {
     id: Uuid,
@@ -33,7 +35,11 @@ struct UserRecord {
     handle: String,
     role: crate::models::Role,
     created_at: chrono::DateTime<chrono::Utc>,
+    auth_version: i32,
 }
+
+const USER_RECORD_SELECT: &str =
+    "SELECT id, email, password_hash, handle, role, created_at, auth_version FROM users";
 
 impl From<UserRecord> for User {
     fn from(r: UserRecord) -> Self {
@@ -55,6 +61,23 @@ pub async fn register(
     let handle = normalize_handle(&payload.handle)?;
     let password = validate_password(&payload.password)?;
 
+    // Per-email registration throttle (Phase 10) — checked after input
+    // validation (invalid payloads are rejected before any expensive work,
+    // so they cost an attacker nothing to send) and before hashing. Valid
+    // attempts are recorded regardless of outcome, mirroring the login
+    // throttle. Budget: REGISTER_THROTTLE_MAX per email per window
+    // (default 5/hour — enough for typos + retries, tight enough to stop
+    // spam-account creation). `.max(1)`: a 0 budget would disable
+    // registration; config load clamps + warns, this is the safety net.
+    if !state
+        .register_throttle
+        .check(&email, state.config.register_throttle_max.max(1))
+    {
+        return Err(ApiError::TooManyRequests(
+            "too many registration attempts — try again later".to_string(),
+        ));
+    }
+
     let existing: Option<(Uuid,)> =
         sqlx::query_as("SELECT id FROM users WHERE email = $1 OR handle = $2")
             .bind(&email)
@@ -73,7 +96,7 @@ pub async fn register(
     let user = sqlx::query_as::<_, UserRecord>(
         "INSERT INTO users (email, password_hash, handle, role)
          VALUES ($1, $2, $3, 'user')
-         RETURNING id, email, password_hash, handle, role, created_at",
+         RETURNING id, email, password_hash, handle, role, created_at, auth_version",
     )
     .bind(&email)
     .bind(&password_hash)
@@ -86,8 +109,10 @@ pub async fn register(
     })?;
 
     let user: User = user.into();
+    // New users start at auth_version 0 (the column default).
     let token = jwt::issue(
         user.id,
+        0,
         &state.config.jwt_secret,
         state.config.jwt_access_ttl_secs,
     )?
@@ -118,13 +143,11 @@ pub async fn login(
         ));
     }
 
-    let user = sqlx::query_as::<_, UserRecord>(
-        "SELECT id, email, password_hash, handle, role, created_at FROM users WHERE email = $1",
-    )
-    .bind(&email)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(ApiError::internal)?;
+    let user = sqlx::query_as::<_, UserRecord>(&format!("{USER_RECORD_SELECT} WHERE email = $1"))
+        .bind(&email)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
 
     // Always run the hash verification so response time does not reveal
     // whether the email exists.
@@ -134,7 +157,7 @@ pub async fn login(
     };
 
     let user = match user {
-        Some(u) if valid => User::from(u),
+        Some(u) if valid => u,
         _ => {
             return Err(ApiError::Unauthorized(
                 "invalid email or password".to_string(),
@@ -142,8 +165,13 @@ pub async fn login(
         }
     };
 
+    // The token is bound to the user's current auth version: a later
+    // password change (self or admin) invalidates it (Phase 10).
+    let auth_version = user.auth_version as i64;
+    let user: User = user.into();
     let token = jwt::issue(
         user.id,
+        auth_version,
         &state.config.jwt_secret,
         state.config.jwt_access_ttl_secs,
     )?
@@ -165,6 +193,7 @@ pub async fn update_me(
     let user = load_user(&state, &headers).await?;
 
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+    let mut password_changed = false;
 
     if let Some(new_password) = &payload.new_password {
         // Changing the password requires proving the current one.
@@ -181,12 +210,19 @@ pub async fn update_me(
         }
         let new_password = validate_password(new_password)?;
         let hash = password::hash_password(&new_password)?;
-        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
-            .bind(hash)
-            .bind(user.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(ApiError::internal)?;
+        // Bump the auth version + record the change time: every outstanding
+        // session (this one included) is invalidated with the old password —
+        // the caller signs in again with the new one (Phase 10).
+        sqlx::query(
+            "UPDATE users SET password_hash = $1, auth_version = auth_version + 1, \
+             password_changed_at = now() WHERE id = $2",
+        )
+        .bind(hash)
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::internal)?;
+        password_changed = true;
     }
 
     if let Some(handle) = payload
@@ -217,6 +253,22 @@ pub async fn update_me(
 
     tx.commit().await.map_err(ApiError::internal)?;
 
+    // Audit the self password change (Phase 10 — recorded because it is a
+    // privileged mutation of the account's credentials; the actor is the
+    // user themself).
+    if password_changed {
+        audit::record(
+            &state.pool,
+            Some(user.id),
+            audit::ACTION_PASSWORD_CHANGED,
+            Some("user"),
+            Some(user.id),
+            serde_json::json!({ "method": "self" }),
+        )
+        .await;
+        tracing::info!(user_id = %user.id, "self password changed — sessions invalidated");
+    }
+
     let updated = load_user_by_id(&state, user.id).await?;
     Ok(Json(updated))
 }
@@ -226,25 +278,21 @@ pub async fn update_me(
 async fn load_user(state: &AppState, headers: &HeaderMap) -> Result<UserRecord, ApiError> {
     let auth = crate::auth::AuthUser::from_headers(state, headers).await?;
     // Re-read with the hash so callers can verify passwords.
-    sqlx::query_as::<_, UserRecord>(
-        "SELECT id, email, password_hash, handle, role, created_at FROM users WHERE id = $1",
-    )
-    .bind(auth.0.id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(ApiError::internal)?
-    .ok_or_else(|| ApiError::Unauthorized("user no longer exists".to_string()))
+    sqlx::query_as::<_, UserRecord>(&format!("{USER_RECORD_SELECT} WHERE id = $1"))
+        .bind(auth.0.id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::Unauthorized("user no longer exists".to_string()))
 }
 
 async fn load_user_by_id(state: &AppState, user_id: Uuid) -> Result<User, ApiError> {
-    let user = sqlx::query_as::<_, UserRecord>(
-        "SELECT id, email, password_hash, handle, role, created_at FROM users WHERE id = $1",
-    )
-    .bind(user_id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(ApiError::internal)?
-    .ok_or_else(|| ApiError::Unauthorized("user no longer exists".to_string()))?;
+    let user = sqlx::query_as::<_, UserRecord>(&format!("{USER_RECORD_SELECT} WHERE id = $1"))
+        .bind(user_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::Unauthorized("user no longer exists".to_string()))?;
     Ok(user.into())
 }
 

@@ -9,13 +9,16 @@
 //!   - `/` — the built SvelteKit SPA (when `STATIC_DIR` is set), with an SPA
 //!     fallback so client-side routes resolve to `index.html`
 
+pub mod audit;
 pub mod auth;
 pub mod config;
+pub mod csp;
 pub mod error;
 pub mod handlers;
 pub mod models;
 pub mod pagination;
 pub mod queue;
+pub mod rate_limit;
 pub mod state;
 pub mod storage;
 pub mod validation;
@@ -24,7 +27,7 @@ use axum::extract::Request;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, patch, post};
+use axum::routing::{any, get, patch, post, put};
 use axum::{Json, Router};
 use state::AppState;
 use tower_http::services::{ServeDir, ServeFile};
@@ -41,15 +44,27 @@ pub fn router(state: AppState) -> Router {
             get(handlers::auth::me).patch(handlers::auth::update_me),
         )
         .route("/api/users", get(handlers::users::list_users))
-        // Admin & moderator tooling (Phase 7).
+        // Admin & moderator tooling (Phase 7; generalized + audit trail in Phase 10).
         .route("/api/admin/stats", get(handlers::admin::get_stats))
         .route(
             "/api/admin/rate-limit",
-            get(handlers::admin::get_rate_limit).put(handlers::admin::update_rate_limit),
+            get(handlers::admin::list_rate_limits),
+        )
+        .route(
+            "/api/admin/rate-limit/{key}",
+            put(handlers::admin::update_rate_limit),
+        )
+        .route(
+            "/api/admin/audit-events",
+            get(handlers::admin::list_audit_events),
         )
         .route(
             "/api/admin/users/{id}/role",
             patch(handlers::admin::update_user_role),
+        )
+        .route(
+            "/api/admin/users/{id}/reset-password",
+            post(handlers::admin::reset_user_password),
         )
         // Submissions & results (Phase 5).
         .route(
@@ -121,6 +136,18 @@ pub fn router(state: AppState) -> Router {
 
     let app = app.with_state(state);
 
+    // The CSP is built once at router construction: when a built SPA is
+    // configured, its inline boot scripts are hashed and `script-src` drops
+    // `'unsafe-inline'` (Phase 10); otherwise the policy falls back to
+    // `'unsafe-inline'` with a warning (see `csp`). Computed before
+    // `static_dir` is moved into the fallback-service match below.
+    let static_path: Option<&std::path::Path> = static_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::Path::new);
+    let csp: std::sync::Arc<str> = std::sync::Arc::from(csp::content_security_policy(static_path));
+
     // Static SPA (production): unmatched non-API paths serve the built app —
     // real files when they exist, index.html otherwise (client-side routing).
     let app = match static_dir {
@@ -135,7 +162,9 @@ pub fn router(state: AppState) -> Router {
 
     // Security headers on every response — API, SPA, fallback, everything
     // outside the (intentionally excluded) static asset pass-through.
-    app.layer(middleware::from_fn(security_headers))
+    app.layer(middleware::from_fn(move |request, next| {
+        security_headers(request, next, csp.clone())
+    }))
 }
 
 async fn api_not_found() -> Response {
@@ -154,9 +183,9 @@ async fn not_found_json() -> Response {
 
 /// Security headers on every response — API and SPA alike. Conservative: the
 /// app is same-origin and self-contained (no third-party assets), so nothing
-/// is allowed beyond what the SPA boot needs (its inline boot script — see
-/// docs/DEPLOY.md for the `unsafe-inline` note).
-async fn security_headers(request: Request, next: Next) -> Response {
+/// is allowed beyond what the SPA boot needs. The CSP value is precomputed
+/// (hashed inline boot scripts when a built SPA is configured — see `csp`).
+async fn security_headers(request: Request, next: Next, csp: std::sync::Arc<str>) -> Response {
     let mut response = next.run(request).await;
 
     let headers = response.headers_mut();
@@ -172,11 +201,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
         header::HeaderName::from_static("permissions-policy"),
         "camera=(), microphone=(), geolocation=()",
     );
-    insert_header(
-        headers,
-        header::CONTENT_SECURITY_POLICY,
-        CONTENT_SECURITY_POLICY,
-    );
+    insert_header(headers, header::CONTENT_SECURITY_POLICY, csp.as_ref());
     insert_header(
         headers,
         header::HeaderName::from_static("cross-origin-opener-policy"),
@@ -191,18 +216,3 @@ fn insert_header(headers: &mut axum::http::HeaderMap, name: header::HeaderName, 
         headers.entry(name).or_insert(v);
     }
 }
-
-// The inline `__sveltekit_...` boot script in the SPA fallback requires
-// script-src 'unsafe-inline'. The built app ships no inline styles; 'unsafe-inline'
-// for style-src is kept for Svelte component engine compatibility in odd cases.
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
-    script-src 'self' 'unsafe-inline'; \
-    style-src 'self' 'unsafe-inline'; \
-    img-src 'self' data:; \
-    font-src 'self'; \
-    connect-src 'self'; \
-    worker-src 'self'; \
-    frame-ancestors 'none'; \
-    base-uri 'self'; \
-    form-action 'self'; \
-    object-src 'none'";

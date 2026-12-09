@@ -1,16 +1,24 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import { api, ApiError, getToken } from '#lib/api';
+  import { api, ApiError, getToken, isSessionRedirectStarted } from '#lib/api';
   import { me } from '#lib/auth';
-  import type { AdminStats, AuthUser, Page, RateLimitView, UserRole } from '#lib/types';
+  import type {
+    AdminPasswordResetResponse,
+    AdminStats,
+    AuditEvent,
+    AuthUser,
+    Page,
+    RateLimitView,
+    UserRole
+  } from '#lib/types';
 
   const ROLES: UserRole[] = ['user', 'author', 'curator', 'moderator', 'admin'];
 
   let user = $state<AuthUser | null>(null);
   let unauthorized = $state(false);
   let stats = $state<AdminStats | null>(null);
-  let rateLimit = $state<RateLimitView | null>(null);
+  let rateLimits = $state<RateLimitView[]>([]);
   let users = $state<Page<AuthUser> | null>(null);
   let usersPage = $state(1);
   let usersRoleFilter = $state<UserRole | 'all'>('all');
@@ -19,16 +27,36 @@
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
 
-  // Rate limit editor state.
-  let rateLimitDraft = $state('');
-  let rateLimitBusy = $state(false);
+  // Rate limit editor state: one draft value per key.
+  let rateLimitDrafts = $state<Record<string, string>>({});
+  let rateLimitBusyKey = $state<string | null>(null);
 
   // Role editor state (per row).
   let roleDrafts = $state<Record<string, UserRole>>({});
   let roleBusyId = $state<string | null>(null);
 
+  // Audit trail state.
+  let auditEvents = $state<Page<AuditEvent> | null>(null);
+  let auditPage = $state(1);
+  let auditActionFilter = $state('');
+  const auditPerPage = 20;
+
+  // Admin password-reset modal state.
+  let resetTarget = $state<AuthUser | null>(null);
+  let resetPhase = $state<'confirm' | 'done'>('confirm');
+  let resetResult = $state<AdminPasswordResetResponse | null>(null);
+  let resetBusy = $state(false);
+  let resetCopied = $state(false);
+
   const isAdmin = $derived(!!user && user.role === 'admin');
   const isModerator = $derived(!!user && user.role === 'moderator');
+
+  /// Friendly label for a rate-limit key (unknown keys show as-is).
+  const RATE_LIMIT_LABELS: Record<string, string> = {
+    submission_per_user_hour: 'Submissions per user per hour',
+    statement_create_per_user_hour: 'Statement creations per user per hour',
+    curation_submit_per_user_hour: 'Curation submissions per user per hour'
+  };
 
   async function loadAll() {
     loading = true;
@@ -36,14 +64,15 @@
     try {
       const [statsRes, rateLimitRes, usersRes] = await Promise.all([
         api<AdminStats>('/admin/stats'),
-        api<RateLimitView>('/admin/rate-limit'),
+        api<RateLimitView[]>('/admin/rate-limit'),
         loadUsers()
       ]);
       stats = statsRes;
-      rateLimit = rateLimitRes;
-      rateLimitDraft = String(rateLimitRes.value);
+      rateLimits = rateLimitRes;
+      rateLimitDrafts = Object.fromEntries(rateLimitRes.map((r) => [r.key, String(r.value)]));
       users = usersRes;
       roleDrafts = Object.fromEntries(usersRes.items.map((u) => [u.id, u.role]));
+      await loadAuditEvents();
     } catch (e) {
       if (e instanceof ApiError && e.status === 403) {
         unauthorized = true;
@@ -60,6 +89,15 @@
     return api<Page<AuthUser>>(`/users?page=${usersPage}&per_page=${usersPerPage}${role}`);
   }
 
+  async function loadAuditEvents(): Promise<void> {
+    const action = auditActionFilter.trim()
+      ? `&action=${encodeURIComponent(auditActionFilter.trim())}`
+      : '';
+    auditEvents = await api<Page<AuditEvent>>(
+      `/admin/audit-events?page=${auditPage}&per_page=${auditPerPage}${action}`
+    );
+  }
+
   onMount(async () => {
     if (!getToken()) {
       goto('/login');
@@ -74,7 +112,9 @@
       }
       await loadAll();
     } catch {
-      goto('/login');
+      // A 401 already started the /login redirect in the api client — do
+      // not race it with a client-side goto (would drop next/reason).
+      if (!isSessionRedirectStarted()) goto('/login');
     }
   });
 
@@ -98,26 +138,29 @@
     refreshUsers();
   }
 
-  async function saveRateLimit() {
-    const value = Number(rateLimitDraft);
+  async function saveRateLimit(entry: RateLimitView) {
+    const value = Number(rateLimitDrafts[entry.key]);
     if (!Number.isInteger(value) || value < 1 || value > 1000) {
       error = 'Enter a whole number between 1 and 1000.';
       return;
     }
-    rateLimitBusy = true;
+    rateLimitBusyKey = entry.key;
     error = null;
     notice = null;
     try {
-      rateLimit = await api<RateLimitView>('/admin/rate-limit', {
+      const updated = await api<RateLimitView>(`/admin/rate-limit/${entry.key}`, {
         method: 'PUT',
         body: { value }
       });
-      rateLimitDraft = String(rateLimit.value);
-      notice = `Rate limit set to ${rateLimit.value} per user per hour.`;
+      rateLimits = rateLimits.map((r) => (r.key === updated.key ? updated : r));
+      rateLimitDrafts = { ...rateLimitDrafts, [updated.key]: String(updated.value) };
+      notice = `${RATE_LIMIT_LABELS[updated.key] ?? updated.key} set to ${updated.value}.`;
+      await loadAuditEvents();
     } catch (e) {
       error = e instanceof Error ? e.message : 'Failed to update rate limit';
+      rateLimitDrafts = { ...rateLimitDrafts, [entry.key]: String(entry.value) };
     } finally {
-      rateLimitBusy = false;
+      rateLimitBusyKey = null;
     }
   }
 
@@ -137,12 +180,97 @@
         : users;
       roleDrafts = { ...roleDrafts, [target.id]: updated.role };
       notice = `${target.handle} is now ${role}.`;
+      await loadAuditEvents();
     } catch (e) {
       error = e instanceof Error ? e.message : 'Failed to change role';
       roleDrafts = { ...roleDrafts, [target.id]: target.role };
     } finally {
       roleBusyId = null;
     }
+  }
+
+  // ---------------------------------------------------------------- password reset
+
+  function openReset(target: AuthUser) {
+    resetTarget = target;
+    resetPhase = 'confirm';
+    resetResult = null;
+    resetCopied = false;
+    error = null;
+    notice = null;
+  }
+
+  function closeReset() {
+    resetTarget = null;
+    resetResult = null;
+  }
+
+  async function doReset() {
+    if (!resetTarget) return;
+    resetBusy = true;
+    error = null;
+    try {
+      resetResult = await api<AdminPasswordResetResponse>(
+        `/admin/users/${resetTarget.id}/reset-password`,
+        { method: 'POST' }
+      );
+      resetPhase = 'done';
+      notice = `Temporary password generated for ${resetTarget.handle} — their sessions are invalidated.`;
+      await loadAuditEvents();
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Failed to reset password';
+      closeReset();
+    } finally {
+      resetBusy = false;
+    }
+  }
+
+  async function copyTempPassword() {
+    if (!resetResult) return;
+    try {
+      await navigator.clipboard.writeText(resetResult.temp_password);
+      resetCopied = true;
+      setTimeout(() => (resetCopied = false), 2000);
+    } catch {
+      error = 'Clipboard unavailable — select and copy the password manually.';
+    }
+  }
+
+  // ---------------------------------------------------------------- audit formatting
+
+  const AUDIT_ACTION_LABELS: Record<string, string> = {
+    role_changed: 'Role change',
+    rate_limit_updated: 'Rate limit updated',
+    admin_password_reset: 'Password reset (admin)',
+    password_changed: 'Password changed'
+  };
+
+  function actionLabel(action: string): string {
+    return AUDIT_ACTION_LABELS[action] ?? action.replace(/_/g, ' ');
+  }
+
+  function detailSummary(event: AuditEvent): string {
+    const d = event.detail ?? {};
+    switch (event.action) {
+      case 'role_changed':
+        return `${String(d.from ?? '?')} → ${String(d.to ?? '?')}`;
+      case 'rate_limit_updated':
+        return `${String(d.key ?? '?')}: ${String(d.old_value ?? '?')} → ${String(d.new_value ?? '?')}`;
+      case 'admin_password_reset':
+        return 'temporary password issued (shown once)';
+      case 'password_changed':
+        return String(d.method ?? 'changed');
+      default: {
+        const text = JSON.stringify(d);
+        return text === '{}' || text === 'null' ? '—' : text;
+      }
+    }
+  }
+
+  function targetLabel(event: AuditEvent): string {
+    if (!event.target_type) return '—';
+    const id = event.target_id ? ` ${event.target_id.slice(0, 8)}…` : '';
+    return `${event.target_type}${id}`;
   }
 
   function formatDuration(ms: number | null): string {
@@ -152,7 +280,28 @@
     return `${Math.round(ms / 60_000)} min`;
   }
 
+  async function reloadAudit() {
+    try {
+      await loadAuditEvents();
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Failed to load audit events';
+    }
+  }
+
+  function goToAuditPage(n: number) {
+    auditPage = n;
+    reloadAudit();
+  }
+
+  function applyAuditFilter() {
+    auditPage = 1;
+    reloadAudit();
+  }
+
   const usersTotalPages = $derived(users ? Math.max(1, Math.ceil(users.total / users.per_page)) : 1);
+  const auditTotalPages = $derived(
+    auditEvents ? Math.max(1, Math.ceil(auditEvents.total / auditEvents.per_page)) : 1
+  );
 </script>
 
 <svelte:head><title>Admin — Prepass</title></svelte:head>
@@ -167,7 +316,8 @@
 {:else}
   <h1>Admin</h1>
   <p class="muted">
-    Jobs/submissions overview, the global submission rate limit (audited), and role management.
+    Jobs/submissions overview, rate limits (audited), role management, password resets, and the
+    recent-activity trail.
     {#if isModerator}Read-only — admin-only actions are hidden.{/if}
   </p>
 
@@ -214,45 +364,68 @@
       </div>
     {/if}
 
-    {#if rateLimit}
-      <h2>Rate limit</h2>
-      <div class="card">
-        <p style="display:flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0 0 12px;">
-          <span>
-            <strong>{rateLimit.value}</strong> submissions / user / hour
-          </span>
-          <span class="muted" style="font-size: 0.82rem;">
-            {#if rateLimit.updated_by}
-              last set by {rateLimit.updated_by.handle} · {new Date(rateLimit.updated_at).toLocaleString()}
-            {:else}
-              never changed since the default
-            {/if}
-          </span>
+    <h2>Rate limits</h2>
+    {#if rateLimits.length === 0}
+      <div class="card"><p class="muted">No rate-limit keys configured.</p></div>
+    {:else}
+      <div class="card" style="overflow-x: auto;">
+        <table class="results-table">
+          <thead>
+            <tr>
+              <th>limit</th>
+              <th>value</th>
+              <th>last changed</th>
+              {#if isAdmin}<th></th>{/if}
+            </tr>
+          </thead>
+          <tbody>
+            {#each rateLimits as entry (entry.key)}
+              <tr>
+                <td>
+                  <strong>{RATE_LIMIT_LABELS[entry.key] ?? entry.key}</strong>
+                  <div class="muted" style="font-size: 0.78rem;">{entry.key}</div>
+                </td>
+                <td>
+                  {#if isAdmin}
+                    <span style="display:flex; gap: 6px; align-items: center;">
+                      <input
+                        type="number"
+                        min="1"
+                        max="1000"
+                        bind:value={rateLimitDrafts[entry.key]}
+                        disabled={rateLimitBusyKey === entry.key}
+                        style="width: 90px;"
+                        aria-label="{RATE_LIMIT_LABELS[entry.key] ?? entry.key} value"
+                      />
+                      <button
+                        class="btn btn-sm"
+                        type="button"
+                        disabled={rateLimitBusyKey === entry.key}
+                        onclick={() => saveRateLimit(entry)}
+                      >
+                        {rateLimitBusyKey === entry.key ? 'Saving…' : 'Save'}
+                      </button>
+                    </span>
+                  {:else}
+                    <strong>{entry.value}</strong>
+                  {/if}
+                </td>
+                <td class="muted" style="font-size: 0.82rem;">
+                  {#if entry.updated_by}
+                    by {entry.updated_by.handle} · {new Date(entry.updated_at).toLocaleString()}
+                  {:else}
+                    never changed since the default
+                  {/if}
+                </td>
+                {#if isAdmin}<td></td>{/if}
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+        <p class="muted" style="margin: 10px 0 0; font-size: 0.8rem;">
+          Per-user per-hour budgets enforced on write endpoints; every edit is audited (docs/PLAN.md
+          §1 decision 11/17). Changes take effect on the next request.
         </p>
-        {#if isAdmin}
-          <form
-            style="display:flex; gap: 8px; align-items: center; flex-wrap: wrap;"
-            onsubmit={(e) => { e.preventDefault(); saveRateLimit(); }}
-          >
-            <label for="rate-limit-value">Submissions per user per hour</label>
-            <input
-              id="rate-limit-value"
-              type="number"
-              min="1"
-              max="1000"
-              bind:value={rateLimitDraft}
-              style="width: 110px;"
-            />
-            <button class="btn btn-sm" type="submit" disabled={rateLimitBusy}>
-              {rateLimitBusy ? 'Saving…' : 'Save'}
-            </button>
-          </form>
-          <p class="muted" style="margin: 8px 0 0; font-size: 0.8rem;">
-            Global, admin-configurable (docs/PLAN.md §1 decision 11/17). Changes take effect on the next submission.
-          </p>
-        {:else}
-          <p class="muted" style="margin: 0; font-size: 0.82rem;">Read-only — admins can change this.</p>
-        {/if}
       </div>
     {/if}
 
@@ -271,7 +444,7 @@
       <div class="card" style="overflow-x: auto;">
         <table class="results-table">
           <thead>
-            <tr><th>handle</th><th>email</th><th>role</th><th>joined</th></tr>
+            <tr><th>handle</th><th>email</th><th>role</th><th>joined</th>{#if isAdmin}<th>password</th>{/if}</tr>
           </thead>
           <tbody>
             {#each users.items as u (u.id)}
@@ -297,6 +470,17 @@
                   {/if}
                 </td>
                 <td class="muted">{new Date(u.created_at).toLocaleDateString()}</td>
+                {#if isAdmin}
+                  <td>
+                    {#if u.id !== (user?.id ?? '')}
+                      <button class="btn secondary btn-sm" type="button" onclick={() => openReset(u)}>
+                        Reset password
+                      </button>
+                    {:else}
+                      <span class="muted" style="font-size: 0.8rem;">—</span>
+                    {/if}
+                  </td>
+                {/if}
               </tr>
             {/each}
           </tbody>
@@ -311,5 +495,106 @@
         </div>
       {/if}
     {/if}
+
+    <h2>Recent activity</h2>
+    <p class="muted" style="font-size: 0.85rem;">
+      Privileged mutations: role changes, rate-limit edits, password resets.
+    </p>
+    <div style="display:flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px;">
+      <label for="audit-action-filter" class="muted" style="font-size: 0.85rem;">Filter by action</label>
+      <input
+        id="audit-action-filter"
+        type="text"
+        placeholder="e.g. role_changed"
+        bind:value={auditActionFilter}
+        onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyAuditFilter(); } }}
+        style="max-width: 220px;"
+      />
+      <button class="btn secondary btn-sm" type="button" onclick={applyAuditFilter}>Apply</button>
+    </div>
+
+    {#if auditEvents && auditEvents.items.length === 0}
+      <div class="card"><p class="muted">No audit events{auditActionFilter ? ' match this filter' : ' yet'}.</p></div>
+    {:else if auditEvents}
+      <div class="card" style="overflow-x: auto;">
+        <table class="results-table">
+          <thead>
+            <tr><th>time</th><th>actor</th><th>action</th><th>target</th><th>detail</th></tr>
+          </thead>
+          <tbody>
+            {#each auditEvents.items as event (event.id)}
+              <tr>
+                <td class="muted" style="font-size: 0.82rem; white-space: nowrap;">
+                  {new Date(event.created_at).toLocaleString()}
+                </td>
+                <td>{event.actor_handle ?? 'system'}</td>
+                <td><span class="badge status">{actionLabel(event.action)}</span></td>
+                <td class="muted" style="font-size: 0.82rem;">{targetLabel(event)}</td>
+                <td class="muted" style="font-size: 0.82rem;">{detailSummary(event)}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+
+      {#if auditTotalPages > 1}
+        <div class="pagination">
+          <button class="btn secondary btn-sm" onclick={() => goToAuditPage(auditPage - 1)} disabled={auditPage <= 1}>Previous</button>
+          <span class="muted">Page {auditEvents.page} of {auditTotalPages}</span>
+          <button class="btn secondary btn-sm" onclick={() => goToAuditPage(auditPage + 1)} disabled={auditPage >= auditTotalPages}>Next</button>
+        </div>
+      {/if}
+    {/if}
+  {/if}
+
+  {#if resetTarget}
+    <div
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Reset password for {resetTarget.handle}"
+      tabindex="-1"
+      onclick={(e) => {
+        if (e.target === e.currentTarget && !resetBusy) closeReset();
+      }}
+      onkeydown={(e) => {
+        if (e.key === 'Escape' && !resetBusy) closeReset();
+      }}
+    >
+      <div class="card modal-card" style="max-width: 480px;">
+        {#if resetPhase === 'confirm'}
+          <h3>Reset password for {resetTarget.handle}?</h3>
+          <p class="muted">
+            A strong one-time temporary password will be generated server-side and shown once.
+            All of {resetTarget.handle}'s current sessions are invalidated immediately — they must
+            sign in with the temporary password and should change it right away.
+          </p>
+          <div style="display:flex; gap: 8px; justify-content: flex-end; margin-top: 14px;">
+            <button class="btn secondary" type="button" onclick={closeReset} disabled={resetBusy}>Cancel</button>
+            <button class="btn" type="button" onclick={doReset} disabled={resetBusy}>
+              {resetBusy ? 'Generating…' : 'Generate temporary password'}
+            </button>
+          </div>
+        {:else if resetResult}
+          <h3>Temporary password for {resetTarget.handle}</h3>
+          <p class="muted" style="font-size: 0.85rem;">
+            Shown <strong>once</strong> — only its Argon2id hash is stored; it is never kept in
+            plaintext and never written to the audit log. Copy it now: closing this dialog loses it.
+          </p>
+          <div style="display:flex; gap: 8px; align-items: center; margin: 12px 0;">
+            <code
+              style="flex: 1; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius);
+                     font-size: 1rem; word-break: break-all; background: var(--bg-muted, #f4f4f5);"
+            >{resetResult.temp_password}</code>
+            <button class="btn secondary btn-sm" type="button" onclick={copyTempPassword}>
+              {resetCopied ? 'Copied ✓' : 'Copy'}
+            </button>
+          </div>
+          <div style="display:flex; justify-content: flex-end;">
+            <button class="btn" type="button" onclick={closeReset}>Done</button>
+          </div>
+        {/if}
+      </div>
+    </div>
   {/if}
 {/if}

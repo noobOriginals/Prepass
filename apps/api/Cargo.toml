@@ -29,6 +29,11 @@ sqlx = { version = "0.8", default-features = false, features = [
 ] }
 argon2 = "0.5"
 base64 = "0.22"
+# CSP boot-script hashing (Phase 10) + server-generated temp passwords.
+# Both are already in the dependency graph via sqlx — pinned here as direct
+# deps so the lockfile does not drift.
+sha2 = "0.10"
+rand = "0.8"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 jsonwebtoken = "9"

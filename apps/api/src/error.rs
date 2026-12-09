@@ -2,9 +2,10 @@
 //! wire format is always `{"error": {"code": ..., "message": ...}}`.
 //!
 //! Status mapping:
-//!   BadRequest → 400, Unauthorized → 401, Forbidden → 403,
-//!   Conflict → 409, NotFound → 404, TooManyRequests → 429,
-//!   PayloadTooLarge → 413, ServiceUnavailable → 503, Internal → 500.
+//!   BadRequest → 400, Unauthorized → 401, SessionExpired → 401,
+//!   Forbidden → 403, Conflict → 409, NotFound → 404,
+//!   TooManyRequests → 429, PayloadTooLarge → 413,
+//!   ServiceUnavailable → 503, Internal → 500.
 //!
 //! Internal errors never leak their detail to the client: the real cause is
 //! logged server-side and a generic message is returned.
@@ -22,6 +23,13 @@ pub enum ApiError {
     BadRequest(String),
     #[error("{0}")]
     Unauthorized(String),
+    /// The token was validly signed but no longer matches the user's
+    /// session state (e.g. their password changed since it was issued —
+    /// `auth_version` mismatch). Distinguishable from `unauthorized` so the
+    /// frontend can show a "session expired" notice instead of a generic
+    /// sign-in prompt.
+    #[error("{0}")]
+    SessionExpired(String),
     #[error("{0}")]
     Forbidden(String),
     #[error("{0}")]
@@ -55,6 +63,7 @@ impl ApiError {
         match self {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            ApiError::SessionExpired(_) => StatusCode::UNAUTHORIZED,
             ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -69,6 +78,7 @@ impl ApiError {
         match self {
             ApiError::BadRequest(_) => "bad_request",
             ApiError::Unauthorized(_) => "unauthorized",
+            ApiError::SessionExpired(_) => "session_expired",
             ApiError::Forbidden(_) => "forbidden",
             ApiError::Conflict(_) => "conflict",
             ApiError::NotFound(_) => "not_found",

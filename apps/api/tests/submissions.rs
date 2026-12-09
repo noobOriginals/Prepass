@@ -50,6 +50,8 @@ fn app(db: &TestDb, redis_url: &str, max_upload_bytes: i64) -> TestHarness {
         max_upload_bytes,
         static_dir: None,
         environment: "test".to_string(),
+        register_throttle_max: 5,
+        register_throttle_window_secs: 3600,
     };
     let state = AppState::new(db.pool.clone(), config);
     TestHarness {

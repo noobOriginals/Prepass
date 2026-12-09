@@ -11,10 +11,27 @@
   let error = $state<string | null>(null);
   let busy = $state(false);
 
+  // Session-expired UX (Phase 10): /login?next=<path>&reason=expired.
+  let nextPath = $state<string | null>(null);
+  let sessionExpired = $state(false);
+
+  // Accept only in-app relative paths — never an absolute URL or a
+  // protocol-relative one (no open redirect). Backslashes are rejected
+  // because some parsers normalize them to `/`.
+  function safeNext(raw: string | null): string | null {
+    if (!raw) return null;
+    if (!raw.startsWith('/')) return null;
+    if (raw.startsWith('//') || raw.startsWith('/\\')) return null;
+    if (raw.includes('\\') || /[\u0000-\u001f\s]/.test(raw)) return null;
+    return raw;
+  }
+
   onMount(() => {
     const params = new URLSearchParams(page.url.search);
     if (params.get('mode') === 'register') mode = 'register';
-    if (getToken()) goto('/statements');
+    if (params.get('reason') === 'expired') sessionExpired = true;
+    nextPath = safeNext(params.get('next'));
+    if (getToken()) goto(nextPath ?? '/statements');
   });
 
   async function submit() {
@@ -30,7 +47,7 @@
         }
         await register(email, password, handle);
       }
-      goto('/statements');
+      goto(nextPath ?? '/statements');
     } catch (e) {
       error = e instanceof Error ? e.message : 'Something went wrong';
     } finally {
@@ -43,6 +60,12 @@
 
 <div class="card" style="max-width: 440px; margin: 30px auto;">
   <h1 style="font-size: 1.4rem;">{mode === 'login' ? 'Sign in' : 'Create account'}</h1>
+
+  {#if sessionExpired}
+    <div class="notice-box" style="margin-bottom: 14px;">
+      Your session expired — please sign in again{nextPath ? ` to continue where you left off` : ''}.
+    </div>
+  {/if}
 
   <div class="tabs" style="border-bottom: 1px solid var(--border);">
     <button type="button" class:active={mode === 'login'} onclick={() => (mode = 'login')}>Sign in</button>

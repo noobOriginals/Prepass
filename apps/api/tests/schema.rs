@@ -139,6 +139,7 @@ async fn migrations_apply_cleanly_and_are_idempotent() {
         "curation_requests",
         "scores",
         "rate_limit_configs",
+        "audit_events",
     ] {
         assert!(tables.contains(&table.to_string()), "missing table {table}");
     }

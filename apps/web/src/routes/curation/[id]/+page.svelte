@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
-  import { api, ApiError, getToken } from '#lib/api';
+  import { api, ApiError, getToken, isSessionRedirectStarted } from '#lib/api';
   import { me } from '#lib/auth';
   import type { AuthorStatement, CurationRequestDetail, CurationDecision } from '#lib/types';
 
@@ -54,7 +54,9 @@
       await me();
       await load();
     } catch {
-      goto('/login');
+      // A 401 already started the /login redirect in the api client — do
+      // not race it with a client-side goto (would drop next/reason).
+      if (!isSessionRedirectStarted()) goto('/login');
     }
   });
 

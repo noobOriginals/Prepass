@@ -25,6 +25,7 @@ use crate::models::{
     StatementStatus, StatementSummary, SubtaskAuthor,
 };
 use crate::pagination::{Page, Pagination};
+use crate::rate_limit;
 use crate::state::AppState;
 use crate::validation;
 
@@ -364,6 +365,11 @@ pub async fn create_statement(
 
     let validated = validation::validate_statement(&payload, state.config.harness_memory_max_mb)?;
     let slug = resolve_slug(&state, &validated).await?;
+
+    // Per-user hourly creation budget (Phase 10), read from
+    // `rate_limit_configs` — checked after validation (invalid payloads cost
+    // the caller nothing) and before any row is created.
+    rate_limit::enforce(&state, caller.id(), rate_limit::KEY_STATEMENT_CREATE).await?;
 
     let reference_solutions =
         serde_json::to_value(&validated.reference_solutions).map_err(ApiError::internal)?;

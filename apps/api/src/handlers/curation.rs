@@ -36,6 +36,7 @@ use crate::models::{
 };
 use crate::pagination::{Page, Pagination};
 use crate::queue;
+use crate::rate_limit;
 use crate::state::AppState;
 
 // ---------------------------------------------------------------- row types
@@ -207,6 +208,12 @@ pub async fn submit_curation_request(
             "a curation request is already pending for this statement".to_string(),
         ));
     }
+
+    // Per-user hourly submission budget (Phase 10) — each submission triggers
+    // a sandbox auto-check, so the budget is tight. Checked after the
+    // business rules (a 409/400 costs the caller nothing) and before the
+    // request row is created.
+    rate_limit::enforce(&state, caller.id(), rate_limit::KEY_CURATION_SUBMIT).await?;
 
     // Capture the prior curation status so a failed enqueue can restore it.
     let previous_status = row.curation_status;

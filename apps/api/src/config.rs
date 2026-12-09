@@ -23,6 +23,10 @@ pub struct Config {
     pub api_host: String,
     pub api_port: u16,
     pub jwt_secret: String,
+    /// Access-token lifetime. Default 86400 (24h) — the old 900s default
+    /// caused silent logins expiring mid-session. Sessions are still
+    /// revocable: `users.auth_version` invalidates all outstanding tokens
+    /// on password change / admin reset (Phase 10).
     pub jwt_access_ttl_secs: i64,
     /// Harness-wide memory ceiling in MB. Per-subtask memory limits must stay
     /// at or below this value (docs/PLAN.md §5).
@@ -43,6 +47,11 @@ pub struct Config {
     /// Deployment environment. `production` turns on the fail-fast safety
     /// guards (weak secrets, dev-default host, etc.).
     pub environment: String,
+    /// Registration throttle: max register attempts per email per window
+    /// (Phase 10 — anti spam-account creation; mirrors the login throttle).
+    pub register_throttle_max: u32,
+    /// Registration throttle window, seconds (default 3600 = 1 hour).
+    pub register_throttle_window_secs: i64,
 }
 
 impl Config {
@@ -64,7 +73,7 @@ impl Config {
         let jwt_access_ttl_secs = env::var("JWT_ACCESS_TTL_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(900);
+            .unwrap_or(86_400);
         let harness_memory_max_mb = env::var("HARNESS_MEMORY_MAX_MB")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -79,6 +88,27 @@ impl Config {
         let environment = env::var("ENVIRONMENT")
             .unwrap_or_else(|_| "development".to_string())
             .to_ascii_lowercase();
+        let register_throttle_max = env::var("REGISTER_THROTTLE_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        // 0 would disable registration entirely and confusingly (every
+        // request 429s). Clamp to 1 — registration keeps working at the
+        // tightest sensible budget — and say so loudly. Chosen over
+        // fail-fast: a throttle knob should degrade, not take the app down.
+        let register_throttle_max = if register_throttle_max == 0 {
+            tracing::warn!(
+                "REGISTER_THROTTLE_MAX=0 would disable registration — clamped to 1 \
+                 (set a positive value, or unset for the default of 5)"
+            );
+            1
+        } else {
+            register_throttle_max
+        };
+        let register_throttle_window_secs = env::var("REGISTER_THROTTLE_WINDOW_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3600);
 
         let config = Self {
             database_url,
@@ -93,6 +123,8 @@ impl Config {
             max_upload_bytes,
             static_dir,
             environment,
+            register_throttle_max,
+            register_throttle_window_secs,
         };
 
         if config.is_production() {
