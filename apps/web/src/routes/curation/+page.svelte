@@ -4,17 +4,31 @@
   import { api, ApiError, getToken, isSessionRedirectStarted } from '#lib/api';
   import { me } from '#lib/auth';
   import type { AuthUser, CurationDecision, CurationRequest, Page } from '#lib/types';
+  import {
+    Alert,
+    Badge,
+    Card,
+    EmptyState,
+    Pagination,
+    Skeleton,
+    Tabs,
+    type TabItem,
+    type Tone
+  } from '#lib/components/ui';
 
-  const FILTERS: { value: CurationDecision | 'all'; label: string }[] = [
-    { value: 'pending', label: 'Pending' },
-    { value: 'approved', label: 'Approved' },
-    { value: 'rejected', label: 'Rejected' },
-    { value: 'all', label: 'All' }
+  const FILTERS: TabItem[] = [
+    { id: 'pending', label: 'Pending' },
+    { id: 'approved', label: 'Approved' },
+    { id: 'rejected', label: 'Rejected' },
+    { id: 'all', label: 'All' }
   ];
 
   let user = $state<AuthUser | null>(null);
   let unauthorized = $state(false);
-  let filter = $state<CurationDecision | 'all'>('pending');
+  // Tabs binds a plain string; `filter` is the narrowed view.
+  let tab = $state('pending');
+  const filter = $derived(tab as CurationDecision | 'all');
+
   let pageData = $state<Page<CurationRequest> | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
@@ -61,8 +75,7 @@
     }
   });
 
-  function setFilter(f: CurationDecision | 'all') {
-    filter = f;
+  function onTabChange(): void {
     pageNum = 1;
     load();
   }
@@ -82,17 +95,21 @@
     if (passed === null) return 'auto-check running';
     return passed ? 'auto-check passed' : 'auto-check failed';
   }
+
+  function decisionTone(decision: CurationDecision): Tone {
+    return decision === 'pending' ? 'info' : decision === 'approved' ? 'success' : 'danger';
+  }
 </script>
 
 <svelte:head><title>Curation review — Prepass</title></svelte:head>
 
 {#if unauthorized}
   <h1>Curation review</h1>
-  <div class="card">
+  <Card>
     <h3>Not authorized</h3>
     <p class="muted">Only curators and admins can review curation requests.</p>
     <p><a href="/statements">Back to browse</a></p>
-  </div>
+  </Card>
 {:else}
   <h1>Curation review</h1>
   <p class="muted">
@@ -100,54 +117,80 @@
     category — the author remains the original uploader. Reject with a note for the author.
   </p>
 
-  <div class="tabs">
-    {#each FILTERS as tab (tab.value)}
-      <button class:active={filter === tab.value} type="button" onclick={() => setFilter(tab.value)}>
-        {tab.label}
-      </button>
-    {/each}
-  </div>
+  <Tabs tabs={FILTERS} bind:value={tab} onchange={onTabChange} ariaLabel="Curation request filters" />
 
   {#if error}
-    <div class="error-box">{error}</div>
+    <Alert tone="danger">{error}</Alert>
   {/if}
 
   {#if loading}
-    <p class="muted">Loading…</p>
-  {:else if !pageData || pageData.items.length === 0}
-    <div class="card">
-      <h3>Nothing here</h3>
-      <p class="muted">No {filter === 'all' ? 'curation' : filter} requests right now.</p>
+    <p class="sr-only" role="status">Loading…</p>
+    <div class="card-list" aria-hidden="true">
+      {#each [0, 1, 2] as i (i)}
+        <div class="skel-card">
+          <Skeleton width="50%" height="18px" />
+          <Skeleton width="80%" height="12px" />
+        </div>
+      {/each}
     </div>
+  {:else if !pageData || pageData.items.length === 0}
+    <EmptyState
+      title="Nothing here"
+      message={`No {filter === 'all' ? 'curation' : filter} requests right now.`}
+    />
   {:else}
-    <div class="cards">
+    <div class="card-list">
       {#each pageData.items as req (req.id)}
-        <a class="card" href={`/curation/${req.id}`} style="display:block; text-decoration:none; color:inherit;">
-          <div style="display:flex; justify-content: space-between; align-items:flex-start; gap: 12px; flex-wrap: wrap;">
-            <div>
-              <h3 style="margin:0;">{req.statement_title}</h3>
-              <p class="muted" style="margin: 6px 0 0; font-size: 0.85rem;">
-                by {req.submitter_handle} · submitted {formatDate(req.created_at)}
-              </p>
+        <a class="card-link" href={`/curation/${req.id}`}>
+          <Card>
+            <div class="req-head">
+              <div>
+                <h3>{req.statement_title}</h3>
+                <p class="muted req-meta">
+                  by {req.submitter_handle} · submitted {formatDate(req.created_at)}
+                </p>
+              </div>
+              <Badge tone={decisionTone(req.decision)}>{req.decision}</Badge>
             </div>
-            <span class="badge {req.decision === 'pending' ? 'pending' : req.decision}">
-              {req.decision}
-            </span>
-          </div>
-          <p class="muted" style="margin: 8px 0 0; font-size: 0.8rem;">
-            {autoCheckLabel(req.reference_solution_passed)}
-            {#if req.reviewer_handle}· reviewed by {req.reviewer_handle}{/if}
-          </p>
+            <p class="muted req-check">
+              {autoCheckLabel(req.reference_solution_passed)}
+              {#if req.reviewer_handle}· reviewed by {req.reviewer_handle}{/if}
+            </p>
+          </Card>
         </a>
       {/each}
     </div>
 
-    {#if totalPages > 1}
-      <div class="pagination">
-        <button class="btn secondary btn-sm" onclick={() => goToPage(pageNum - 1)} disabled={pageNum <= 1}>Previous</button>
-        <span class="muted">Page {pageData.page} of {totalPages}</span>
-        <button class="btn secondary btn-sm" onclick={() => goToPage(pageNum + 1)} disabled={pageNum >= totalPages}>Next</button>
-      </div>
-    {/if}
+    <Pagination bind:page={pageNum} pageCount={totalPages} onchange={goToPage} label="Curation request pages" />
   {/if}
 {/if}
+
+<style>
+  .skel-card {
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-xl);
+    padding: var(--space-4) var(--space-5);
+    display: grid;
+    gap: var(--space-2);
+    justify-items: start;
+  }
+  .req-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+  }
+  .req-head h3 {
+    margin: 0;
+  }
+  .req-meta {
+    margin: 6px 0 0;
+    font-size: 0.85rem;
+  }
+  .req-check {
+    margin: var(--space-2) 0 0;
+    font-size: 0.8rem;
+  }
+</style>

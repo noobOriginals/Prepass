@@ -148,7 +148,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: design tokens in `app.css` (palette, type scale, spacing, shadows, focus-visible, reduced-motion) + dark mode (`[data-theme]`, nav toggle, localStorage + `prefers-color-scheme`, no-flash inline script); UI component library in `src/lib/components/ui/` (Button, Input, Textarea, Select, Card, Badge, Tabs, Table, Modal, Alert, EmptyState, Skeleton, Pagination); markdown renderer + sanitizer as shared infrastructure (`Markdown.svelte` + `#lib/markdown.ts`; marked + DOMPurify; strips scripts/event handlers/`javascript:` URLs; links `rel="noopener noreferrer"`); statement page renders markdown; vitest gate (`make web-test`) wired into `check`/pre-push/CI with sanitization unit tests.
   - Acceptance: `make web-check` + `make web-test` green; dark mode persists without flash; sanitizer tests prove script/event/`javascript:` stripping.
 
-- [ ] **Phase 14 — Route migration & SPA polish**
+- [x] **Phase 14 — Route migration & SPA polish**
   - Goal: every route on the design system; polished first impression.
   - Deliverables: migrate all existing routes (~15) to the component system; mobile nav collapse; responsive tables/forms verified at 375px; a11y pass (labels, focus order, contrast); landing refresh (hero, how-it-works browse→upload→scored, feature grid, CTAs); about page aligned; `+error.svelte` (404/500 with home CTA) rendered for unknown routes via the SPA fallback.
   - Acceptance: all routes migrated; 375px usable; custom 404; gates green.

@@ -4,6 +4,8 @@
   import { goto } from '$app/navigation';
   import { api, ApiError, getToken, isSessionRedirectStarted } from '#lib/api';
   import { me } from '#lib/auth';
+  import Markdown from '#lib/components/Markdown.svelte';
+  import { Alert, Badge, Button, Card, Textarea } from '#lib/components/ui';
   import type { AuthorStatement, CurationRequestDetail, CurationDecision } from '#lib/types';
 
   let id = $derived(page.params.id as string);
@@ -112,168 +114,266 @@
 <svelte:head><title>{stmt?.title ?? 'Curation request'} — Prepass</title></svelte:head>
 
 {#if loading}
-  <p class="muted">Loading…</p>
+  <p class="muted" role="status">Loading…</p>
 {:else if unauthorized}
-  <div class="card">
+  <Card>
     <h1>Not authorized</h1>
     <p class="muted">You can only review curation requests as a curator, admin, or the statement's owner.</p>
     <p><a href="/curation">Back to the review inbox</a></p>
-  </div>
+  </Card>
 {:else if notFound || !detail || !stmt}
-  <div class="card">
+  <Card>
     <h1>Not found</h1>
     <p class="muted">This curation request does not exist.</p>
     <p><a href="/curation">Back to the review inbox</a></p>
-  </div>
+  </Card>
 {:else}
-  <p style="margin: 0 0 4px;"><a href="/curation" class="muted">← Curation review</a></p>
+  <p class="back-link"><a href="/curation" class="muted">← Curation review</a></p>
 
-  <div style="display:flex; align-items:center; gap: 10px; flex-wrap: wrap;">
-    <h1 style="margin:0;">{stmt.title}</h1>
-    <span class="badge {stmt.category}">{stmt.category === 'curated' ? 'Curator-verified' : 'Not curator-verified'}</span>
-    <span class="badge {stmt.curation_status}">{stmt.curation_status}</span>
+  <div class="req-head">
+    <h1>{stmt.title}</h1>
+    <Badge tone={stmt.category === 'curated' ? 'success' : 'warning'}>
+      {stmt.category === 'curated' ? 'Curator-verified' : 'Not curator-verified'}
+    </Badge>
+    <Badge tone={stmt.curation_status === 'approved' ? 'success' : stmt.curation_status === 'pending' ? 'info' : stmt.curation_status === 'rejected' ? 'danger' : 'neutral'}>
+      {stmt.curation_status}
+    </Badge>
   </div>
 
-  <p class="muted" style="margin: 8px 0 16px;">
+  <p class="muted req-meta">
     by {stmt.author_handle} · {stmt.language.toUpperCase()} · {stmt.io_mode} I/O · submitted {formatDate(detail.request.created_at)}
   </p>
 
   {#if stmt.category === 'user_uploaded'}
-    <div class="notice">
+    <Alert tone="warning">
       <strong>User-created content.</strong> Prepass and curators assume no liability for its content,
       scoring or outcomes (docs/PLAN.md §6).
-    </div>
+    </Alert>
   {/if}
 
   {#if error}
-    <div class="error-box">{error}</div>
+    <Alert tone="danger">{error}</Alert>
   {/if}
 
-  <div class="card">
-    <h2>Auto-check</h2>
-    {#if detail.request.reference_solution_passed === null}
-      <p class="muted" style="margin: 0;">
-        <strong>Running…</strong> The reference solution is being executed against all subtasks.
-      </p>
-    {:else if detail.request.reference_solution_passed === true}
-      <div class="ok-box" style="margin: 0;">
-        <strong>Passed.</strong> Every reference solution has passed every subtask (including the example)
-        in the sandbox.
-      </div>
-    {:else}
-      <div class="error-box" style="margin: 0;">
-        <strong>Failed.</strong>
-        {#if detail.request.note}
-          <div style="margin-top: 8px; white-space: pre-wrap; font-size: 0.85rem;">{detail.request.note}</div>
-        {:else}
-          <div style="margin-top: 4px;">The reference solution(s) failed at least one subtask.</div>
-        {/if}
-      </div>
-    {/if}
+  <div class="stack-item">
+    <Card>
+      <h2>Auto-check</h2>
+      {#if detail.request.reference_solution_passed === null}
+        <p class="muted autcheck-note">
+          <strong>Running…</strong> The reference solution is being executed against all subtasks.
+        </p>
+      {:else if detail.request.reference_solution_passed === true}
+        <Alert tone="success">
+          <strong>Passed.</strong> Every reference solution has passed every subtask (including the example)
+          in the sandbox.
+        </Alert>
+      {:else}
+        <Alert tone="danger">
+          <strong>Failed.</strong>
+          {#if detail.request.note}
+            <div class="autcheck-detail">{detail.request.note}</div>
+          {:else}
+            <div class="autcheck-detail-small">The reference solution(s) failed at least one subtask.</div>
+          {/if}
+        </Alert>
+      {/if}
+    </Card>
   </div>
 
-  <div class="card">
-    <h2>Statement text</h2>
-    <div class="pre">{stmt.statement_md}</div>
+  <div class="stack-item">
+    <Card>
+      <h2>Statement text</h2>
+      <Markdown source={stmt.statement_md} />
+    </Card>
   </div>
 
   {#if example}
-    <div class="card">
-      <h2>Example subtask <span class="muted" style="font-weight: 400; font-size: 0.8rem;">(visible to everyone)</span></h2>
-      <div class="example-input-label">Input</div>
-      <div class="pre">{example.input_text ?? '(file-based input)'}</div>
-      <div class="example-input-label">Expected output</div>
-      <div class="pre">{example.expected_output ?? '(file-based output)'}</div>
-      <ul style="padding-left: 18px; margin: 12px 0 0; font-size: 0.9rem;">
-        <li>Time target: {example.time_target_ms} ms · limit: {example.time_limit_ms} ms</li>
-        <li>Memory limit: {example.memory_limit_mb} MB</li>
-        <li>Comparison: {comparisonLabel(example.comparison)}{example.tolerance !== null ? ` (±${example.tolerance})` : ''}</li>
-      </ul>
+    <div class="stack-item">
+      <Card>
+        <h2>Example subtask <span class="muted example-visible">(visible to everyone)</span></h2>
+        <div class="example-input-label">Input</div>
+        <div class="pre">{example.input_text ?? '(file-based input)'}</div>
+        <div class="example-input-label">Expected output</div>
+        <div class="pre">{example.expected_output ?? '(file-based output)'}</div>
+        <ul class="example-reqs">
+          <li>Time target: {example.time_target_ms} ms · limit: {example.time_limit_ms} ms</li>
+          <li>Memory limit: {example.memory_limit_mb} MB</li>
+          <li>Comparison: {comparisonLabel(example.comparison)}{example.tolerance !== null ? ` (±${example.tolerance})` : ''}</li>
+        </ul>
+      </Card>
     </div>
   {/if}
 
-  <div class="card">
-    <h2>Hidden subtasks</h2>
-    <p class="muted" style="margin: 0 0 12px; font-size: 0.85rem;">
-      Hidden from users in browse/results — shown here because you are reviewing them.
-    </p>
-    {#each hidden as sub (sub.position)}
-      <div class="hidden-subtask">
-        <div style="display:flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
-          <strong>Subtask #{sub.position}</strong>
-          <span class="muted" style="font-size: 0.8rem;">
-            {comparisonLabel(sub.comparison)}{sub.tolerance !== null ? ` (±${sub.tolerance})` : ''} · {sub.time_target_ms}ms → {sub.time_limit_ms}ms · {sub.memory_limit_mb} MB
-          </span>
+  <div class="stack-item">
+    <Card>
+      <h2>Hidden subtasks</h2>
+      <p class="muted hidden-note">
+        Hidden from users in browse/results — shown here because you are reviewing them.
+      </p>
+      {#each hidden as sub (sub.position)}
+        <div class="hidden-sub">
+          <div class="hidden-head">
+            <strong>Subtask #{sub.position}</strong>
+            <span class="muted hidden-spec">
+              {comparisonLabel(sub.comparison)}{sub.tolerance !== null ? ` (±${sub.tolerance})` : ''} · {sub.time_target_ms}ms → {sub.time_limit_ms}ms · {sub.memory_limit_mb} MB
+            </span>
+          </div>
+          <div class="example-input-label">Input</div>
+          <div class="pre small">{sub.input_text ?? (sub.input_files ? sub.input_files.map((f) => f.path).join(', ') : '(none)')}</div>
+          <div class="example-input-label">Expected output</div>
+          <div class="pre small">{sub.expected_output ?? (sub.expected_files ? sub.expected_files.map((f) => f.path).join(', ') : '(none)')}</div>
+          {#if sub.evaluator_source}
+            <div class="example-input-label">Custom evaluator (source)</div>
+            <div class="pre small">{sub.evaluator_source}</div>
+          {/if}
         </div>
-        <div class="example-input-label">Input</div>
-        <div class="pre small">{sub.input_text ?? (sub.input_files ? sub.input_files.map((f) => f.path).join(', ') : '(none)')}</div>
-        <div class="example-input-label">Expected output</div>
-        <div class="pre small">{sub.expected_output ?? (sub.expected_files ? sub.expected_files.map((f) => f.path).join(', ') : '(none)')}</div>
-        {#if sub.evaluator_source}
-          <div class="example-input-label">Custom evaluator (source)</div>
-          <div class="pre small">{sub.evaluator_source}</div>
+      {/each}
+    </Card>
+  </div>
+
+  <div class="stack-item">
+    <Card>
+      <h2>Reference solutions</h2>
+      {#if !showReference}
+        <p class="muted reference-note">
+          Reference solutions reveal the expected approach. Visible to the reviewer only, behind an explicit prompt.
+        </p>
+        <Button variant="secondary" size="sm" onclick={confirmRevealReference}>
+          Show reference solutions
+        </Button>
+      {:else}
+        {#if stmt.reference_solutions.length > 0}
+          {#each stmt.reference_solutions as sol (sol.source)}
+            <div class="example-input-label">{sol.language.toUpperCase()} reference solution</div>
+            <div class="pre small">{sol.source}</div>
+          {/each}
+        {:else}
+          <p class="muted">No reference solutions provided.</p>
         {/if}
-      </div>
-    {/each}
+        <div class="hide-actions">
+          <Button variant="ghost" size="sm" onclick={() => (showReference = false)}>
+            Hide
+          </Button>
+        </div>
+      {/if}
+    </Card>
   </div>
 
-  <div class="card">
-    <h2>Reference solutions</h2>
-    {#if !showReference}
-      <p class="muted" style="margin: 0 0 12px;">
-        Reference solutions reveal the expected approach. Visible to the reviewer only, behind an explicit prompt.
-      </p>
-      <button
-        class="btn secondary btn-sm"
-        type="button"
-        onclick={confirmRevealReference}
-      >
-        Show reference solutions
-      </button>
-    {:else}
-      {#if stmt.reference_solutions.length > 0}
-        {#each stmt.reference_solutions as sol (sol.source)}
-          <div class="example-input-label">{sol.language.toUpperCase()} reference solution</div>
-          <div class="pre small">{sol.source}</div>
-        {/each}
+  <div class="stack-item">
+    <Card>
+      <h2>Decision</h2>
+      {#if request?.decision === 'pending'}
+        <Textarea
+          bind:value={note}
+          label="Note to the author"
+          rows={3}
+          placeholder="Optional note to the author…"
+        />
+        {#if formError}
+          <Alert tone="danger">{formError}</Alert>
+        {/if}
+        <p class="muted decision-help">
+          Rejection requires a note — it is the feedback the author sees. Approval is blocked until the auto-check passes.
+        </p>
+        <div class="decision-actions">
+          <Button disabled={busy || detail.request.reference_solution_passed !== true} onclick={() => decide('approve')}>
+            Approve — promote to Curated
+          </Button>
+          <Button variant="danger" disabled={busy} onclick={() => decide('reject')}>
+            Reject
+          </Button>
+        </div>
       {:else}
-        <p class="muted" style="margin: 0;">No reference solutions provided.</p>
+        <Alert tone={request?.decision === 'approved' ? 'success' : 'danger'}>
+          <strong>{request?.decision === 'approved' ? 'Approved' : 'Rejected'}</strong>
+          {#if detail.request.decided_at}· {formatDateTime(detail.request.decided_at)}{/if}
+          {#if detail.request.reviewer_handle}· by {detail.request.reviewer_handle}{/if}
+        </Alert>
+        {#if detail.request.note}
+          <Alert tone="warning">{detail.request.note}</Alert>
+        {:else}
+          <p class="muted">No note recorded.</p>
+        {/if}
       {/if}
-      <button class="btn ghost btn-sm" type="button" style="margin-top: 12px;" onclick={() => (showReference = false)}>
-        Hide
-      </button>
-    {/if}
-  </div>
-
-  <div class="card">
-    <h2>Decision</h2>
-    {#if request?.decision === 'pending'}
-      <textarea rows="3" placeholder="Optional note to the author…" bind:value={note}></textarea>
-      {#if formError}
-        <div class="error-box" style="margin-top: 12px;">{formError}</div>
-      {/if}
-      <p class="muted" style="margin: 12px 0 8px; font-size: 0.8rem;">
-        Rejection requires a note — it is the feedback the author sees. Approval is blocked until the auto-check passes.
-      </p>
-      <div style="display:flex; gap: 8px; flex-wrap: wrap;">
-        <button class="btn" type="button" disabled={busy || detail.request.reference_solution_passed !== true} onclick={() => decide('approve')}>
-          Approve — promote to Curated
-        </button>
-        <button class="btn danger" type="button" disabled={busy} onclick={() => decide('reject')}>
-          Reject
-        </button>
-      </div>
-    {:else}
-      <div class="ok-box" style="margin-bottom: 12px;">
-        <strong>{request?.decision === 'approved' ? 'Approved' : 'Rejected'}</strong>
-        {#if detail.request.decided_at}· {formatDateTime(detail.request.decided_at)}{/if}
-        {#if detail.request.reviewer_handle}· by {detail.request.reviewer_handle}{/if}
-      </div>
-      {#if detail.request.note}
-        <div class="notice">{detail.request.note}</div>
-      {:else}
-        <p class="muted" style="margin: 0;">No note recorded.</p>
-      {/if}
-    {/if}
+    </Card>
   </div>
 {/if}
+
+<style>
+  .back-link {
+    margin: 0 0 4px;
+  }
+  .req-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .req-head h1 {
+    margin: 0;
+  }
+  .req-meta {
+    margin: var(--space-2) 0 var(--space-4);
+  }
+  .stack-item {
+    margin-top: var(--space-3);
+  }
+  .autcheck-note {
+    margin: 0;
+  }
+  .autcheck-detail {
+    margin-top: var(--space-2);
+    white-space: pre-wrap;
+    font-size: 0.85rem;
+  }
+  .autcheck-detail-small {
+    margin-top: 4px;
+  }
+  .example-visible {
+    font-weight: 400;
+    font-size: 0.8rem;
+  }
+  .example-reqs {
+    padding-left: 18px;
+    margin: var(--space-3) 0 0;
+    font-size: 0.9rem;
+  }
+  .hidden-note {
+    margin: 0 0 var(--space-3);
+    font-size: 0.85rem;
+  }
+  .hidden-sub {
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    padding: var(--space-3);
+    margin: 0 0 var(--space-3);
+    background: var(--color-surface-sunken);
+  }
+  .hidden-sub:last-child {
+    margin-bottom: 0;
+  }
+  .hidden-head {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+  }
+  .hidden-spec {
+    font-size: 0.8rem;
+  }
+  .reference-note {
+    margin: 0 0 var(--space-3);
+  }
+  .hide-actions {
+    margin-top: var(--space-3);
+  }
+  .decision-help {
+    margin: var(--space-3) 0 var(--space-2);
+    font-size: 0.8rem;
+  }
+  .decision-actions {
+    display: flex;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+  }
+</style>

@@ -1,21 +1,28 @@
 /* ============================================================================
-   Prepass design system — global stylesheet (Phase 13).
+   Prepass design system — global stylesheet (Phase 13; Phase 14 route
+   migration + a11y pass).
 
    Structure:
      1. Design tokens  — :root shared tokens + [data-theme] palette pairs.
      2. Base elements  — body, links, headings, focus-visible, reduced motion.
-     3. Layout + nav   — .container, .site-nav, theme toggle.
-     4. Legacy component classes — .btn/.badge/.card/... still consumed by the
-        routes. They are token-driven (dark-mode safe) but slated for migration
-        onto the src/lib/components/ui/ library in Phase 14.
-     5. Markdown content — .markdown (rendered by lib/components/Markdown.svelte;
+     3. Layout + nav   — .container, .site-nav (mobile collapse), skip link,
+                         theme toggle.
+     4. Content surfaces & form grids — .pre (input/output display), 
+        .example-input-label, .row/.grid-2 (responsive).
+     5. Layout utilities — .sr-only, .card-list, .card-link, .table-scroll,
+        .btn-block, .spoiler-note (Phase 14).
+     6. Markdown content — .markdown (rendered by lib/components/Markdown.svelte;
         global on purpose: {@html} content carries no Svelte scope classes).
 
+   Phase 14: the legacy component classes (.btn/.badge/.card/.tabs/.notice/
+   .error-box/.ok-box/.results-table/.modal-backdrop/... ) are GONE — every
+   route now renders the src/lib/components/ui/ kit, and the classes above are
+   the only global surface left (verified by grep before deletion).
+
    Tokens are the only source of color/size values below — no hardcoded palette
-   values outside the token blocks, so both themes stay correct without route
-   migration. The [data-theme] attribute is set on <html> before first paint by
-   the no-flash inline script in src/app.html (mirrored at runtime by
-   lib/theme.ts).
+   values outside the token blocks, so both themes stay correct. The
+   [data-theme] attribute is set on <html> before first paint by the no-flash
+   inline script in src/app.html (mirrored at runtime by lib/theme.ts).
    ============================================================================ */
 
 /* --- 1. Design tokens ------------------------------------------------------ */
@@ -85,8 +92,13 @@
   --color-surface-sunken: #fbfcf9;
   --color-text: #1f2421;
   --color-text-muted: #646c67;
-  --color-border: #e5e2da;
-  --color-border-strong: #d8d4cb;
+  /* Phase 14 a11y pass: --color-border darkened to #98938a so it meets the
+     WCAG 1.4.11 3:1 non-text-contrast threshold against --color-surface
+     (was #e5e2da, ~1.3:1 — contrast-check.py flagged it; Phase 13 deferred
+     the decision here). --color-border-strong (#7c786f, ~4.4:1) is the
+     stronger boundary used by form controls (Input/Select/Textarea). */
+  --color-border: #98938a;
+  --color-border-strong: #7c786f;
   --color-subtle-bg: #eeece6;
 
   --color-accent: #1e6b4f;
@@ -138,8 +150,10 @@
   --color-surface-sunken: #1a1d21;
   --color-text: #e7e9e4;
   --color-text-muted: #9ba39d;
-  --color-border: #30343a;
-  --color-border-strong: #3d434b;
+  /* Phase 14 a11y pass: 3:1 vs --color-surface (was #30343a, ~1.3:1).
+     --color-border-strong (#7e858e, ~4.3:1) — form-control boundaries. */
+  --color-border: #68707a;
+  --color-border-strong: #7e858e;
   --color-subtle-bg: #262a30;
 
   --color-accent: #5fc79a;
@@ -212,7 +226,8 @@ a { color: var(--color-accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 
 h1 { font-size: var(--text-2xl); margin: 0 0 var(--space-2); }
-h2 { font-size: var(--text-lg); margin: 0 0 var(--space-3); }
+h2 { font-size: var(--text-xl); margin: 26px 0 10px; }
+h2:first-of-type { margin-top: 14px; }
 h3 { font-size: var(--text-base); margin: 0 0 var(--space-2); }
 
 /* Focus-visible ring — tokens, not browser defaults, so both themes show it. */
@@ -254,6 +269,85 @@ h3 { font-size: var(--text-base); margin: 0 0 var(--space-2); }
 .site-nav .spacer { flex: 1; }
 .site-nav .handle { color: var(--color-text-muted); font-size: var(--text-sm); }
 
+/* Nav clusters (Phase 14). Desktop: .nav-menu is display:contents so its
+   children (links / spacer / actions) are direct flex items of the bar,
+   exactly like the pre-migration flat markup. Below 768px the menu
+   collapses behind the hamburger (see the media query at the end of this
+   section). */
+.nav-menu { display: contents; }
+.nav-links {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+}
+.nav-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.nav-burger {
+  display: none; /* shown only in the mobile media query */
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: color var(--transition-fast) var(--transition-ease),
+              border-color var(--transition-fast) var(--transition-ease),
+              background-color var(--transition-fast) var(--transition-ease);
+}
+.nav-burger:hover {
+  color: var(--color-text);
+  border-color: var(--color-border-strong);
+  background: var(--color-accent-soft);
+}
+.nav-burger svg { width: 18px; height: 18px; display: block; }
+
+/* Skip-to-content link (a11y, Phase 14) — visually hidden until focused. */
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: var(--space-3);
+  z-index: calc(var(--z-nav) + 1);
+  background: var(--color-surface);
+  color: var(--color-accent);
+  border: 1px solid var(--color-accent);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-4);
+  font-weight: 600;
+  font-size: var(--text-sm);
+}
+.skip-link:focus { top: var(--space-3); text-decoration: none; }
+
+@media (max-width: 767px) {
+  .nav-burger { display: inline-flex; margin-left: auto; }
+  .nav-menu { display: none; }
+  .nav-menu.open {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    flex-basis: 100%;
+    /* Full-bleed panel: cancel the bar's horizontal padding, add our own. */
+    margin: var(--space-1) calc(-1 * var(--space-5)) 0;
+    padding: var(--space-3) var(--space-5);
+    border-top: 1px solid var(--color-border);
+  }
+  .nav-menu.open .nav-links {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-1);
+  }
+  .nav-menu.open .nav-link { padding: var(--space-2) 0; }
+  .nav-menu.open .spacer { display: none; }
+}
+
 /* Dark-mode toggle (sun/moon) — Phase 13. */
 .theme-toggle {
   display: inline-flex;
@@ -278,57 +372,9 @@ h3 { font-size: var(--text-base); margin: 0 0 var(--space-2); }
 }
 .theme-toggle svg { width: 16px; height: 16px; display: block; }
 
-/* --- 4. Legacy component classes (token-driven; Phase 14 migrates routes
-       onto src/lib/components/ui/) ------------------------------------------ */
-
-.btn {
-  display: inline-block;
-  padding: var(--space-2) var(--space-4);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-accent);
-  background: var(--color-accent);
-  color: var(--color-accent-contrast);
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color var(--transition-fast) var(--transition-ease),
-              border-color var(--transition-fast) var(--transition-ease),
-              color var(--transition-fast) var(--transition-ease);
-}
-.btn:hover { background: var(--color-accent-hover); border-color: var(--color-accent-hover); text-decoration: none; }
-.btn.secondary { background: transparent; color: var(--color-accent); }
-.btn.secondary:hover { background: var(--color-accent-soft); }
-.btn.danger { background: var(--color-danger); border-color: var(--color-danger); color: var(--color-danger-contrast); }
-.btn.danger:hover { background: var(--color-danger-hover); border-color: var(--color-danger-hover); }
-.btn.ghost { background: transparent; color: var(--color-text-muted); border-color: var(--color-border); }
-.btn.ghost:hover { color: var(--color-text); border-color: var(--color-border-strong); background: transparent; }
-.btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-sm { padding: var(--space-1) var(--space-3); font-size: var(--text-xs); }
-
-.badge {
-  display: inline-block;
-  padding: 2px var(--space-2);
-  border-radius: var(--radius-full);
-  font-size: var(--text-2xs);
-  font-weight: 700;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
-}
-.badge.curated { background: var(--color-success-bg); color: var(--color-success-text); }
-.badge.user_uploaded { background: var(--color-warning-bg); color: var(--color-warning-text); }
-.badge.status { background: var(--color-subtle-bg); color: var(--color-text-muted); }
-.badge.status.published { background: var(--color-success-bg); color: var(--color-success-text); }
-.badge.pending { background: var(--color-info-bg); color: var(--color-info-text); }
-.badge.rejected { background: var(--color-danger-bg); color: var(--color-danger-text); }
-.badge.approved { background: var(--color-success-bg); color: var(--color-success-text); }
-
-.card {
-  background: var(--color-surface);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-xl);
-  padding: var(--space-4) var(--space-5);
-}
-.card + .card { margin-top: var(--space-3); }
+/* --- 4. Content surfaces & form grids ---------------------------------------
+   .pre stays the input/output display surface (statement examples, reference
+   solutions, hidden subtasks). Component classes live in the UI kit now. */
 
 .pre {
   background: var(--color-code-bg);
@@ -344,112 +390,84 @@ h3 { font-size: var(--text-base); margin: 0 0 var(--space-2); }
 }
 .pre.small { font-size: var(--text-2xs); max-height: 240px; overflow-y: auto; }
 
-form label { display: block; font-weight: 600; font-size: var(--text-sm); margin: var(--space-3) 0 var(--space-1); }
-form input[type=text], form input[type=email], form input[type=password],
-form input[type=number], form select, form textarea {
-  width: 100%;
-  padding: var(--space-2);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  font: inherit;
-  background: var(--color-surface);
-  color: var(--color-text);
-}
-form textarea { min-height: 90px; resize: vertical; font-family: var(--font-mono); font-size: var(--text-xs); }
-form input[type=checkbox] { width: auto; margin-right: var(--space-1); vertical-align: middle; }
+.example-input-label { font-size: var(--text-2xs); letter-spacing: 0.05em; text-transform: uppercase; color: var(--color-text-muted); margin: var(--space-3) 0 var(--space-1); font-weight: 700; }
+
+
 .row { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); }
 .row.three { grid-template-columns: 1fr 1fr 1fr; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); }
 
-.tabs { display: flex; gap: var(--space-2); margin: var(--space-3) 0; border-bottom: 1px solid var(--color-border); }
-.tabs button {
-  background: transparent; border: none; border-bottom: 3px solid transparent;
-  padding: 10px var(--space-4); font: inherit; font-weight: 600; color: var(--color-text-muted); cursor: pointer;
+/* Phase 14 responsive: form grids collapse to a single column on phones
+   (375px target — two columns of number inputs/labels do not fit). */
+@media (max-width: 767px) {
+  .row,
+  .row.three,
+  .grid-2 { grid-template-columns: 1fr; }
 }
-.tabs button.active { color: var(--color-accent); border-bottom-color: var(--color-accent); }
 
-.notice {
-  border: 1px solid var(--color-warning-border);
-  background: var(--color-warning-bg);
-  color: var(--color-warning-text);
+/* --- 5. Layout utilities (Phase 14) -----------------------------------------
+   Small global helpers the migrated routes share. Token-driven; no legacy
+   component classes here — components live in src/lib/components/ui/. */
+
+/* Visually hidden but exposed to screen readers (loading announcements,
+   decorative separators). */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Vertical list of Cards (browse / curation / author lists). Replaces the
+   undefined `.cards` wrapper the pre-migration pages used. */
+.card-list {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-3);
+}
+
+/* Whole-Card link (browse/curation list items): block anchor that inherits
+   text styling; the global :focus-visible ring still applies. */
+.card-link {
+  display: block;
+  color: inherit;
+  text-decoration: none;
+}
+.card-link:hover { text-decoration: none; }
+
+/* Horizontal-scroll wrapper for wide tables at narrow viewports — the table
+   scrolls inside, the page never does. */
+.table-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Full-width form button. */
+.btn-block { width: 100%; }
+
+/* Spoiler-gated reveal banner (reference solutions) — same shape as the UI
+   kit's Alert, but with the dedicated spoiler token pair. */
+.spoiler-note {
+  border: 1px solid var(--color-spoiler-border);
+  background: var(--color-spoiler-bg);
+  color: var(--color-spoiler-text);
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-lg);
   font-size: var(--text-sm);
   margin: var(--space-3) 0;
 }
-.notice.info { border-color: var(--color-info-border); background: var(--color-info-bg); color: var(--color-info-text); }
-.notice.spoiler { border-color: var(--color-spoiler-border); background: var(--color-spoiler-bg); color: var(--color-spoiler-text); }
-.error-box {
-  border: 1px solid var(--color-danger-border);
-  background: var(--color-danger-bg);
-  color: var(--color-danger-text);
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-lg);
-  font-size: var(--text-sm);
-  margin: var(--space-3) 0;
-}
-.ok-box {
-  border: 1px solid var(--color-success-border);
-  background: var(--color-success-bg);
-  color: var(--color-success-text);
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-lg);
-  font-size: var(--text-sm);
-  margin: var(--space-3) 0;
-}
-.example-input-label { font-size: var(--text-2xs); letter-spacing: 0.05em; text-transform: uppercase; color: var(--color-text-muted); margin: var(--space-3) 0 var(--space-1); font-weight: 700; }
 
-.subtask-card { border: 1px solid var(--color-border); border-radius: var(--radius-xl); padding: var(--space-3) var(--space-4); margin-top: var(--space-3); background: var(--color-surface); }
-.subtask-card.example { border-color: var(--color-accent); }
-.subtask-card.hidden-subtask { border-color: var(--color-border-strong); }
-.subtask-card .sub-head { display: flex; justify-content: space-between; align-items: center; gap: var(--space-2); }
-.subtasks-note { font-size: var(--text-xs); color: var(--color-text-muted); margin-top: var(--space-5); }
 
-.pagination { display: flex; gap: var(--space-2); align-items: center; justify-content: center; margin-top: var(--space-4); }
 
-/* Submission results */
-.verdict-correct { background: var(--color-success-bg); color: var(--color-success-text); }
-.verdict-wrong_answer, .verdict-compile_error, .verdict-crash, .verdict-runtime_error { background: var(--color-danger-bg); color: var(--color-danger-text); }
-.verdict-time_limit_exceeded, .verdict-memory_limit_exceeded { background: var(--color-warning-bg); color: var(--color-warning-text); }
 
-.results-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
-.results-table th, .results-table td { text-align: left; padding: var(--space-2); border-bottom: 1px solid var(--color-border); }
-.results-table th { font-size: var(--text-2xs); letter-spacing: 0.05em; text-transform: uppercase; color: var(--color-text-muted); }
-.results-table tr:last-child td { border-bottom: none; }
-.score-big { font-size: var(--text-3xl); font-weight: 700; line-height: 1; color: var(--color-accent); }
 
-.hidden-subtask {
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
-  padding: var(--space-3);
-  margin: 0 0 var(--space-3);
-  background: var(--color-surface-sunken);
-}
-.hidden-subtask:last-child { margin-bottom: 0; }
 
-/* Admin area (Phase 7) */
-.admin-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--space-3); }
-.admin-grid .card { margin: 0; }
-.admin-grid .big-number { font-size: var(--text-2xl); font-weight: 700; margin: var(--space-1) 0 2px; }
-.notice-box { background: var(--color-success-bg); border: 1px solid var(--color-success-border); color: var(--color-success-text); border-radius: var(--radius-xl); padding: var(--space-2) var(--space-3); margin: var(--space-3) 0; }
-h2 { font-size: var(--text-xl); margin: 26px 0 10px; }
-h2:first-of-type { margin-top: 14px; }
-
-/* Modal (Phase 10 — admin password reset; the Modal component in
-   src/lib/components/ui/ supersedes this in Phase 14) */
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: var(--color-backdrop);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--space-5);
-  z-index: var(--z-modal);
-}
-.modal-card { margin: 0; width: 100%; box-shadow: var(--shadow-lg); }
-
-/* --- 5. Markdown content (Markdown.svelte) ----------------------------------
+/* --- 6. Markdown content (Markdown.svelte) ----------------------------------
    Global on purpose: {@html} inserts sanitized HTML without Svelte scope
    classes. Consumes the same tokens as everything else. */
 

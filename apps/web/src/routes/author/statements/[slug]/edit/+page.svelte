@@ -6,6 +6,7 @@
   import { getToken } from '#lib/auth';
   import StatementForm from '#lib/components/StatementForm.svelte';
   import CurationPanel from '#lib/components/CurationPanel.svelte';
+  import { Alert, Badge, Button } from '#lib/components/ui';
   import type { AuthorStatement } from '#lib/types';
 
   let slug = $derived(page.params.slug as string);
@@ -63,34 +64,71 @@
 <svelte:head><title>Edit {stmt?.title ?? 'statement'} — Prepass</title></svelte:head>
 
 {#if loading}
-  <p class="muted">Loading…</p>
+  <p class="muted" role="status">Loading…</p>
 {:else if error && !stmt}
-  <div class="error-box">{error}</div>
-  <a class="btn secondary" href="/author/statements">← My statements</a>
+  <Alert tone="danger">{error}</Alert>
+  <div class="back-row">
+    <Button variant="secondary" href="/author/statements">← My statements</Button>
+  </div>
 {:else if stmt}
-  <div style="display:flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
+  <div class="edit-head">
     <div>
-      <h1 style="margin-bottom: 2px;">{stmt.title}</h1>
-      <p style="margin: 0; display:flex; gap: 8px; align-items: center; flex-wrap: wrap;">
-        <span class="badge status {stmt.status}">{stmt.status}</span>
-        <span class="badge {stmt.category}">{stmt.category === 'curated' ? 'Curator-verified' : 'Not curator-verified'}</span>
+      <h1 class="edit-title">{stmt.title}</h1>
+      <p class="edit-badges">
+        <Badge tone={stmt.status === 'published' ? 'success' : 'neutral'}>{stmt.status}</Badge>
+        <Badge tone={stmt.category === 'curated' ? 'success' : 'warning'}>
+          {stmt.category === 'curated' ? 'Curator-verified' : 'Not curator-verified'}
+        </Badge>
       </p>
     </div>
     {#if stmt.status === 'draft'}
-      <div style="display:flex; gap: 8px;">
-        <button class="btn" type="button" disabled={busy} onclick={publish}>Publish</button>
-        <button class="btn danger" type="button" disabled={busy} onclick={remove}>Delete</button>
+      <div class="edit-actions">
+        <Button disabled={busy} onclick={publish}>Publish</Button>
+        <Button variant="danger" disabled={busy} onclick={remove}>Delete</Button>
       </div>
     {:else}
-      <a class="btn secondary" href={`/statements/${stmt.slug}`}>View published</a>
+      <Button variant="secondary" href={`/statements/${stmt.slug}`}>View published</Button>
     {/if}
   </div>
 
   {#if error}
-    <div class="error-box">{error}</div>
+    <Alert tone="danger">{error}</Alert>
   {/if}
 
-  <CurationPanel statement={stmt} />
-
-  <StatementForm mode="edit" statement={stmt} />
+  <div class="edit-stack">
+    <CurationPanel statement={stmt} />
+    <StatementForm mode="edit" statement={stmt} />
+  </div>
 {/if}
+
+<style>
+  .back-row {
+    margin-top: var(--space-3);
+  }
+  .edit-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+  }
+  .edit-title {
+    margin-bottom: 2px;
+  }
+  .edit-badges {
+    margin: 0;
+    display: flex;
+    gap: var(--space-2);
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .edit-actions {
+    display: flex;
+    gap: var(--space-2);
+  }
+  .edit-stack {
+    display: grid;
+    gap: var(--space-3);
+    margin-top: var(--space-3);
+  }
+</style>

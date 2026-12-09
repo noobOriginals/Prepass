@@ -5,6 +5,7 @@
   // Extra attributes (aria-*, title, data-*) pass through via rest props.
   // `disabled` applies to the button form only — anchors ignore it.
   import type { Snippet } from 'svelte';
+  import type { HTMLAttributes } from 'svelte/elements';
   import { cn } from './cn';
   import type { ButtonSize, ButtonVariant } from './types';
 
@@ -27,7 +28,11 @@
     onclick?: (event: MouseEvent) => void;
     class?: string;
     children?: Snippet;
-  } = $props();
+    // Phase 14: type the pass-through attributes (aria-*, title, data-*, ...)
+    // so callers stay type-checked — the runtime spread already supported
+    // them, the prop type did not. EventTarget (not a concrete element)
+    // because the component renders <a> OR <button> depending on `href`.
+  } & HTMLAttributes<EventTarget> = $props();
 
   const classes = $derived(
     cn('pp-button', `pp-button--${variant}`, size === 'sm' && 'pp-button--sm', className)

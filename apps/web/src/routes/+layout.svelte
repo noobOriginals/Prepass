@@ -5,6 +5,7 @@
   import type { AuthUser } from '#lib/types';
   import { getToken, me, signOut } from '#lib/auth';
   import ThemeToggle from '#lib/components/ThemeToggle.svelte';
+  import { Button } from '#lib/components/ui';
 
   let { children } = $props();
 
@@ -13,6 +14,34 @@
 
   const isAuthed = $derived(!!user);
   const active = (path: string) => page.url.pathname.startsWith(path);
+
+  // Mobile nav (Phase 14): the link/auth cluster collapses behind a
+  // hamburger below 768px (CSS in app.css). Disclosure pattern — opening
+  // does NOT steal focus; Escape closes and returns focus to the toggle;
+  // navigating (or clicking any link) closes the menu.
+  let menuOpen = $state(false);
+  let burgerEl = $state<HTMLButtonElement | null>(null);
+
+  function closeMenu(): void {
+    menuOpen = false;
+  }
+
+  function onToggleMenu(): void {
+    menuOpen = !menuOpen;
+  }
+
+  // Escape closes the collapsed menu and restores focus to the toggle.
+  $effect(() => {
+    if (!menuOpen) return;
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        menuOpen = false;
+        burgerEl?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
 
   async function fetchUser() {
     loading = true;
@@ -29,46 +58,119 @@
   }
 
   // Refresh the user on mount and after every navigation, so logging in
-  // through /login immediately reflects in the nav.
+  // through /login immediately reflects in the nav. Navigation also closes
+  // the mobile menu (same-page link clicks are handled by the link's own
+  // onclick, since afterNavigate does not fire without a navigation).
   afterNavigate(() => {
+    menuOpen = false;
     fetchUser();
   });
 
   function logout() {
     signOut();
     user = null;
+    menuOpen = false;
   }
 </script>
 
+<a class="skip-link" href="#main">Skip to content</a>
+
 <div class="site-nav">
   <div class="site-nav-inner">
-    <a class="brand" href="/">Pre<span>pass</span></a>
-    <a class="nav-link" class:active={active('/statements') && !active('/statements/new')} href="/statements">Browse</a>
-    {#if isAuthed}
-      <a class="nav-link" class:active={active('/author')} href="/author/statements">My statements</a>
-      <a class="nav-link" class:active={active('/submissions')} href="/submissions">Submissions</a>
-      {#if user && (user.role === 'curator' || user.role === 'admin')}
-        <a class="nav-link" class:active={active('/curation')} href="/curation">Review</a>
+    <a class="brand" href="/" aria-label="Prepass home">Pre<span>pass</span></a>
+
+    <button
+      type="button"
+      class="nav-burger"
+      bind:this={burgerEl}
+      aria-expanded={menuOpen}
+      aria-controls="primary-nav"
+      aria-label="Menu"
+      onclick={onToggleMenu}
+    >
+      {#if menuOpen}
+        <!-- X: menu is open, click closes. -->
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M6 6l12 12M18 6L6 18" />
+        </svg>
+      {:else}
+        <!-- Hamburger: menu is closed, click opens. -->
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 7h16M4 12h16M4 17h16" />
+        </svg>
       {/if}
-      {#if user && (user.role === 'moderator' || user.role === 'admin')}
-        <a class="nav-link" class:active={active('/admin')} href="/admin">Admin</a>
-      {/if}
-      <a class="nav-link" class:active={active('/statements/new')} href="/statements/new">New statement</a>
-      <span class="spacer"></span>
-      <ThemeToggle />
-      <span class="handle">{user!.handle}</span>
-      <button class="btn secondary btn-sm" onclick={logout}>Sign out</button>
-    {:else}
-      <span class="spacer"></span>
-      <ThemeToggle />
-      {#if !loading}
-        <a class="btn secondary btn-sm" href="/login">Sign in</a>
-        <a class="btn btn-sm" href="/login?mode=register">Create account</a>
-      {/if}
-    {/if}
+    </button>
+
+    <div class="nav-menu" id="primary-nav" class:open={menuOpen}>
+      <nav class="nav-links" aria-label="Primary">
+        <a
+          class="nav-link"
+          class:active={active('/statements') && !active('/statements/new')}
+          aria-current={active('/statements') && !active('/statements/new') ? 'page' : undefined}
+          href="/statements"
+          onclick={closeMenu}
+        >Browse</a>
+        {#if isAuthed}
+          <a
+            class="nav-link"
+            class:active={active('/author')}
+            aria-current={active('/author') ? 'page' : undefined}
+            href="/author/statements"
+            onclick={closeMenu}
+          >My statements</a>
+          <a
+            class="nav-link"
+            class:active={active('/submissions')}
+            aria-current={active('/submissions') ? 'page' : undefined}
+            href="/submissions"
+            onclick={closeMenu}
+          >Submissions</a>
+          {#if user && (user.role === 'curator' || user.role === 'admin')}
+            <a
+              class="nav-link"
+              class:active={active('/curation')}
+              aria-current={active('/curation') ? 'page' : undefined}
+              href="/curation"
+              onclick={closeMenu}
+            >Review</a>
+          {/if}
+          {#if user && (user.role === 'moderator' || user.role === 'admin')}
+            <a
+              class="nav-link"
+              class:active={active('/admin')}
+              aria-current={active('/admin') ? 'page' : undefined}
+              href="/admin"
+              onclick={closeMenu}
+            >Admin</a>
+          {/if}
+          <a
+            class="nav-link"
+            class:active={active('/statements/new')}
+            aria-current={active('/statements/new') ? 'page' : undefined}
+            href="/statements/new"
+            onclick={closeMenu}
+          >New statement</a>
+        {/if}
+      </nav>
+
+      <span class="spacer" aria-hidden="true"></span>
+
+      <div class="nav-actions">
+        <ThemeToggle />
+        {#if isAuthed}
+          <span class="handle">{user!.handle}</span>
+          <Button variant="secondary" size="sm" onclick={logout}>Sign out</Button>
+        {:else}
+          {#if !loading}
+            <Button variant="secondary" size="sm" href="/login">Sign in</Button>
+            <Button size="sm" href="/login?mode=register">Create account</Button>
+          {/if}
+        {/if}
+      </div>
+    </div>
   </div>
 </div>
 
-<main class="container">
+<main class="container" id="main">
   {@render children()}
 </main>

@@ -4,6 +4,18 @@
   import { goto } from '$app/navigation';
   import { api, getToken } from '#lib/api';
   import type { Page, SubmissionSummary } from '#lib/types';
+  import {
+    Alert,
+    Badge,
+    Button,
+    Card,
+    EmptyState,
+    Pagination,
+    Skeleton,
+    Table,
+    type TableColumn,
+    type Tone
+  } from '#lib/components/ui';
 
   let submissions = $state<Page<SubmissionSummary> | null>(null);
   let loading = $state(true);
@@ -12,6 +24,14 @@
   const perPage = 20;
 
   const filterSlug = $derived(page.url.searchParams.get('statement_slug'));
+
+  const COLUMNS: TableColumn[] = [
+    { key: 'statement', label: 'Statement' },
+    { key: 'status', label: 'Status' },
+    { key: 'score', label: 'Score', align: 'right' },
+    { key: 'date', label: 'Date' },
+    { key: 'view', label: '' }
+  ];
 
   onMount(async () => {
     if (!getToken()) {
@@ -35,6 +55,10 @@
     }
   }
 
+  function onPageChange(): void {
+    load();
+  }
+
   function formatDate(iso: string): string {
     return new Date(iso).toLocaleDateString();
   }
@@ -49,11 +73,17 @@
       default: return status;
     }
   }
+
+  function statusTone(status: string): Tone {
+    if (status === 'scored') return 'success';
+    if (status === 'failed') return 'danger';
+    return 'info';
+  }
 </script>
 
 <svelte:head><title>My submissions — Prepass</title></svelte:head>
 
-<div style="display:flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap;">
+<div class="page-head">
   <h1>My submissions</h1>
   {#if filterSlug}
     <a class="muted" href="/submissions">← Show all submissions</a>
@@ -61,49 +91,70 @@
 </div>
 
 {#if error}
-  <div class="error-box">{error}</div>
+  <Alert tone="danger">{error}</Alert>
 {/if}
 
 {#if loading}
-  <p class="muted">Loading…</p>
+  <p class="sr-only" role="status">Loading…</p>
+  <div class="skel-card" aria-hidden="true">
+    <Skeleton width="100%" height="16px" />
+    <Skeleton width="100%" height="16px" />
+    <Skeleton width="60%" height="16px" />
+  </div>
 {:else if !submissions || submissions.items.length === 0}
-  <div class="card">
-    <p class="muted">No submissions yet. <a href="/statements">Browse statements</a> and submit code.</p>
-  </div>
+  <EmptyState title="No submissions yet" message="Find a problem and upload your first single-file program.">
+    <Button href="/statements">Browse statements</Button>
+  </EmptyState>
 {:else}
-  <div style="overflow-x: auto;">
-    <table class="results-table">
-      <thead>
-        <tr>
-          <th>Statement</th>
-          <th>Status</th>
-          <th>Score</th>
-          <th>Date</th>
-          <th></th>
-        </tr>
-      </thead>
-      <tbody>
-        {#each submissions.items as sub (sub.id)}
-          <tr>
-            <td>
-              <a href={`/statements/${sub.statement_slug}`}>{sub.statement_title}</a>
-              <div class="muted" style="font-size: 0.78rem;">{sub.language.toUpperCase()} · <a href={`/statements/${sub.statement_slug}`}>{sub.statement_slug}</a></div>
-            </td>
-            <td><span class="badge status {sub.status}">{statusLabel(sub.status)}</span></td>
-            <td>{sub.aggregate_pct !== null ? `${sub.aggregate_pct.toFixed(1)}%` : '—'}</td>
-            <td class="muted" style="font-size: 0.82rem;">{formatDate(sub.created_at)}</td>
-            <td class="muted" style="font-size: 0.82rem;"><a href={`/submissions/${sub.id}`}>View</a></td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
-  </div>
-
-  {#if submissions.total > perPage}
-    <div class="pagination">
-      <button class="btn secondary btn-sm" type="button" disabled={pageNum <= 1} onclick={() => { pageNum -= 1; load(); }}>← Newer</button>
-      <span class="muted">Page {pageNum} of {Math.ceil(submissions.total / perPage)}</span>
-      <button class="btn secondary btn-sm" type="button" disabled={pageNum * perPage >= submissions.total} onclick={() => { pageNum += 1; load(); }}>Older →</button>
+  <Card>
+    <div class="table-scroll">
+      <Table columns={COLUMNS} rows={submissions.items} rowKey={(s) => s.id}>
+        {#snippet cell(sub)}
+          <td>
+            <a href={`/statements/${sub.statement_slug}`}>{sub.statement_title}</a>
+            <div class="muted sub-meta">{sub.language.toUpperCase()} · <a href={`/statements/${sub.statement_slug}`}>{sub.statement_slug}</a></div>
+          </td>
+          <td><Badge tone={statusTone(sub.status)}>{statusLabel(sub.status)}</Badge></td>
+          <td class="score-cell">{sub.aggregate_pct !== null ? `${sub.aggregate_pct.toFixed(1)}%` : '—'}</td>
+          <td class="muted date-cell">{formatDate(sub.created_at)}</td>
+          <td class="muted date-cell"><a href={`/submissions/${sub.id}`}>View</a></td>
+        {/snippet}
+      </Table>
     </div>
-  {/if}
+  </Card>
+
+  <Pagination
+    bind:page={pageNum}
+    pageCount={Math.ceil(submissions.total / perPage)}
+    onchange={onPageChange}
+    label="Submission pages"
+  />
 {/if}
+
+<style>
+  .page-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+  }
+  .skel-card {
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-xl);
+    padding: var(--space-4) var(--space-5);
+    display: grid;
+    gap: var(--space-3);
+  }
+  .sub-meta {
+    font-size: 0.78rem;
+  }
+  .date-cell {
+    font-size: 0.82rem;
+    white-space: nowrap;
+  }
+  .score-cell {
+    text-align: right;
+  }
+</style>

@@ -4,6 +4,15 @@
   import { api } from '#lib/api';
   import { getToken } from '#lib/auth';
   import type { Page, StatementSummary } from '#lib/types';
+  import {
+    Alert,
+    Badge,
+    Button,
+    Card,
+    EmptyState,
+    Skeleton,
+    type Tone
+  } from '#lib/components/ui';
 
   let statements = $state<Page<StatementSummary> | null>(null);
   let loading = $state(true);
@@ -61,59 +70,115 @@
 
   const curationLabel = (status: string): string =>
     status === 'pending' ? 'Pending review' : status === 'approved' ? 'Curated' : status === 'rejected' ? 'Rejected' : '';
+
+  const curationTone = (status: string): Tone =>
+    status === 'pending' ? 'info' : status === 'approved' ? 'success' : 'danger';
 </script>
 
 <svelte:head><title>My statements — Prepass</title></svelte:head>
 
-<div style="display:flex; justify-content: space-between; align-items: baseline; gap: 12px;">
+<div class="page-head">
   <h1>My statements</h1>
-  <a class="btn" href="/statements/new">New statement</a>
+  <Button href="/statements/new">New statement</Button>
 </div>
 
 {#if error}
-  <div class="error-box">{error}</div>
+  <Alert tone="danger">{error}</Alert>
 {/if}
 
 {#if loading}
-  <p class="muted">Loading…</p>
-{:else if !statements || statements.items.length === 0}
-  <div class="card">
-    <p class="muted">No statements yet. <a href="/statements/new">Create your first one</a>.</p>
+  <p class="sr-only" role="status">Loading…</p>
+  <div class="card-list" aria-hidden="true">
+    {#each [0, 1] as i (i)}
+      <div class="skel-card">
+        <Skeleton width="45%" height="18px" />
+        <Skeleton width="75%" height="12px" />
+      </div>
+    {/each}
   </div>
+{:else if !statements || statements.items.length === 0}
+  <EmptyState title="No statements yet" message="Author your first problem — it stays a draft until you publish it.">
+    <Button href="/statements/new">Create your first one</Button>
+  </EmptyState>
 {:else}
-  <div class="cards">
+  <div class="card-list">
     {#each statements.items as stmt (stmt.slug)}
-      <div class="card">
-        <div style="display:flex; justify-content: space-between; align-items:flex-start; gap: 12px;">
+      <Card>
+        <div class="stmt-head">
           <div>
-            <h3 style="margin:0;"><a href={`/author/statements/${stmt.slug}/edit`}>{stmt.title}</a></h3>
-            <p class="muted" style="margin: 6px 0 0; font-size: 0.85rem;">
+            <h3><a href={`/author/statements/${stmt.slug}/edit`}>{stmt.title}</a></h3>
+            <p class="muted stmt-meta">
               {stmt.language.toUpperCase()} · {stmt.io_mode} I/O · {formatDate(stmt.created_at)}
               · hidden subtasks: {stmt.hidden_subtask_count}
             </p>
           </div>
-          <span style="display:flex; flex-direction:column; gap: 6px; align-items:flex-end;">
-            <span class="badge status {stmt.status}">{stmt.status}</span>
+          <span class="stmt-badges">
+            <Badge tone={stmt.status === 'published' ? 'success' : 'neutral'}>{stmt.status}</Badge>
             {#if curationLabel(stmt.curation_status)}
-              <span class="badge {stmt.curation_status}">{curationLabel(stmt.curation_status)}</span>
+              <Badge tone={curationTone(stmt.curation_status)}>{curationLabel(stmt.curation_status)}</Badge>
             {/if}
           </span>
         </div>
-        <div style="margin-top: 12px; display:flex; gap: 8px;">
-          <a class="btn secondary btn-sm" href={`/author/statements/${stmt.slug}/edit`}>Edit</a>
+        <div class="stmt-actions">
+          <Button variant="secondary" size="sm" href={`/author/statements/${stmt.slug}/edit`}>Edit</Button>
           {#if stmt.status === 'draft'}
-            <button class="btn btn-sm" type="button" disabled={busyId === stmt.slug} onclick={() => publish(stmt.slug)}>
+            <Button size="sm" disabled={busyId === stmt.slug} onclick={() => publish(stmt.slug)}>
               Publish
-            </button>
-            <button class="btn danger btn-sm" type="button" disabled={busyId === stmt.slug} onclick={() => remove(stmt.slug)}>
+            </Button>
+            <Button variant="danger" size="sm" disabled={busyId === stmt.slug} onclick={() => remove(stmt.slug)}>
               Delete
-            </button>
+            </Button>
           {/if}
           {#if stmt.status === 'published'}
-            <a class="btn ghost btn-sm" href={`/statements/${stmt.slug}`}>View</a>
+            <Button variant="ghost" size="sm" href={`/statements/${stmt.slug}`}>View</Button>
           {/if}
         </div>
-      </div>
+      </Card>
     {/each}
   </div>
 {/if}
+
+<style>
+  .page-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+  }
+  .skel-card {
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-xl);
+    padding: var(--space-4) var(--space-5);
+    display: grid;
+    gap: var(--space-2);
+    justify-items: start;
+  }
+  .stmt-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+  }
+  .stmt-head h3 {
+    margin: 0;
+  }
+  .stmt-meta {
+    margin: 6px 0 0;
+    font-size: 0.85rem;
+  }
+  .stmt-badges {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    align-items: flex-end;
+  }
+  .stmt-actions {
+    margin-top: var(--space-3);
+    display: flex;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+  }
+</style>

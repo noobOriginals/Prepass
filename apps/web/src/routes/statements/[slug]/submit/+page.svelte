@@ -3,6 +3,7 @@
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import { api, apiForm, ApiError, getToken } from '#lib/api';
+  import { Alert, Button, Card } from '#lib/components/ui';
   import type { StatementDetail, SubmissionCreated } from '#lib/types';
 
   let slug = $derived(page.params.slug as string);
@@ -85,50 +86,90 @@
 
 <svelte:head><title>Submit — {stmt?.title ?? 'Prepass'}</title></svelte:head>
 
-<p style="margin: 0 0 4px;"><a href={`/statements/${slug}`} class="muted">← Back to statement</a></p>
+<p class="back-link"><a href={`/statements/${slug}`} class="muted">← Back to statement</a></p>
 
 {#if loading}
-  <p class="muted">Loading…</p>
+  <p class="muted" role="status">Loading…</p>
 {:else if notFound}
-  <div class="card">
+  <Card>
     <h1>Not found</h1>
     <p class="muted">This statement doesn't exist or isn't published.</p>
-  </div>
+  </Card>
 {:else if stmt}
   <h1>Submit code</h1>
-  <p class="muted" style="margin-top: 0;">
+  <p class="muted submit-intro">
     One single-file program, written in <strong>{stmt.language.toUpperCase()}</strong>.
     Your code is compiled and run in a sandbox against hidden subtasks — never on the API host.
   </p>
 
   {#if stmt.category === 'user_uploaded'}
-    <div class="notice">
+    <Alert tone="warning">
       <strong>Not curator-verified.</strong> This statement was created by <strong>{stmt.author_handle}</strong> and has not been reviewed by a curator. Prepass and curators assume no liability for its content, scoring, or outcomes.
-    </div>
+    </Alert>
   {/if}
 
   <form onsubmit={(e) => { e.preventDefault(); submit(); }}>
-    <label for="source">Source file ({expectedExt})</label>
-    <input id="source" type="file" accept={expectedExt} onchange={pickFile} />
+    <div class="file-field">
+      <label for="source">Source file ({expectedExt})</label>
+      <input id="source" type="file" accept={expectedExt} onchange={pickFile} />
+    </div>
     {#if fileError}
-      <div class="error-box" style="margin-top: 12px;">{fileError}</div>
+      <Alert tone="danger">{fileError}</Alert>
     {:else if file}
-      <p class="muted" style="margin: 10px 0 0; font-size: 0.85rem;">
+      <p class="muted selected-file">
         Selected: <strong>{file.name}</strong> ({Math.round(file.size / 1024 * 10) / 10} KiB)
       </p>
     {/if}
 
     {#if error}
-      <div class="error-box" style="margin-top: 12px;">{error}</div>
+      <Alert tone="danger">{error}</Alert>
     {/if}
 
-    <div style="margin-top: 16px; display: flex; gap: 10px; align-items: center;">
-      <button class="btn" type="submit" disabled={!file || busy}>
+    <div class="submit-row">
+      <Button type="submit" disabled={!file || busy}>
         {busy ? 'Submitting…' : 'Submit for judging'}
-      </button>
-      <span class="muted" style="font-size: 0.82rem;">
+      </Button>
+      <span class="muted rate-note">
         Rate limit: 15 submissions per hour, enforced at submit time.
       </span>
     </div>
   </form>
 {/if}
+
+<style>
+  .back-link {
+    margin: 0 0 4px;
+  }
+  .submit-intro {
+    margin-top: 0;
+  }
+  .file-field label {
+    display: block;
+    font-weight: 600;
+    font-size: var(--text-sm);
+    margin: var(--space-3) 0 var(--space-1);
+  }
+  .file-field input[type='file'] {
+    width: 100%;
+    padding: var(--space-2);
+    border: 1px solid var(--color-border-strong);
+    border-radius: var(--radius-md);
+    font: inherit;
+    background: var(--color-surface);
+    color: var(--color-text);
+  }
+  .selected-file {
+    margin: var(--space-3) 0 0;
+    font-size: 0.85rem;
+  }
+  .submit-row {
+    margin-top: var(--space-4);
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .rate-note {
+    font-size: 0.82rem;
+  }
+</style>

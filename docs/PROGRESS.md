@@ -46,8 +46,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 11 — Reliable queue, retries, worker scale & accurate timing | ✅ Done | `49a8010` |
 | 12 — Languages: Rust, C, Go | ✅ Done | `8fe9873` |
 | 13 — Design system, dark mode & rich-text foundations | ✅ Done | `0f2b903` |
+| 14 — Route migration & SPA polish | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 14 — Route migration & SPA polish**
+**Next up: Phase 15 — E2E harness & CI**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -1026,3 +1027,151 @@ python3 apps/web/contrast-check.py # WCAG token ratios, both themes (Phase 14 re
   `~/.cargo` writes). Pre-existing environment quirk, not Phase 13.
 - `make audit`'s cargo side reports the pre-existing allowed chrono-unmaintained
   warning (RUSTSEC-2026-0543) — unchanged by this phase.
+
+### Phase 14 — Route migration & SPA polish — ✅ Done
+
+**Scope**: every route on the Phase 13 design system; mobile nav collapse;
+responsive tables/forms (375px target — structural verification, see Notes);
+a11y pass (labels, focus order, contrast); landing refresh; about alignment;
+`+error.svelte` (404/500) rendered for unknown routes via the SPA fallback.
+
+**Done**
+- **Route migration (15 routes + StatementForm/CurationPanel)** — every route
+  now renders the ui kit (Button/Card/Badge/Tabs/Table/Modal/Alert/EmptyState/
+  Skeleton/Pagination/Input/Textarea/Select). Reviewer audit: **zero behavior
+  drift** — per-route script diffs vs pre-migration confirm identical API
+  calls, state logic, auth gating, spoiler `confirm()` prompts, rate-limit
+  notices, results polling, and session-expired redirects. `.pre` kept for
+  input/output display; curation review `statement_md` now renders via
+  `<Markdown>` (Phase 13 deferred item); the undefined `.cards` wrapper is
+  replaced by the `.card-list` utility on all three browse pages.
+- **Legacy class removal** — `.btn`(+modifiers)/`.badge`(+modifiers)/`.card`/
+  `.tabs`/`.notice`(+`.info`/`.spoiler`)/`.error-box`/`.ok-box`/`.notice-box`/
+  `.subtask-card`(+variants)/`.subtasks-note`/`.pagination`/`.verdict-*`/
+  `.results-table`/`.score-big`/`.hidden-subtask`/`.admin-grid`/`.big-number`/
+  `.modal-backdrop`/`.modal-card` + bare form-element styles removed from
+  app.css after grep-proved zero usage. Kept: `.pre`, `.example-input-label`,
+  `.muted`, `.container`, nav, `.markdown`, tokens; `.row`/`.grid-2` kept and
+  made responsive (1 column ≤767px). New global utilities: `.sr-only`,
+  `.card-list`, `.card-link`, `.table-scroll`, `.btn-block`, `.spoiler-note`,
+  `.skip-link`.
+- **Mobile nav collapse** — hamburger <768px in `+layout.svelte`:
+  `aria-expanded`/`aria-controls`/`aria-label`; Escape closes and refocuses
+  the toggle; link clicks and navigations close the menu; theme toggle +
+  handle + auth buttons live inside the collapsed panel. Desktop keeps the
+  pre-migration flat rhythm via `display: contents`. `aria-current="page"`
+  on the active nav link; skip-to-content link added.
+- **Responsive (375px target)** — all 5 tables (admin ×3, submissions list,
+  results) wrapped in `.table-scroll` (horizontal scroll inside, page never
+  scrolls — 5/5 verified); form grids collapse ≤767px; landing steps/about
+  grid collapse; feature/admin grids auto-fit/auto-fill; zero fixed widths
+  >300px (grep-verified). Browser-level verification deferred to Phase 15
+  (see Notes — Finding 2).
+- **A11y pass** — kit form controls auto-wire labels; hand-rolled spots
+  verified/wired (file input `for`/`id`, example checkbox label-wrap, audit
+  filter visible label, admin role-select `aria-label`, curation note
+  textarea visible label). **Contrast**: `contrast-check.py` — ALL 36 pairs
+  pass in BOTH themes. `--color-border` darkened to the 3:1 UI threshold
+  (light `#e5e2da`→`#98938a` 3.05:1, dark `#30343a`→`#68707a` 3.18:1 —
+  resolves the Phase 13 exception); `--color-border-strong` (`#7c786f` /
+  `#7e858e`, ~4.3–4.4:1) is now the form-control boundary (Phase 13
+  deferred item, applied in the kit components).
+- **Landing refresh** — hero (one-liner + "Browse problems" + auth-aware
+  secondary "Start authoring"/"Sign in"), 3-step how-it-works (browse →
+  upload → scored), 6-feature grid (hidden subtasks + aggregate scoring,
+  time/memory curve, six languages, curated badge system, sandboxed
+  judging, self-hosted/MIT), closing CTAs. Honest to PLAN.md §1–§2 + the
+  shipped product. The old auto-redirect to /statements is gone — the
+  landing is the front door (spec item 6).
+- **About page** — aligned with landing + design system: how-it-works +
+  Cards for scoring / curation & trust / languages & I/O / self-hosted +
+  CTAs; stray nested `<main>` removed. Review fix (Finding 1): the
+  "Curator-verified" description no longer says "before publishing" —
+  curation requires a PUBLISHED statement; user-created statements earn the
+  badge only after approval and appear in the User-created tab until then.
+  (PLAN.md §2 carries the same loose wording — correction queued for the
+  Phase 33 docs pass, not edited here.)
+- **`+error.svelte`** — status-aware (404 "Page not found" vs "Something
+  went wrong" + message), home + browse CTAs, token-driven, both themes.
+  Mechanism verified LIVE: API `ServeDir.fallback(ServeFile(index.html))`
+  (`apps/api/src/lib.rs`) serves index.html for unknown non-API paths
+  (checked: `GET /statements/<unknown>` → 200 text/html), the client router
+  then can't match → error page. Build inclusion verified (`_error` chunks +
+  strings in build output). CSP untouched (two hashed inline scripts).
+- **Kit adjustments (review: 65/65 vitest green)** — (1) rest-props typed:
+  Input/Textarea/Select/Button intersect `HTMLInputAttributes`/
+  `HTMLTextareaAttributes`/`HTMLSelectAttributes`/`HTMLAttributes<EventTarget>`
+  — the documented aria-*/event/pass-through attrs were previously
+  un-typeable (svelte-check rejected them); runtime unchanged. (2) Modal
+  `dismissible` prop (default true) gates the INTERNAL Escape/backdrop close
+  paths only — external `open=false` still fires `onclose` (Phase 13
+  contract pinned); needed for the admin reset modal's in-flight guard
+  (`dismissible={!resetBusy}`). Reviewer added 5 `Modal.dismissible` mount
+  tests (Escape/backdrop inert, external close still fires, focus trap
+  stays active, default-case contrast) → **65 tests**. (3) Form-control
+  borders → `--color-border-strong`.
+- **Gates** — `make web-check` (svelte-check 0/0 + build), `make web-test`
+  (65/65), `make lint`, `make test` (exit 0, Rust untouched), `make audit`
+  (cargo: pre-existing allowed chrono warning only; pnpm: no known
+  vulnerabilities; no new deps — package.json/pnpm-lock untouched).
+
+**Key files**: `apps/web/src/app.css`, `src/routes/{+layout,+page,+error}.svelte`,
+`src/routes/{about,login,statements,author,submissions,curation,admin}/**`,
+`src/lib/components/{StatementForm,CurationPanel}.svelte`,
+`src/lib/components/ui/{Button,Input,Textarea,Select,Modal}.svelte`
+(+ reviewer's `Modal.dismissible.test.ts`/`-fixture.svelte`)
+
+**Verify by**:
+```sh
+make web-check && make web-test    # svelte-check 0/0 + build; 65 vitest tests
+make lint && make test && make audit
+python3 apps/web/contrast-check.py # all 36 pairs, both themes
+# SPA fallback live check: make web-check → set -a; . ./.env; set +a
+#   STATIC_DIR=$PWD/apps/web/build API_PORT=18099 cargo run -q -p prepass-api
+#   curl -s -o /dev/null -w '%{http_code} %{content_type}\n' \
+#     http://127.0.0.1:18099/no/such/route   # → 200 text/html (index.html)
+```
+
+**Notes / gotchas**
+- **375px / mobile-nav / dark-mode-render verification lands with Phase 15
+  (Finding 2 — process)**: no browser tooling existed in this workspace
+  (no Chrome/Chromium anywhere; Playwright arrives with Phase 15). This
+  phase verified STRUCTURALLY: media queries (nav collapse + form grids +
+  landing/about ≤767px), `.table-scroll` on all 5 tables, fluid grids
+  (auto-fit/auto-fill), zero fixed widths >300px, plus the live SPA-fallback
+  curl check. The Phase 15 Playwright harness MUST assert: no horizontal
+  scroll at 375px, mobile nav open/close/Escape, and dark-mode rendering.
+- **Svelte 5 scoping (hit repeatedly)**: a component's root element does
+  NOT inherit the parent's scope — page-scoped styles cannot style
+  `<Card class="x">` etc. (the compiler marks such rules "(unused)";
+  verified empirically). Patterns used: parent-owned wrapper divs,
+  `:global()` selectors, or global utility classes in app.css. Snippet
+  content IS parent-scoped and styles normally.
+- **Tabs binding**: kit Tabs binds a `string`; union-typed states
+  (category/filter/mode/role-filter) use a string state + `$derived` cast.
+  Mount-time default selection does not fire `onchange` (Phase 13 fix) —
+  initial loads stay single-fetch.
+- **StatementForm numeric drafts are strings now** (input-native; kit Input
+  binds strings); `validate()`/`buildPayload()` coerce with `Number()`
+  exactly as before — validation messages and payloads identical.
+- **Deliberate visual mappings** (review-approved): curation "Rejected"
+  banner was green (ok-box) → danger Alert; submission status badges were
+  all neutral → scored=success / failed=danger / in-flight=info; admin
+  rate-limit table lost a vestigial empty admin-only column; authoring
+  hidden-subtask cards unified (old markup accidentally mixed
+  `.subtask-card` + `.hidden-subtask`); EmptyState wording rephrased into
+  title/message/action (same information).
+- **Landing double-`me()` (Finding 4, deferred nit)**: the landing fetches
+  `me()` for its auth-aware CTAs while `+layout` also fetches it on
+  navigation — two `/me` calls on landing load. Harmless; a shared auth
+  store is the future optimization (Phase 22 account UX is a natural home).
+- **`--color-border` is now 3:1 both themes** — card/table borders are
+  visibly stronger by design (WCAG 1.4.11 direction; resolves the Phase 13
+  contrast-check.py exception). Reverting = two token lines, but the gate
+  then flags the pair again.
+- **Kit Modal gained `dismissible`** — admin reset modal passes
+  `dismissible={!resetBusy}` (Escape/backdrop inert while a reset request
+  is in flight, matching the Phase 10 guard); external `open=false` still
+  fires `onclose`. Pinned by the reviewer's 5 mount tests.
+- No new deps; `app.html`/CSP untouched; Rust untouched (`make test` green,
+  `make lint` clean).

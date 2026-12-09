@@ -3,8 +3,13 @@
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import { login, register, getToken } from '#lib/auth';
+  import { Alert, Button, Card, Input, Tabs } from '#lib/components/ui';
 
-  let mode = $state<'login' | 'register'>('login');
+  // Mode lives in a plain string state (Tabs binds a string); `mode` is the
+  // narrowed view the form logic uses.
+  let tab = $state('login');
+  const mode = $derived<'login' | 'register'>(tab === 'register' ? 'register' : 'login');
+
   let email = $state('');
   let password = $state('');
   let handle = $state('');
@@ -28,7 +33,7 @@
 
   onMount(() => {
     const params = new URLSearchParams(page.url.search);
-    if (params.get('mode') === 'register') mode = 'register';
+    if (params.get('mode') === 'register') tab = 'register';
     if (params.get('reason') === 'expired') sessionExpired = true;
     nextPath = safeNext(params.get('next'));
     if (getToken()) goto(nextPath ?? '/statements');
@@ -58,54 +63,102 @@
 
 <svelte:head><title>Sign in — Prepass</title></svelte:head>
 
-<div class="card" style="max-width: 440px; margin: 30px auto;">
-  <h1 style="font-size: 1.4rem;">{mode === 'login' ? 'Sign in' : 'Create account'}</h1>
+<div class="login-wrap">
+  <Card>
+    <h1 class="login-title">{mode === 'login' ? 'Sign in' : 'Create account'}</h1>
 
-  {#if sessionExpired}
-    <div class="notice-box" style="margin-bottom: 14px;">
-      Your session expired — please sign in again{nextPath ? ` to continue where you left off` : ''}.
-    </div>
-  {/if}
+    {#if sessionExpired}
+      <Alert tone="info">
+        Your session expired — please sign in again{nextPath ? ` to continue where you left off` : ''}.
+      </Alert>
+    {/if}
 
-  <div class="tabs" style="border-bottom: 1px solid var(--color-border);">
-    <button type="button" class:active={mode === 'login'} onclick={() => (mode = 'login')}>Sign in</button>
-    <button type="button" class:active={mode === 'register'} onclick={() => (mode = 'register')}>Register</button>
-  </div>
+    <Tabs
+      tabs={[
+        { id: 'login', label: 'Sign in' },
+        { id: 'register', label: 'Register' }
+      ]}
+      bind:value={tab}
+      ariaLabel="Authentication mode"
+    />
 
-  {#if error}
-    <div class="error-box">{error}</div>
-  {/if}
+    {#if error}
+      <Alert tone="danger">{error}</Alert>
+    {/if}
 
-  <form onsubmit={(e) => { e.preventDefault(); submit(); }}>
-    <label for="email">Email</label>
-    <input type="email" id="email" bind:value={email} required autocomplete="email" />
-
-    {#if mode === 'register'}
-      <label for="handle">Handle</label>
-      <input
-        type="text"
-        id="handle"
-        bind:value={handle}
+    <form onsubmit={(e) => { e.preventDefault(); submit(); }}>
+      <Input
+        bind:value={email}
+        label="Email"
+        type="email"
         required
-        pattern={'[a-zA-Z0-9_]{3,32}'}
-        title="3-32 characters: letters, digits, underscores"
-        autocomplete="username"
+        autocomplete="email"
       />
-    {/if}
 
-    <label for="password">Password</label>
-    <input type="password" id="password" bind:value={password} required minlength={8} autocomplete="current-password" />
+      {#if mode === 'register'}
+        <Input
+          bind:value={handle}
+          label="Handle"
+          type="text"
+          required
+          pattern={'[a-zA-Z0-9_]{3,32}'}
+          title="3-32 characters: letters, digits, underscores"
+          autocomplete="username"
+        />
+      {/if}
 
-    <button class="btn" style="width: 100%; margin-top: 18px;" disabled={busy} type="submit">
-      {busy ? 'Please wait…' : mode === 'login' ? 'Sign in' : 'Create account'}
-    </button>
-  </form>
+      <Input
+        bind:value={password}
+        label="Password"
+        type="password"
+        required
+        minlength={8}
+        autocomplete="current-password"
+      />
 
-  <p class="muted" style="font-size: 0.8rem; margin-top: 14px;">
-    {#if mode === 'login'}
-      New here? <button class="btn ghost btn-sm" type="button" onclick={() => (mode = 'register')}>Create an account</button>
-    {:else}
-      Already have an account? <button class="btn ghost btn-sm" type="button" onclick={() => (mode = 'login')}>Sign in</button>
-    {/if}
-  </p>
+      <div class="login-submit">
+        <Button type="submit" disabled={busy} class="btn-block">
+          {busy ? 'Please wait…' : mode === 'login' ? 'Sign in' : 'Create account'}
+        </Button>
+      </div>
+    </form>
+
+    <p class="muted login-switch">
+      {#if mode === 'login'}
+        New here?
+        <Button variant="ghost" size="sm" onclick={() => (tab = 'register')}>Create an account</Button>
+      {:else}
+        Already have an account?
+        <Button variant="ghost" size="sm" onclick={() => (tab = 'login')}>Sign in</Button>
+      {/if}
+    </p>
+  </Card>
 </div>
+
+<style>
+  .login-wrap {
+    max-width: 440px;
+    margin: 30px auto;
+  }
+  .login-title {
+    font-size: 1.4rem;
+    margin-bottom: var(--space-3);
+  }
+  /* Kit components carry their own scope, so field spacing is applied from
+     the wrapper with :global() rather than per-instance classes. */
+  .login-wrap form :global(.pp-field) {
+    margin-top: var(--space-3);
+  }
+  .login-submit {
+    margin-top: var(--space-5);
+  }
+  .login-switch {
+    font-size: 0.8rem;
+    margin-top: var(--space-4);
+    margin-bottom: 0;
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+  }
+</style>

@@ -15,6 +15,12 @@
   // would both trap) — not a supported pattern.
   //
   // Visual pattern continues the Phase 10 admin modal (backdrop + card).
+  //
+  // `dismissible` (Phase 14, default true): when false, the INTERNAL close
+  // paths (Escape, backdrop click) are inert — for dialogs that must not be
+  // dismissed mid-operation (e.g. the admin password-reset modal while a
+  // reset request is in flight). An external `open = false` still closes and
+  // still fires `onclose` (the pinned contract above is unaffected).
   import type { Snippet } from 'svelte';
   import { tick } from 'svelte';
   import { cn } from './cn';
@@ -23,12 +29,14 @@
   let {
     open = $bindable(false),
     title = undefined,
+    dismissible = true,
     onclose = undefined,
     class: className = '',
     children
   }: {
     open?: boolean;
     title?: string;
+    dismissible?: boolean;
     onclose?: () => void;
     class?: string;
     children?: Snippet;
@@ -61,12 +69,14 @@
 
   function onBackdropClick(event: MouseEvent): void {
     // Only when the backdrop itself is clicked — not clicks inside the card
-    // that bubble up.
+    // that bubble up. Inert while `dismissible = false`.
+    if (!dismissible) return;
     if (event.target === event.currentTarget) close();
   }
 
   function onDocumentKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape') {
+      if (!dismissible) return;
       event.stopPropagation();
       close();
       return;

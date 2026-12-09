@@ -1,9 +1,18 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount } from 'svelte';
   import { page } from '$app/state';
   import { api, ApiError, getToken } from '#lib/api';
   import { goto } from '$app/navigation';
   import type { ReferenceSolutionResponse, SubmissionDetail, SubtaskVerdict } from '#lib/types';
+  import {
+    Alert,
+    Badge,
+    Button,
+    Card,
+    Table,
+    type TableColumn,
+    type Tone
+  } from '#lib/components/ui';
 
   let id = $derived(page.params.id as string);
 
@@ -21,6 +30,15 @@
   let pollTimer: ReturnType<typeof setInterval> | null = null;
 
   const TERMINAL = new Set(['scored', 'failed']);
+
+  const RESULT_COLUMNS: TableColumn[] = [
+    { key: 'position', label: '#' },
+    { key: 'verdict', label: 'Verdict' },
+    { key: 'time', label: 'Time' },
+    { key: 'memory', label: 'Memory' },
+    { key: 'score', label: 'Score', align: 'right' },
+    { key: 'detail', label: 'Detail' }
+  ];
 
   onMount(() => {
     if (!getToken()) {
@@ -77,6 +95,18 @@
     }
   }
 
+  function verdictTone(v: SubtaskVerdict): Tone {
+    if (v === 'correct') return 'success';
+    if (v === 'time_limit_exceeded' || v === 'memory_limit_exceeded') return 'warning';
+    return 'danger';
+  }
+
+  function statusTone(status: string): Tone {
+    if (status === 'scored') return 'success';
+    if (status === 'failed') return 'danger';
+    return 'info';
+  }
+
   async function loadReferenceSolution() {
     if (!submission) return;
     referenceLoading = true;
@@ -108,147 +138,238 @@
 <svelte:head><title>Submission — {submission?.statement.title ?? 'Prepass'}</title></svelte:head>
 
 {#if loading && !submission}
-  <p class="muted">Loading…</p>
+  <p class="muted" role="status">Loading…</p>
 {:else if notFound}
-  <div class="card">
+  <Card>
     <h1>Not found</h1>
     <p class="muted">This submission doesn't exist or isn't yours. <a href="/submissions">Back to your submissions</a>.</p>
-  </div>
+  </Card>
 {:else if error && !submission}
-  <div class="error-box">{error}</div>
+  <Alert tone="danger">{error}</Alert>
 {:else if submission}
-  <p style="margin: 0 0 4px;"><a href={`/statements/${submission.statement.slug}`} class="muted">← Back to statement</a></p>
+  <p class="back-link"><a href={`/statements/${submission.statement.slug}`} class="muted">← Back to statement</a></p>
 
-  <div style="display:flex; align-items:center; gap: 10px; flex-wrap: wrap;">
-    <h1 style="margin:0;">Results</h1>
-    <span class="badge {submission.statement.category}">{submission.statement.category === 'curated' ? 'Curator-verified' : 'Not curator-verified'}</span>
-    <span class="badge status {submission.status}">{submission.status}</span>
+  <div class="results-head">
+    <h1>Results</h1>
+    <Badge tone={submission.statement.category === 'curated' ? 'success' : 'warning'}>
+      {submission.statement.category === 'curated' ? 'Curator-verified' : 'Not curator-verified'}
+    </Badge>
+    <Badge tone={statusTone(submission.status)}>{submission.status}</Badge>
   </div>
 
-  <p class="muted" style="margin: 8px 0 16px;">
+  <p class="muted results-meta">
     <a href={`/statements/${submission.statement.slug}`}>{submission.statement.title}</a> · {submission.language.toUpperCase()} · submitted {formatDate(submission.created_at)}
   </p>
 
   {#if submission.statement.category === 'user_uploaded'}
-    <div class="notice">
+    <Alert tone="warning">
       <strong>Not curator-verified.</strong> This statement was created by <strong>{submission.statement.author_handle}</strong> and has not been reviewed by a curator. Prepass and curators assume no liability for its content, scoring, or outcomes.
-    </div>
+    </Alert>
   {/if}
 
-  <div class="card" style="display:flex; align-items:center; gap: 32px; flex-wrap: wrap;">
-    <div>
-      <div class="muted" style="font-size: 0.75rem; letter-spacing: 0.05em; text-transform: uppercase;">Aggregate score</div>
-      {#if submission.aggregate_pct !== null}
-        <div class="score-big">{submission.aggregate_pct.toFixed(1)}<span style="font-size: 1.2rem;">%</span></div>
-      {:else}
-        <div class="score-big" style="color: var(--color-text-muted);">—</div>
-      {/if}
-      <div class="muted" style="font-size: 0.8rem; margin-top: 4px;">
-        {#if submission.status === 'queued' || submission.status === 'compiling' || submission.status === 'running'}
-          Judging in progress… (auto-refresh)
-        {:else if submission.status === 'scored'}
-          Hidden subtasks only — the example is excluded
-        {:else}
-          Submission did not score
-        {/if}
+  <div class="stack-item">
+    <Card>
+      <div class="score-row">
+        <div>
+          <div class="eyebrow">Aggregate score</div>
+          {#if submission.aggregate_pct !== null}
+            <div class="score-big">{submission.aggregate_pct.toFixed(1)}<span class="score-pct">%</span></div>
+          {:else}
+            <div class="score-big score-big--empty">—</div>
+          {/if}
+          <div class="muted score-note">
+            {#if submission.status === 'queued' || submission.status === 'compiling' || submission.status === 'running'}
+              Judging in progress… (auto-refresh)
+            {:else if submission.status === 'scored'}
+              Hidden subtasks only — the example is excluded
+            {:else}
+              Submission did not score
+            {/if}
+          </div>
+        </div>
+        <div class="score-details">
+          <div class="eyebrow">Details</div>
+          <ul class="details-list">
+            <li>Status: <strong>{submission.status}</strong></li>
+            <li>Duration: {submission.duration_ms !== null ? `${(submission.duration_ms / 1000).toFixed(2)}s` : '—'}</li>
+            <li>Results: {submission.results.length} subtask{submission.results.length === 1 ? '' : 's'}</li>
+          </ul>
+          {#if submission.failure_reason}
+            <Alert tone="danger">{submission.failure_reason}</Alert>
+          {/if}
+        </div>
       </div>
-    </div>
-    <div style="flex: 1; min-width: 200px;">
-      <div class="muted" style="font-size: 0.75rem; letter-spacing: 0.05em; text-transform: uppercase;">Details</div>
-      <ul style="padding-left: 18px; margin: 4px 0 0; font-size: 0.9rem;">
-        <li>Status: <strong>{submission.status}</strong></li>
-        <li>Duration: {submission.duration_ms !== null ? `${(submission.duration_ms / 1000).toFixed(2)}s` : '—'}</li>
-        <li>Results: {submission.results.length} subtask{submission.results.length === 1 ? '' : 's'}</li>
-      </ul>
-      {#if submission.failure_reason}
-        <div class="error-box" style="margin-top: 10px;">{submission.failure_reason}</div>
-      {/if}
-    </div>
+    </Card>
   </div>
 
   {#if submission.results.length > 0}
-    <div class="card">
-      <h2>Per-subtask results</h2>
-      <div style="overflow-x: auto;">
-        <table class="results-table">
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>Verdict</th>
-              <th>Time</th>
-              <th>Memory</th>
-              <th>Score</th>
-              <th>Detail</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each submission.results as r (r.position)}
-              <tr>
-                <td>{r.position}</td>
-                <td><span class="badge verdict-{r.verdict}">{verdictLabel(r.verdict)}</span></td>
-                <td>{r.time_ms !== null ? `${r.time_ms} ms` : '—'}</td>
-                <td>{memoryMb(r.memory_kb)}</td>
-                <td><strong>{r.score.toFixed(1)}%</strong></td>
-                <td class="muted" style="font-size: 0.8rem; max-width: 260px;">{r.diff_summary ?? ''}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
+    <div class="stack-item">
+      <Card>
+        <h2>Per-subtask results</h2>
+        <div class="table-scroll">
+          <Table columns={RESULT_COLUMNS} rows={submission.results} rowKey={(r) => String(r.position)}>
+            {#snippet cell(r)}
+              <td>{r.position}</td>
+              <td><Badge tone={verdictTone(r.verdict)}>{verdictLabel(r.verdict)}</Badge></td>
+              <td>{r.time_ms !== null ? `${r.time_ms} ms` : '—'}</td>
+              <td>{memoryMb(r.memory_kb)}</td>
+              <td class="score-cell"><strong>{r.score.toFixed(1)}%</strong></td>
+              <td class="muted diff-cell">{r.diff_summary ?? ''}</td>
+            {/snippet}
+          </Table>
+        </div>
+      </Card>
     </div>
   {:else if submission.status === 'scored'}
-    <div class="card">
-      <p class="muted" style="margin: 0;">No per-subtask results were recorded for this submission.</p>
+    <div class="stack-item">
+      <Card>
+        <p class="muted no-results">No per-subtask results were recorded for this submission.</p>
+      </Card>
     </div>
   {/if}
 
-  <div class="card">
-    <h2>Example subtask (preview)</h2>
-    <p class="muted" style="margin: 0 0 12px; font-size: 0.85rem;">
-      The example is shown to you — it is excluded from the aggregate score.
-    </p>
-    <div class="example-input-label">Input</div>
-    <div class="pre">{submission.example.input_text ?? '(file-based input)'}</div>
-    <div class="example-input-label">Expected output</div>
-    <div class="pre">{submission.example.expected_output ?? '(file-based output)'}</div>
-    <ul style="padding-left: 18px; margin: 10px 0 0; font-size: 0.85rem; color: var(--color-text-muted);">
-      <li>Time target: {submission.example.time_target_ms} ms · Time limit: {submission.example.time_limit_ms} ms · Memory: {submission.example.memory_limit_mb} MB</li>
-    </ul>
-  </div>
-
-  <div class="card">
-    <h2>Reference solution</h2>
-    {#if !showReference}
-      <p class="muted" style="margin: 0 0 12px;">
-        The reference solution is for your eyes only — it is never shown by default. If you want to see it, say the word.
+  <div class="stack-item">
+    <Card>
+      <h2>Example subtask (preview)</h2>
+      <p class="muted example-note">
+        The example is shown to you — it is excluded from the aggregate score.
       </p>
-      {#if referenceError}
-        <div class="error-box" style="margin-bottom: 12px;">{referenceError}</div>
-      {/if}
-      <button class="btn secondary btn-sm" type="button" disabled={referenceLoading} onclick={confirmAndLoadReference}>
-        {referenceLoading ? 'Loading…' : 'Show reference solution'}
-      </button>
-    {:else}
-      <div class="notice spoiler">
-        <strong>Spoiler warning.</strong> This is the reference solution — it reveals the expected approach. Read it only if you're stuck or grading your own work.
-      </div>
-      {#if referenceSolution && referenceSolution.reference_solutions.length > 0}
-        {#each referenceSolution.reference_solutions as sol (sol.source)}
-          <div class="example-input-label">{sol.language.toUpperCase()} reference solution</div>
-          <div class="pre small">{sol.source}</div>
-        {/each}
-      {:else}
-        <p class="muted" style="margin: 0;">No reference solutions were provided for this statement.</p>
-      {/if}
-      <button class="btn ghost btn-sm" type="button" style="margin-top: 12px;" onclick={() => { showReference = false; referenceSolution = null; }}>
-        Hide
-      </button>
-    {/if}
+      <div class="example-input-label">Input</div>
+      <div class="pre">{submission.example.input_text ?? '(file-based input)'}</div>
+      <div class="example-input-label">Expected output</div>
+      <div class="pre">{submission.example.expected_output ?? '(file-based output)'}</div>
+      <ul class="muted example-limits">
+        <li>Time target: {submission.example.time_target_ms} ms · Time limit: {submission.example.time_limit_ms} ms · Memory: {submission.example.memory_limit_mb} MB</li>
+      </ul>
+    </Card>
   </div>
 
-  <div style="display:flex; gap: 10px; margin-top: 16px; flex-wrap: wrap;">
-    <a class="btn" href={`/statements/${submission.statement.slug}/submit`}>Submit again</a>
-    <a class="btn secondary" href="/submissions">My submissions</a>
-    <a class="btn ghost" href={`/statements/${submission.statement.slug}`}>View statement</a>
+  <div class="stack-item">
+    <Card>
+      <h2>Reference solution</h2>
+      {#if !showReference}
+        <p class="muted reference-note">
+          The reference solution is for your eyes only — it is never shown by default. If you want to see it, say the word.
+        </p>
+        {#if referenceError}
+          <Alert tone="danger">{referenceError}</Alert>
+        {/if}
+        <Button variant="secondary" size="sm" disabled={referenceLoading} onclick={confirmAndLoadReference}>
+          {referenceLoading ? 'Loading…' : 'Show reference solution'}
+        </Button>
+      {:else}
+        <div class="spoiler-note">
+          <strong>Spoiler warning.</strong> This is the reference solution — it reveals the expected approach. Read it only if you're stuck or grading your own work.
+        </div>
+        {#if referenceSolution && referenceSolution.reference_solutions.length > 0}
+          {#each referenceSolution.reference_solutions as sol (sol.source)}
+            <div class="example-input-label">{sol.language.toUpperCase()} reference solution</div>
+            <div class="pre small">{sol.source}</div>
+          {/each}
+        {:else}
+          <p class="muted">No reference solutions were provided for this statement.</p>
+        {/if}
+        <div class="hide-actions">
+          <Button variant="ghost" size="sm" onclick={() => { showReference = false; referenceSolution = null; }}>
+            Hide
+          </Button>
+        </div>
+      {/if}
+    </Card>
+  </div>
+
+  <div class="results-actions">
+    <Button href={`/statements/${submission.statement.slug}/submit`}>Submit again</Button>
+    <Button variant="secondary" href="/submissions">My submissions</Button>
+    <Button variant="ghost" href={`/statements/${submission.statement.slug}`}>View statement</Button>
   </div>
 {/if}
+
+<style>
+  .back-link {
+    margin: 0 0 4px;
+  }
+  .results-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .results-head h1 {
+    margin: 0;
+  }
+  .results-meta {
+    margin: var(--space-2) 0 var(--space-4);
+  }
+  .stack-item {
+    margin-top: var(--space-3);
+  }
+  .score-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-8);
+    flex-wrap: wrap;
+  }
+  .eyebrow {
+    font-size: 0.75rem;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--color-text-muted);
+  }
+  .score-big {
+    font-size: var(--text-3xl);
+    font-weight: 700;
+    line-height: 1;
+    color: var(--color-accent);
+  }
+  .score-big--empty {
+    color: var(--color-text-muted);
+  }
+  .score-pct {
+    font-size: 1.2rem;
+  }
+  .score-note {
+    font-size: 0.8rem;
+    margin-top: 4px;
+  }
+  .score-details {
+    flex: 1;
+    min-width: 200px;
+  }
+  .details-list {
+    padding-left: 18px;
+    margin: 4px 0 0;
+    font-size: 0.9rem;
+  }
+  .score-cell {
+    text-align: right;
+  }
+  .diff-cell {
+    font-size: 0.8rem;
+    max-width: 260px;
+  }
+  .no-results {
+    margin: 0;
+  }
+  .example-note {
+    margin: 0 0 var(--space-3);
+    font-size: 0.85rem;
+  }
+  .example-limits {
+    padding-left: 18px;
+    margin: 10px 0 0;
+    font-size: 0.85rem;
+  }
+  .reference-note {
+    margin: 0 0 var(--space-3);
+  }
+  .hide-actions {
+    margin-top: var(--space-3);
+  }
+  .results-actions {
+    display: flex;
+    gap: 10px;
+    margin-top: var(--space-4);
+    flex-wrap: wrap;
+  }
+</style>

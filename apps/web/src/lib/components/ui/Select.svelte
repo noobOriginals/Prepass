@@ -3,6 +3,7 @@
   // keep the API lean; two-way bindable `value`. An empty-value placeholder
   // option is rendered first when `placeholder` is given. Extra attributes
   // pass through via rest props.
+  import type { HTMLSelectAttributes } from 'svelte/elements';
   import { cn } from './cn';
   import { uniqueId } from './ids';
   import type { SelectOption } from './types';
@@ -26,7 +27,9 @@
     required?: boolean;
     id?: string;
     class?: string;
-  } = $props();
+    // Phase 14: type the pass-through attributes (aria-*, on* handlers, ...)
+    // — see the note in Input.svelte.
+  } & HTMLSelectAttributes = $props();
 
   // Stable per instance; follows an explicit `id` prop if the caller changes it.
   const generatedId = uniqueId('pp-select');
@@ -67,7 +70,8 @@
   .pp-select {
     width: 100%;
     padding: var(--space-2);
-    border: 1px solid var(--color-border);
+    /* Phase 14 (Phase 13 deferred item): stronger control boundary. */
+    border: 1px solid var(--color-border-strong);
     border-radius: var(--radius-md);
     font: inherit;
     background: var(--color-surface);

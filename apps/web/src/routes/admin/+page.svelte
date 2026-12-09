@@ -3,6 +3,20 @@
   import { goto } from '$app/navigation';
   import { api, ApiError, getToken, isSessionRedirectStarted } from '#lib/api';
   import { me } from '#lib/auth';
+  import {
+    Alert,
+    Badge,
+    Button,
+    Card,
+    Input,
+    Modal,
+    Pagination,
+    Select,
+    Tabs,
+    Table,
+    type TableColumn,
+    type TabItem
+  } from '#lib/components/ui';
   import type {
     AdminPasswordResetResponse,
     AdminStats,
@@ -15,13 +29,42 @@
 
   const ROLES: UserRole[] = ['user', 'author', 'curator', 'moderator', 'admin'];
 
+  const ROLE_FILTER_TABS: TabItem[] = [
+    { id: 'all', label: 'All' },
+    ...ROLES.map((r) => ({ id: r, label: r }))
+  ];
+
+  const RATE_LIMIT_COLUMNS: TableColumn[] = [
+    { key: 'limit', label: 'limit' },
+    { key: 'value', label: 'value' },
+    { key: 'changed', label: 'last changed' }
+  ];
+
+  const USERS_COLUMNS: TableColumn[] = [
+    { key: 'handle', label: 'handle' },
+    { key: 'email', label: 'email' },
+    { key: 'role', label: 'role' },
+    { key: 'joined', label: 'joined' },
+    { key: 'password', label: 'password' }
+  ];
+
+  const AUDIT_COLUMNS: TableColumn[] = [
+    { key: 'time', label: 'time' },
+    { key: 'actor', label: 'actor' },
+    { key: 'action', label: 'action' },
+    { key: 'target', label: 'target' },
+    { key: 'detail', label: 'detail' }
+  ];
+
   let user = $state<AuthUser | null>(null);
   let unauthorized = $state(false);
   let stats = $state<AdminStats | null>(null);
   let rateLimits = $state<RateLimitView[]>([]);
   let users = $state<Page<AuthUser> | null>(null);
   let usersPage = $state(1);
-  let usersRoleFilter = $state<UserRole | 'all'>('all');
+  // Tabs binds a plain string; the filter state stays a string too.
+  let usersRoleTab = $state('all');
+  const usersRoleFilter = $derived(usersRoleTab as UserRole | 'all');
   const usersPerPage = 20;
   let loading = $state(true);
   let error = $state<string | null>(null);
@@ -43,6 +86,7 @@
 
   // Admin password-reset modal state.
   let resetTarget = $state<AuthUser | null>(null);
+  let resetOpen = $state(false);
   let resetPhase = $state<'confirm' | 'done'>('confirm');
   let resetResult = $state<AdminPasswordResetResponse | null>(null);
   let resetBusy = $state(false);
@@ -127,13 +171,12 @@
     }
   }
 
-  function goToUsersPage(n: number) {
+  function onUsersPageChange(n: number) {
     usersPage = n;
     refreshUsers();
   }
 
-  function setUsersRoleFilter(r: UserRole | 'all') {
-    usersRoleFilter = r;
+  function onUsersRoleChange(): void {
     usersPage = 1;
     refreshUsers();
   }
@@ -196,6 +239,7 @@
     resetPhase = 'confirm';
     resetResult = null;
     resetCopied = false;
+    resetOpen = true;
     error = null;
     notice = null;
   }
@@ -203,6 +247,7 @@
   function closeReset() {
     resetTarget = null;
     resetResult = null;
+    resetOpen = false;
   }
 
   async function doReset() {
@@ -288,7 +333,7 @@
     }
   }
 
-  function goToAuditPage(n: number) {
+  function onAuditPageChange(n: number) {
     auditPage = n;
     reloadAudit();
   }
@@ -302,17 +347,22 @@
   const auditTotalPages = $derived(
     auditEvents ? Math.max(1, Math.ceil(auditEvents.total / auditEvents.per_page)) : 1
   );
+
+  // Users table columns depend on the role (password actions are admin-only).
+  const visibleUserColumns = $derived(
+    isAdmin ? USERS_COLUMNS : USERS_COLUMNS.filter((c) => c.key !== 'password')
+  );
 </script>
 
 <svelte:head><title>Admin — Prepass</title></svelte:head>
 
 {#if unauthorized}
   <h1>Admin</h1>
-  <div class="card">
+  <Card>
     <h3>Not authorized</h3>
     <p class="muted">Only admins and moderators can see this page.</p>
     <p><a href="/statements">Back to browse</a></p>
-  </div>
+  </Card>
 {:else}
   <h1>Admin</h1>
   <p class="muted">
@@ -322,284 +372,345 @@
   </p>
 
   {#if error}
-    <div class="error-box">{error}</div>
+    <Alert tone="danger">{error}</Alert>
   {/if}
   {#if notice}
-    <div class="notice-box">{notice}</div>
+    <Alert tone="success">{notice}</Alert>
   {/if}
 
   {#if loading}
-    <p class="muted">Loading…</p>
+    <p class="muted" role="status">Loading…</p>
   {:else}
     {#if stats}
       <h2>Overview</h2>
       <div class="admin-grid">
-        <div class="card">
+        <Card>
           <h3>Users</h3>
           <p class="big-number">{stats.users}</p>
-        </div>
-        <div class="card">
+        </Card>
+        <Card>
           <h3>Submissions</h3>
           <p class="big-number">{stats.submissions.total}</p>
-          <p class="muted">
+          <p class="muted stat-note">
             {stats.submissions.scored} scored · {stats.submissions.failed} failed ·
             {stats.submissions.queued + stats.submissions.compiling + stats.submissions.running} in-flight
           </p>
-        </div>
-        <div class="card">
+        </Card>
+        <Card>
           <h3>Throughput</h3>
           <p class="big-number">{stats.submissions.last_hour}</p>
-          <p class="muted">last hour · {stats.submissions.last_24h} in 24h · {stats.submissions.last_7d} in 7d</p>
-        </div>
-        <div class="card">
+          <p class="muted stat-note">last hour · {stats.submissions.last_24h} in 24h · {stats.submissions.last_7d} in 7d</p>
+        </Card>
+        <Card>
           <h3>Queue depth</h3>
           <p class="big-number">{stats.queue_depth === null ? '—' : stats.queue_depth}</p>
-          <p class="muted">{stats.queue_depth === null ? 'queue unreachable / unconfigured' : 'jobs waiting'}</p>
-        </div>
-        <div class="card">
+          <p class="muted stat-note">{stats.queue_depth === null ? 'queue unreachable / unconfigured' : 'jobs waiting'}</p>
+        </Card>
+        <Card>
           <h3>Processing</h3>
           <p class="big-number">{stats.processing_depth === null ? '—' : stats.processing_depth}</p>
-          <p class="muted">{stats.processing_depth === null ? 'queue unreachable / unconfigured' : 'jobs claimed by workers'}</p>
-        </div>
-        <div class="card">
+          <p class="muted stat-note">{stats.processing_depth === null ? 'queue unreachable / unconfigured' : 'jobs claimed by workers'}</p>
+        </Card>
+        <Card>
           <h3>Judge runs</h3>
           <p class="big-number">{stats.judge_runs.total}</p>
-          <p class="muted">last 24h: {stats.judge_runs.last_24h} · avg {formatDuration(stats.judge_runs.avg_duration_ms)}</p>
-        </div>
+          <p class="muted stat-note">last 24h: {stats.judge_runs.last_24h} · avg {formatDuration(stats.judge_runs.avg_duration_ms)}</p>
+        </Card>
       </div>
     {/if}
 
     <h2>Rate limits</h2>
     {#if rateLimits.length === 0}
-      <div class="card"><p class="muted">No rate-limit keys configured.</p></div>
+      <Card><p class="muted empty-note">No rate-limit keys configured.</p></Card>
     {:else}
-      <div class="card" style="overflow-x: auto;">
-        <table class="results-table">
-          <thead>
-            <tr>
-              <th>limit</th>
-              <th>value</th>
-              <th>last changed</th>
-              {#if isAdmin}<th></th>{/if}
-            </tr>
-          </thead>
-          <tbody>
-            {#each rateLimits as entry (entry.key)}
-              <tr>
-                <td>
-                  <strong>{RATE_LIMIT_LABELS[entry.key] ?? entry.key}</strong>
-                  <div class="muted" style="font-size: 0.78rem;">{entry.key}</div>
-                </td>
-                <td>
-                  {#if isAdmin}
-                    <span style="display:flex; gap: 6px; align-items: center;">
-                      <input
+      <Card>
+        <div class="table-scroll">
+          <Table columns={RATE_LIMIT_COLUMNS} rows={rateLimits} rowKey={(r) => r.key}>
+            {#snippet cell(entry)}
+              <td>
+                <strong>{RATE_LIMIT_LABELS[entry.key] ?? entry.key}</strong>
+                <div class="muted rate-key">{entry.key}</div>
+              </td>
+              <td>
+                {#if isAdmin}
+                  <span class="rate-edit">
+                    <span class="rate-input">
+                      <Input
                         type="number"
                         min="1"
                         max="1000"
                         bind:value={rateLimitDrafts[entry.key]}
                         disabled={rateLimitBusyKey === entry.key}
-                        style="width: 90px;"
                         aria-label="{RATE_LIMIT_LABELS[entry.key] ?? entry.key} value"
                       />
-                      <button
-                        class="btn btn-sm"
-                        type="button"
-                        disabled={rateLimitBusyKey === entry.key}
-                        onclick={() => saveRateLimit(entry)}
-                      >
-                        {rateLimitBusyKey === entry.key ? 'Saving…' : 'Save'}
-                      </button>
                     </span>
-                  {:else}
-                    <strong>{entry.value}</strong>
-                  {/if}
-                </td>
-                <td class="muted" style="font-size: 0.82rem;">
-                  {#if entry.updated_by}
-                    by {entry.updated_by.handle} · {new Date(entry.updated_at).toLocaleString()}
-                  {:else}
-                    never changed since the default
-                  {/if}
-                </td>
-                {#if isAdmin}<td></td>{/if}
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-        <p class="muted" style="margin: 10px 0 0; font-size: 0.8rem;">
+                    <Button
+                      size="sm"
+                      disabled={rateLimitBusyKey === entry.key}
+                      onclick={() => saveRateLimit(entry)}
+                    >
+                      {rateLimitBusyKey === entry.key ? 'Saving…' : 'Save'}
+                    </Button>
+                  </span>
+                {:else}
+                  <strong>{entry.value}</strong>
+                {/if}
+              </td>
+              <td class="muted changed-cell">
+                {#if entry.updated_by}
+                  by {entry.updated_by.handle} · {new Date(entry.updated_at).toLocaleString()}
+                {:else}
+                  never changed since the default
+                {/if}
+              </td>
+            {/snippet}
+          </Table>
+        </div>
+        <p class="muted rate-footnote">
           Per-user per-hour budgets enforced on write endpoints; every edit is audited (docs/PLAN.md
           §1 decision 11/17). Changes take effect on the next request.
         </p>
-      </div>
+      </Card>
     {/if}
 
     <h2>Users</h2>
-    <div class="tabs">
-      {#each ['all', ...ROLES] as r (r)}
-        <button class:active={usersRoleFilter === r} type="button" onclick={() => setUsersRoleFilter(r as UserRole | 'all')}>
-          {r === 'all' ? 'All' : r}
-        </button>
-      {/each}
-    </div>
+    <Tabs
+      tabs={ROLE_FILTER_TABS}
+      bind:value={usersRoleTab}
+      onchange={onUsersRoleChange}
+      ariaLabel="Filter users by role"
+    />
 
     {#if users && users.items.length === 0}
-      <div class="card"><p class="muted">No users match this filter.</p></div>
+      <Card><p class="muted empty-note">No users match this filter.</p></Card>
     {:else if users}
-      <div class="card" style="overflow-x: auto;">
-        <table class="results-table">
-          <thead>
-            <tr><th>handle</th><th>email</th><th>role</th><th>joined</th>{#if isAdmin}<th>password</th>{/if}</tr>
-          </thead>
-          <tbody>
-            {#each users.items as u (u.id)}
-              <tr>
-                <td>{u.handle}</td>
-                <td class="muted">{u.email}</td>
-                <td>
-                  {#if isAdmin && u.id !== (user?.id ?? '')}
-                    <select
+      <Card>
+        <div class="table-scroll">
+          <Table columns={visibleUserColumns} rows={users.items} rowKey={(u) => u.id}>
+            {#snippet cell(u)}
+              <td>{u.handle}</td>
+              <td class="muted">{u.email}</td>
+              <td>
+                {#if isAdmin && u.id !== (user?.id ?? '')}
+                  <span class="role-edit">
+                    <Select
+                      options={ROLES.map((r) => ({ value: r, label: r }))}
                       bind:value={roleDrafts[u.id]}
                       disabled={roleBusyId === u.id}
+                      aria-label={`Role for ${u.handle}`}
                       onchange={() => saveRole(u)}
-                    >
-                      {#each ROLES as r (r)}
-                        <option value={r}>{r}</option>
-                      {/each}
-                    </select>
+                    />
                     {#if roleBusyId === u.id}
-                      <span class="muted" style="font-size: 0.8rem;">saving…</span>
+                      <span class="muted saving-note">saving…</span>
                     {/if}
+                  </span>
+                {:else}
+                  <Badge tone="neutral">{u.role}</Badge>
+                {/if}
+              </td>
+              <td class="muted date-cell">{new Date(u.created_at).toLocaleDateString()}</td>
+              {#if isAdmin}
+                <td>
+                  {#if u.id !== (user?.id ?? '')}
+                    <Button variant="secondary" size="sm" onclick={() => openReset(u)}>
+                      Reset password
+                    </Button>
                   {:else}
-                    <span class="badge status">{u.role}</span>
+                    <span class="muted saving-note">—</span>
                   {/if}
                 </td>
-                <td class="muted">{new Date(u.created_at).toLocaleDateString()}</td>
-                {#if isAdmin}
-                  <td>
-                    {#if u.id !== (user?.id ?? '')}
-                      <button class="btn secondary btn-sm" type="button" onclick={() => openReset(u)}>
-                        Reset password
-                      </button>
-                    {:else}
-                      <span class="muted" style="font-size: 0.8rem;">—</span>
-                    {/if}
-                  </td>
-                {/if}
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-
-      {#if usersTotalPages > 1}
-        <div class="pagination">
-          <button class="btn secondary btn-sm" onclick={() => goToUsersPage(usersPage - 1)} disabled={usersPage <= 1}>Previous</button>
-          <span class="muted">Page {users.page} of {usersTotalPages}</span>
-          <button class="btn secondary btn-sm" onclick={() => goToUsersPage(usersPage + 1)} disabled={usersPage >= usersTotalPages}>Next</button>
+              {/if}
+            {/snippet}
+          </Table>
         </div>
-      {/if}
+      </Card>
+
+      <Pagination bind:page={usersPage} pageCount={usersTotalPages} onchange={onUsersPageChange} label="User pages" />
     {/if}
 
     <h2>Recent activity</h2>
-    <p class="muted" style="font-size: 0.85rem;">
+    <p class="muted audit-intro">
       Privileged mutations: role changes, rate-limit edits, password resets.
     </p>
-    <div style="display:flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px;">
-      <label for="audit-action-filter" class="muted" style="font-size: 0.85rem;">Filter by action</label>
-      <input
-        id="audit-action-filter"
-        type="text"
-        placeholder="e.g. role_changed"
-        bind:value={auditActionFilter}
-        onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyAuditFilter(); } }}
-        style="max-width: 220px;"
-      />
-      <button class="btn secondary btn-sm" type="button" onclick={applyAuditFilter}>Apply</button>
+    <div class="audit-filter">
+      <div class="audit-filter-field">
+        <Input
+          bind:value={auditActionFilter}
+          label="Filter by action"
+          type="text"
+          placeholder="e.g. role_changed"
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              applyAuditFilter();
+            }
+          }}
+        />
+      </div>
+      <Button variant="secondary" size="sm" onclick={applyAuditFilter}>Apply</Button>
     </div>
 
     {#if auditEvents && auditEvents.items.length === 0}
-      <div class="card"><p class="muted">No audit events{auditActionFilter ? ' match this filter' : ' yet'}.</p></div>
+      <Card><p class="muted empty-note">No audit events{auditActionFilter ? ' match this filter' : ' yet'}.</p></Card>
     {:else if auditEvents}
-      <div class="card" style="overflow-x: auto;">
-        <table class="results-table">
-          <thead>
-            <tr><th>time</th><th>actor</th><th>action</th><th>target</th><th>detail</th></tr>
-          </thead>
-          <tbody>
-            {#each auditEvents.items as event (event.id)}
-              <tr>
-                <td class="muted" style="font-size: 0.82rem; white-space: nowrap;">
-                  {new Date(event.created_at).toLocaleString()}
-                </td>
-                <td>{event.actor_handle ?? 'system'}</td>
-                <td><span class="badge status">{actionLabel(event.action)}</span></td>
-                <td class="muted" style="font-size: 0.82rem;">{targetLabel(event)}</td>
-                <td class="muted" style="font-size: 0.82rem;">{detailSummary(event)}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-
-      {#if auditTotalPages > 1}
-        <div class="pagination">
-          <button class="btn secondary btn-sm" onclick={() => goToAuditPage(auditPage - 1)} disabled={auditPage <= 1}>Previous</button>
-          <span class="muted">Page {auditEvents.page} of {auditTotalPages}</span>
-          <button class="btn secondary btn-sm" onclick={() => goToAuditPage(auditPage + 1)} disabled={auditPage >= auditTotalPages}>Next</button>
+      <Card>
+        <div class="table-scroll">
+          <Table columns={AUDIT_COLUMNS} rows={auditEvents.items} rowKey={(e) => e.id}>
+            {#snippet cell(event)}
+              <td class="muted time-cell">
+                {new Date(event.created_at).toLocaleString()}
+              </td>
+              <td>{event.actor_handle ?? 'system'}</td>
+              <td><Badge tone="neutral">{actionLabel(event.action)}</Badge></td>
+              <td class="muted small-cell">{targetLabel(event)}</td>
+              <td class="muted small-cell">{detailSummary(event)}</td>
+            {/snippet}
+          </Table>
         </div>
-      {/if}
+      </Card>
+
+      <Pagination bind:page={auditPage} pageCount={auditTotalPages} onchange={onAuditPageChange} label="Audit event pages" />
     {/if}
   {/if}
 
   {#if resetTarget}
-    <div
-      class="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Reset password for {resetTarget.handle}"
-      tabindex="-1"
-      onclick={(e) => {
-        if (e.target === e.currentTarget && !resetBusy) closeReset();
-      }}
-      onkeydown={(e) => {
-        if (e.key === 'Escape' && !resetBusy) closeReset();
-      }}
+    <Modal
+      bind:open={resetOpen}
+      title={resetPhase === 'confirm'
+        ? `Reset password for ${resetTarget.handle}?`
+        : `Temporary password for ${resetTarget.handle}`}
+      dismissible={!resetBusy}
+      onclose={closeReset}
     >
-      <div class="card modal-card" style="max-width: 480px;">
-        {#if resetPhase === 'confirm'}
-          <h3>Reset password for {resetTarget.handle}?</h3>
-          <p class="muted">
-            A strong one-time temporary password will be generated server-side and shown once.
-            All of {resetTarget.handle}'s current sessions are invalidated immediately — they must
-            sign in with the temporary password and should change it right away.
-          </p>
-          <div style="display:flex; gap: 8px; justify-content: flex-end; margin-top: 14px;">
-            <button class="btn secondary" type="button" onclick={closeReset} disabled={resetBusy}>Cancel</button>
-            <button class="btn" type="button" onclick={doReset} disabled={resetBusy}>
-              {resetBusy ? 'Generating…' : 'Generate temporary password'}
-            </button>
-          </div>
-        {:else if resetResult}
-          <h3>Temporary password for {resetTarget.handle}</h3>
-          <p class="muted" style="font-size: 0.85rem;">
-            Shown <strong>once</strong> — only its Argon2id hash is stored; it is never kept in
-            plaintext and never written to the audit log. Copy it now: closing this dialog loses it.
-          </p>
-          <div style="display:flex; gap: 8px; align-items: center; margin: 12px 0;">
-            <code
-              style="flex: 1; padding: 10px 12px; border: 1px solid var(--color-border); border-radius: var(--radius-xl);
-                     font-size: 1rem; word-break: break-all; background: var(--color-subtle-bg); color: var(--color-text);"
-            >{resetResult.temp_password}</code>
-            <button class="btn secondary btn-sm" type="button" onclick={copyTempPassword}>
-              {resetCopied ? 'Copied ✓' : 'Copy'}
-            </button>
-          </div>
-          <div style="display:flex; justify-content: flex-end;">
-            <button class="btn" type="button" onclick={closeReset}>Done</button>
-          </div>
-        {/if}
-      </div>
-    </div>
+      {#if resetPhase === 'confirm'}
+        <p class="muted reset-copy">
+          A strong one-time temporary password will be generated server-side and shown once.
+          All of {resetTarget.handle}'s current sessions are invalidated immediately — they must
+          sign in with the temporary password and should change it right away.
+        </p>
+        <div class="reset-actions">
+          <Button variant="secondary" onclick={closeReset} disabled={resetBusy}>Cancel</Button>
+          <Button onclick={doReset} disabled={resetBusy}>
+            {resetBusy ? 'Generating…' : 'Generate temporary password'}
+          </Button>
+        </div>
+      {:else if resetResult}
+        <p class="muted reset-copy">
+          Shown <strong>once</strong> — only its Argon2id hash is stored; it is never kept in
+          plaintext and never written to the audit log. Copy it now: closing this dialog loses it.
+        </p>
+        <div class="temp-row">
+          <code class="temp-password">{resetResult.temp_password}</code>
+          <Button variant="secondary" size="sm" onclick={copyTempPassword}>
+            {resetCopied ? 'Copied ✓' : 'Copy'}
+          </Button>
+        </div>
+        <div class="reset-actions reset-actions--end">
+          <Button onclick={closeReset}>Done</Button>
+        </div>
+      {/if}
+    </Modal>
   {/if}
 {/if}
+
+<style>
+  .admin-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: var(--space-3);
+  }
+  .big-number {
+    font-size: var(--text-2xl);
+    font-weight: 700;
+    margin: var(--space-1) 0 2px;
+  }
+  .stat-note {
+    margin: 0;
+    font-size: var(--text-xs);
+  }
+  .empty-note {
+    margin: 0;
+  }
+  .rate-key {
+    font-size: 0.78rem;
+  }
+  .rate-edit {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .rate-input {
+    width: 90px;
+  }
+  .changed-cell {
+    font-size: 0.82rem;
+  }
+  .rate-footnote {
+    margin: 10px 0 0;
+    font-size: 0.8rem;
+  }
+  .role-edit {
+    display: flex;
+    gap: var(--space-2);
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .saving-note {
+    font-size: 0.8rem;
+  }
+  .date-cell {
+    white-space: nowrap;
+  }
+  .audit-intro {
+    font-size: 0.85rem;
+  }
+  .audit-filter {
+    display: flex;
+    gap: var(--space-2);
+    align-items: flex-end;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .audit-filter-field {
+    max-width: 220px;
+    flex: 1;
+  }
+  .time-cell {
+    font-size: 0.82rem;
+    white-space: nowrap;
+  }
+  .small-cell {
+    font-size: 0.82rem;
+  }
+  .reset-copy {
+    font-size: 0.85rem;
+    margin-top: 0;
+  }
+  .reset-actions {
+    display: flex;
+    gap: var(--space-2);
+    justify-content: flex-end;
+    margin-top: var(--space-4);
+    flex-wrap: wrap;
+  }
+  .temp-row {
+    display: flex;
+    gap: var(--space-2);
+    align-items: center;
+    margin: var(--space-3) 0;
+    flex-wrap: wrap;
+  }
+  .temp-password {
+    flex: 1;
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-xl);
+    font-size: 1rem;
+    word-break: break-all;
+    background: var(--color-subtle-bg);
+    color: var(--color-text);
+    font-family: var(--font-mono);
+  }
+</style>

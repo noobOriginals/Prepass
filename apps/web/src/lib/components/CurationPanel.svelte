@@ -1,6 +1,9 @@
 <script lang="ts">
+  // Curation status panel (Phase 14 migration): kit Card/Alert/Button;
+  // state flow and API calls unchanged.
   import { onMount } from 'svelte';
   import { api } from '#lib/api';
+  import { Alert, Button, Card } from '#lib/components/ui';
   import type { AuthorStatement, CurationRequest } from '#lib/types';
 
   let { statement }: { statement: AuthorStatement } = $props();
@@ -45,24 +48,24 @@
   }
 </script>
 
-<div class="card">
+<Card>
   <h2>Curation</h2>
 
   {#if !isPublished}
-    <p class="muted" style="margin: 0;">
+    <p class="muted panel-note">
       Publish this statement first — curation review happens on published statements.
     </p>
   {:else if isCurated}
-    <div class="ok-box">
+    <Alert tone="success">
       <strong>Curator-verified ✓</strong> This statement was approved by a curator and now lives in the
       Curated category. The author remains the original uploader.
-    </div>
+    </Alert>
   {:else if loading}
-    <p class="muted" style="margin: 0;">Loading curation status…</p>
+    <p class="muted panel-note">Loading curation status…</p>
   {:else}
     {#if latest}
       {#if latest.decision === 'pending'}
-        <div class="notice">
+        <Alert tone="info">
           {#if latest.reference_solution_passed === null}
             <strong>Auto-check running…</strong> The reference solution is being run against all
             subtasks. This usually takes a moment.
@@ -70,54 +73,78 @@
             <strong>Under curator review.</strong>
             The reference solution passed the auto-check — the curator is reviewing the statement now.
           {/if}
-        </div>
-        <p class="muted" style="margin: 8px 0 0; font-size: 0.85rem;">
+        </Alert>
+        <p class="muted panel-meta">
           Submitted {formatDate(latest.created_at)} · {latest.reference_solution_passed === null ? 'auto-check in progress' : 'auto-check passed'}
         </p>
       {:else if latest.decision === 'rejected'}
-        <div class="error-box">
+        <Alert tone="danger">
           <strong>Rejected</strong>
           {#if latest.note}
-            <div style="margin-top: 8px; white-space: pre-wrap; font-size: 0.85rem;">{latest.note}</div>
+            <div class="reject-note">{latest.note}</div>
           {:else}
-            <div style="margin-top: 4px;">No feedback was provided.</div>
+            <div class="reject-note-small">No feedback was provided.</div>
           {/if}
-        </div>
-        <p class="muted" style="margin: 8px 0 0; font-size: 0.85rem;">
+        </Alert>
+        <p class="muted panel-meta">
           Fix the statement and resubmit — the reference solution will be checked again.
         </p>
       {:else}
-        <div class="ok-box">
+        <Alert tone="success">
           <strong>Approved ✓</strong> The curator approved this statement.
-        </div>
+        </Alert>
       {/if}
     {:else}
-      <p class="muted" style="margin: 0 0 12px;">
+      <p class="muted panel-note">
         Submit this statement for curation: the reference solution is run against all subtasks in a
         sandbox, then a curator reviews the statement text, scorer and subtasks. Approval moves it
         to the Curated category (author stays the original uploader).
       </p>
       {#if noSolutions}
-        <p class="muted" style="margin: 0; font-size: 0.85rem;">
+        <p class="muted panel-note-small">
           Add at least one reference solution (matching the statement language) before submitting.
         </p>
       {/if}
     {/if}
 
     {#if error}
-      <div class="error-box" style="margin-top: 12px;">{error}</div>
+      <Alert tone="danger">{error}</Alert>
     {/if}
 
     {#if latest?.decision !== 'pending' && !isCurated}
-      <button
-        class="btn"
-        type="button"
-        disabled={busy || noSolutions}
-        onclick={submitForCuration}
-        style="margin-top: 12px;"
-      >
-        {busy ? 'Submitting…' : latest?.decision === 'rejected' ? 'Resubmit statement' : 'Submit for curation'}
-      </button>
+      <div class="panel-submit">
+        <Button
+          disabled={busy || noSolutions}
+          onclick={submitForCuration}
+        >
+          {busy ? 'Submitting…' : latest?.decision === 'rejected' ? 'Resubmit statement' : 'Submit for curation'}
+        </Button>
+      </div>
     {/if}
   {/if}
-</div>
+</Card>
+
+<style>
+  .panel-note {
+    margin: 0;
+  }
+  .panel-note-small {
+    margin: 0;
+    font-size: 0.85rem;
+  }
+  .panel-meta {
+    margin: var(--space-2) 0 0;
+    font-size: 0.85rem;
+  }
+  .reject-note {
+    margin-top: var(--space-2);
+    white-space: pre-wrap;
+    font-size: 0.85rem;
+  }
+  .reject-note-small {
+    margin-top: 4px;
+  }
+  .panel-submit {
+    margin-top: var(--space-3);
+  }
+</style>

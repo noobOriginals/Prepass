@@ -5,6 +5,7 @@
   // (id auto-generated when not provided, so label/input stay wired).
   // Extra attributes (name, min, max, step, autocomplete, aria-*, ...) pass
   // through via rest props.
+  import type { HTMLInputAttributes } from 'svelte/elements';
   import { cn } from './cn';
   import { uniqueId } from './ids';
 
@@ -27,7 +28,10 @@
     required?: boolean;
     id?: string;
     class?: string;
-  } = $props();
+    // Phase 14: type the pass-through attributes (aria-*, name, min, max,
+    // step, autocomplete, on* handlers, ...) so callers stay type-checked —
+    // the runtime spread already supported them, the prop type did not.
+  } & HTMLInputAttributes = $props();
 
   // Stable per instance; follows an explicit `id` prop if the caller changes it.
   const generatedId = uniqueId('pp-input');
@@ -63,7 +67,9 @@
   .pp-input {
     width: 100%;
     padding: var(--space-2);
-    border: 1px solid var(--color-border);
+    /* Phase 14 (Phase 13 deferred item): stronger border so the control
+       boundary is identifiable (WCAG 1.4.11 direction). */
+    border: 1px solid var(--color-border-strong);
     border-radius: var(--radius-md);
     font: inherit;
     background: var(--color-surface);

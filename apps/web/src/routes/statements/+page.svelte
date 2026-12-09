@@ -2,13 +2,29 @@
   import { onMount } from 'svelte';
   import { api } from '#lib/api';
   import type { Page, StatementCategory, StatementSummary } from '#lib/types';
+  import {
+    Alert,
+    Badge,
+    Button,
+    Card,
+    EmptyState,
+    Pagination,
+    Skeleton,
+    Tabs,
+    type TabItem
+  } from '#lib/components/ui';
 
-  const TABS: { value: StatementCategory; label: string }[] = [
-    { value: 'curated', label: 'Curated' },
-    { value: 'user_uploaded', label: 'User-created' }
+  const TABS: TabItem[] = [
+    { id: 'curated', label: 'Curated' },
+    { id: 'user_uploaded', label: 'User-created' }
   ];
 
-  let category = $state<StatementCategory>('curated');
+  // Tabs binds a plain string; `category` is the narrowed view the API call
+  // uses. Mount-time default selection does NOT fire onchange (Phase 13
+  // fix), so the initial load below stays the single fetch.
+  let tab = $state('curated');
+  const category = $derived(tab as StatementCategory);
+
   let pageData = $state<Page<StatementSummary> | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
@@ -29,8 +45,7 @@
     }
   }
 
-  function setTab(c: StatementCategory) {
-    category = c;
+  function onTabChange(): void {
     pageNum = 1;
     load();
   }
@@ -54,54 +69,82 @@
 <h1>Browse statements</h1>
 <p class="muted">Everything below is published and safe to read. The example subtask is visible; hidden subtasks never leave the server.</p>
 
-<div class="tabs">
-  {#each TABS as tab (tab.value)}
-    <button class:active={category === tab.value} type="button" onclick={() => setTab(tab.value)}>
-      {tab.label}
-    </button>
-  {/each}
-</div>
+<Tabs tabs={TABS} bind:value={tab} onchange={onTabChange} ariaLabel="Statement categories" />
 
 {#if loading}
-  <p class="muted">Loading…</p>
-{:else if error}
-  <div class="error-box">{error}</div>
-{:else if !pageData || pageData.items.length === 0}
-  <div class="card">
-    <h3>No statements in this tab yet</h3>
-    <p class="muted">
-      {category === 'curated'
-        ? 'Curated statements are reviewed by a curator before publishing.'
-        : 'No user-created statements have been published yet. Be the first — authors can create their own under the Statements page.'}
-    </p>
-    <a class="btn secondary" href="/statements/new">New statement</a>
+  <p class="sr-only" role="status">Loading…</p>
+  <div class="card-list" aria-hidden="true">
+    {#each [0, 1, 2] as i (i)}
+      <div class="skel-card">
+        <Skeleton width="55%" height="18px" />
+        <Skeleton width="85%" height="12px" />
+        <Skeleton width="40%" height="12px" />
+      </div>
+    {/each}
   </div>
+{:else if error}
+  <Alert tone="danger">{error}</Alert>
+{:else if !pageData || pageData.items.length === 0}
+  <EmptyState
+    title="No statements in this tab yet"
+    message={category === 'curated'
+      ? 'Curated statements are reviewed by a curator before publishing.'
+      : 'No user-created statements have been published yet. Be the first — authors can create their own under the Statements page.'}
+  >
+    <Button href="/statements/new" variant="secondary">New statement</Button>
+  </EmptyState>
 {:else}
-  <div class="cards">
+  <div class="card-list">
     {#each pageData.items as stmt (stmt.slug)}
-      <a class="card" href={`/statements/${stmt.slug}`} style="display:block; text-decoration:none; color:inherit;">
-        <div style="display:flex; justify-content: space-between; align-items:flex-start; gap: 12px;">
-          <h3 style="margin:0;">{stmt.title}</h3>
-          <span class="badge {stmt.category}">
-            {stmt.category === 'curated' ? 'Curator-verified' : 'Not curator-verified'}
-          </span>
-        </div>
-        <p class="muted" style="margin: 8px 0 0; font-size: 0.88rem;">
-          {stmt.language.toUpperCase()} · {stmt.io_mode} I/O · by {stmt.author_handle}
-          · {formatDate(stmt.created_at)}
-        </p>
-        <p class="muted" style="margin: 4px 0 0; font-size: 0.82rem;">
-          1 example subtask (visible) · {stmt.hidden_subtask_count} hidden subtask{stmt.hidden_subtask_count === 1 ? '' : 's'}
-        </p>
+      <a class="card-link" href={`/statements/${stmt.slug}`}>
+        <Card>
+          <div class="stmt-head">
+            <h3>{stmt.title}</h3>
+            <Badge tone={stmt.category === 'curated' ? 'success' : 'warning'}>
+              {stmt.category === 'curated' ? 'Curator-verified' : 'Not curator-verified'}
+            </Badge>
+          </div>
+          <p class="muted stmt-meta">
+            {stmt.language.toUpperCase()} · {stmt.io_mode} I/O · by {stmt.author_handle}
+            · {formatDate(stmt.created_at)}
+          </p>
+          <p class="muted stmt-subs">
+            1 example subtask (visible) · {stmt.hidden_subtask_count} hidden subtask{stmt.hidden_subtask_count === 1 ? '' : 's'}
+          </p>
+        </Card>
       </a>
     {/each}
   </div>
 
-  {#if totalPages > 1}
-    <div class="pagination">
-      <button class="btn secondary btn-sm" onclick={() => goToPage(pageNum - 1)} disabled={pageNum <= 1}>Previous</button>
-      <span class="muted">Page {pageData.page} of {totalPages}</span>
-      <button class="btn secondary btn-sm" onclick={() => goToPage(pageNum + 1)} disabled={pageNum >= totalPages}>Next</button>
-    </div>
-  {/if}
+  <Pagination bind:page={pageNum} pageCount={totalPages} onchange={goToPage} label="Statements pages" />
 {/if}
+
+<style>
+  .skel-card {
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-xl);
+    padding: var(--space-4) var(--space-5);
+    display: grid;
+    gap: var(--space-2);
+    justify-items: start;
+  }
+  .stmt-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+  }
+  .stmt-head h3 {
+    margin: 0;
+  }
+  .stmt-meta {
+    margin: var(--space-2) 0 0;
+    font-size: 0.88rem;
+  }
+  .stmt-subs {
+    margin: 4px 0 0;
+    font-size: 0.82rem;
+  }
+</style>

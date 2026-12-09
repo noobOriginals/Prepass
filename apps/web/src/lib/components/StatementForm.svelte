@@ -1,7 +1,15 @@
 <script lang="ts">
+  // Authoring form (Phase 14 migration): kit Input/Textarea/Select/Button/
+  // Badge/Alert + token-driven scoped subtask cards. Validation, payload
+  // building, and API flow are unchanged from the pre-migration form.
+  //
+  // Numeric draft fields are stored as STRINGS (what <input> editing produces
+  // and what the kit Input binds); validate()/buildPayload() coerce with
+  // Number() exactly as before, so validation messages are identical.
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { api } from '#lib/api';
+  import { Alert, Badge, Button, Input, Select, Textarea, type SelectOption } from '#lib/components/ui';
   import type {
     AuthorStatement,
     ComparisonType,
@@ -17,16 +25,38 @@
 
   interface SubtaskDraft {
     is_example: boolean;
-    weight: number | '';
-    time_target_ms: number | '';
-    time_limit_ms: number | '';
-    memory_limit_mb: number | '';
+    weight: string;
+    time_target_ms: string;
+    time_limit_ms: string;
+    memory_limit_mb: string;
     comparison: ComparisonType;
-    tolerance: number | '';
+    tolerance: string;
     input_text: string;
     expected_output: string;
     evaluator_source: string;
   }
+
+  const LANGUAGE_OPTIONS: SelectOption[] = [
+    { value: 'python', label: 'Python' },
+    { value: 'cpp', label: 'C++' },
+    { value: 'java', label: 'Java' },
+    { value: 'rust', label: 'Rust' },
+    { value: 'c', label: 'C' },
+    { value: 'go', label: 'Go' }
+  ];
+
+  const IOMODE_OPTIONS: SelectOption[] = [
+    { value: 'stdin', label: 'stdin / stdout' },
+    { value: 'files', label: 'files (API only — not supported in the UI yet)', disabled: true },
+    { value: 'both', label: 'both (API only — not supported in the UI yet)', disabled: true }
+  ];
+
+  const COMPARISON_OPTIONS: SelectOption[] = [
+    { value: 'exact', label: 'Exact' },
+    { value: 'numeric_tolerance', label: 'Numeric tolerance' },
+    { value: 'unordered_lines', label: 'Unordered lines' },
+    { value: 'custom_evaluator', label: 'Custom evaluator' }
+  ];
 
   let {
     mode,
@@ -51,10 +81,10 @@
   function draftFor(overrides: Partial<SubtaskDraft> = {}): SubtaskDraft {
     return {
       is_example: false,
-      weight: 1,
-      time_target_ms: 100,
-      time_limit_ms: 500,
-      memory_limit_mb: 256,
+      weight: '1',
+      time_target_ms: '100',
+      time_limit_ms: '500',
+      memory_limit_mb: '256',
       comparison: 'exact',
       tolerance: '',
       input_text: '',
@@ -67,12 +97,12 @@
   function draftFromSubtask(s: SubtaskAuthor): SubtaskDraft {
     return {
       is_example: s.is_example,
-      weight: s.weight,
-      time_target_ms: s.time_target_ms,
-      time_limit_ms: s.time_limit_ms,
-      memory_limit_mb: s.memory_limit_mb,
+      weight: String(s.weight),
+      time_target_ms: String(s.time_target_ms),
+      time_limit_ms: String(s.time_limit_ms),
+      memory_limit_mb: String(s.memory_limit_mb),
       comparison: s.comparison,
-      tolerance: s.tolerance ?? '',
+      tolerance: s.tolerance !== null ? String(s.tolerance) : '',
       input_text: s.input_text ?? '',
       expected_output: s.expected_output ?? '',
       evaluator_source: s.evaluator_source ?? ''
@@ -205,140 +235,177 @@
 
 <form onsubmit={(e) => { e.preventDefault(); submit(); }}>
   {#if error}
-    <div class="error-box">{error}</div>
+    <Alert tone="danger">{error}</Alert>
   {/if}
   {#if saved}
-    <div class="ok-box">Saved — changes are live.</div>
+    <Alert tone="success">Saved — changes are live.</Alert>
   {/if}
 
-  <label for="title">Title</label>
-  <input type="text" id="title" bind:value={title} maxlength={200} required placeholder="Add two numbers" />
-
-  {#if mode === 'create'}
-    <label for="slug">Slug (optional)</label>
-    <input type="text" id="slug" bind:value={slug} placeholder="auto-generated from the title" />
-    <p class="muted" style="font-size: 0.75rem; margin: 4px 0 0;">Lowercase letters, digits and hyphens. Leave empty to auto-generate.</p>
-  {:else}
-    <p class="muted" style="margin: 10px 0 0; font-size: 0.8rem;">Slug: <code>{slug}</code> (immutable)</p>
-  {/if}
-
-  <label for="md">Statement text (markdown)</label>
-  <textarea id="md" rows="7" bind:value={statement_md} required placeholder="Read two integers from stdin and print their sum."></textarea>
-
-  <div class="row">
-    <div>
-      <label for="lang">Language</label>
-      <select id="lang" bind:value={language}>
-        <option value="python">Python</option>
-        <option value="cpp">C++</option>
-        <option value="java">Java</option>
-        <option value="rust">Rust</option>
-        <option value="c">C</option>
-        <option value="go">Go</option>
-      </select>
-    </div>
-    <div>
-      <label for="io">I/O mode</label>
-      <select id="io" bind:value={io_mode}>
-        <option value="stdin">stdin / stdout</option>
-        <option value="files" disabled>files (API only — not supported in the UI yet)</option>
-        <option value="both" disabled>both (API only — not supported in the UI yet)</option>
-      </select>
-    </div>
+  <div class="form-field">
+    <Input bind:value={title} label="Title" type="text" maxlength={200} required placeholder="Add two numbers" />
   </div>
 
-  <details style="margin-top: 16px;">
-    <summary style="cursor: pointer; font-weight: 600; font-size: 0.9rem;">Reference solutions (optional)</summary>
-    <p class="muted" style="font-size: 0.8rem; margin: 6px 0 0;">
+  {#if mode === 'create'}
+    <div class="form-field">
+      <Input bind:value={slug} label="Slug (optional)" type="text" placeholder="auto-generated from the title" />
+      <p class="muted field-help">Lowercase letters, digits and hyphens. Leave empty to auto-generate.</p>
+    </div>
+  {:else}
+    <p class="muted slug-note">Slug: <code>{slug}</code> (immutable)</p>
+  {/if}
+
+  <div class="form-field">
+    <Textarea bind:value={statement_md} label="Statement text (markdown)" rows={7} required placeholder="Read two integers from stdin and print their sum." />
+  </div>
+
+  <div class="row">
+    <Select bind:value={language} options={LANGUAGE_OPTIONS} label="Language" />
+    <Select bind:value={io_mode} options={IOMODE_OPTIONS} label="I/O mode" />
+  </div>
+
+  <details class="ref-details">
+    <summary>Reference solutions (optional)</summary>
+    <p class="muted field-help">
       Used by the curation auto-check. Never shown to users, even in the example subtask.
     </p>
     <div class="row">
-      <div>
-        <label for="ref-lang">Language</label>
-        <select id="ref-lang" bind:value={refSolutionLang}>
-          <option value="python">Python</option>
-          <option value="cpp">C++</option>
-          <option value="java">Java</option>
-          <option value="rust">Rust</option>
-          <option value="c">C</option>
-          <option value="go">Go</option>
-        </select>
-      </div>
+      <Select bind:value={refSolutionLang} options={LANGUAGE_OPTIONS} label="Language" />
     </div>
-    <label for="ref-source">Source</label>
-    <textarea id="ref-source" rows="5" bind:value={refSource} placeholder="# reference implementation"></textarea>
+    <div class="form-field">
+      <Textarea bind:value={refSource} label="Source" rows={5} placeholder="# reference implementation" />
+    </div>
   </details>
 
-  <h3 style="margin-top: 28px;">Subtasks</h3>
+  <h3 class="subtasks-heading">Subtasks</h3>
   {#each subtasks as sub, i (i)}
-    <div class="subtask-card {sub.is_example ? 'example' : 'hidden-subtask'}">
+    <div class="subtask {sub.is_example ? 'subtask--example' : 'subtask--hidden'}">
       <div class="sub-head">
-        <label style="display:flex; align-items:center; gap:6px; font-size:0.95rem; margin:0;">
+        <label class="example-toggle">
           <input type="checkbox" bind:checked={sub.is_example} />
           Subtask {i + 1}
-          <span class="badge {sub.is_example ? 'curated' : 'status'}">
+          <Badge tone={sub.is_example ? 'success' : 'neutral'}>
             {sub.is_example ? 'Example — visible' : `Hidden #${i}`}
-          </span>
+          </Badge>
         </label>
-        <button type="button" class="btn ghost btn-sm" onclick={() => removeSubtask(i)}>Remove</button>
+        <Button variant="ghost" size="sm" onclick={() => removeSubtask(i)}>Remove</Button>
       </div>
 
-      <div class="row three" style="margin-top: 10px;">
-        <div>
-          <label for={`w-${i}`}>Weight</label>
-          <input type="number" id={`w-${i}`} min="0.01" max="100" step="0.1" bind:value={sub.weight} />
-        </div>
-        <div>
-          <label for={`t-${i}`}>Time target (ms)</label>
-          <input type="number" id={`t-${i}`} min="1" bind:value={sub.time_target_ms} />
-        </div>
-        <div>
-          <label for={`l-${i}`}>Time limit (ms)</label>
-          <input type="number" id={`l-${i}`} min="1" bind:value={sub.time_limit_ms} />
-        </div>
+      <div class="row three subtask-fields">
+        <Input bind:value={sub.weight} label="Weight" type="number" min="0.01" max="100" step="0.1" />
+        <Input bind:value={sub.time_target_ms} label="Time target (ms)" type="number" min="1" />
+        <Input bind:value={sub.time_limit_ms} label="Time limit (ms)" type="number" min="1" />
       </div>
-      <div class="row">
+      <div class="row subtask-fields">
         <div>
-          <label for={`m-${i}`}>Memory limit (MB)</label>
-          <input type="number" id={`m-${i}`} min="1" max={MAX_MEMORY_MB} bind:value={sub.memory_limit_mb} />
-          <p class="muted" style="font-size: 0.72rem; margin: 2px 0 0;">Max {MAX_MEMORY_MB} MB (harness-wide cap)</p>
+          <Input bind:value={sub.memory_limit_mb} label="Memory limit (MB)" type="number" min="1" max={MAX_MEMORY_MB} />
+          <p class="muted field-help">Max {MAX_MEMORY_MB} MB (harness-wide cap)</p>
         </div>
-        <div>
-          <label for={`c-${i}`}>Comparison</label>
-          <select id={`c-${i}`} bind:value={sub.comparison}>
-            <option value="exact">Exact</option>
-            <option value="numeric_tolerance">Numeric tolerance</option>
-            <option value="unordered_lines">Unordered lines</option>
-            <option value="custom_evaluator">Custom evaluator</option>
-          </select>
-        </div>
+        <Select bind:value={sub.comparison} options={COMPARISON_OPTIONS} label="Comparison" />
       </div>
 
       {#if sub.comparison === 'numeric_tolerance'}
-        <div>
-          <label for={`tol-${i}`}>Tolerance</label>
-          <input type="number" id={`tol-${i}`} min="0.000001" step="any" bind:value={sub.tolerance} placeholder="0.001" />
+        <div class="form-field">
+          <Input bind:value={sub.tolerance} label="Tolerance" type="number" min="0.000001" step="any" placeholder="0.001" />
         </div>
       {/if}
 
-      <label for={`in-${i}`}>Input</label>
-      <textarea id={`in-${i}`} rows="3" bind:value={sub.input_text} placeholder="stdin input for this subtask"></textarea>
+      <div class="form-field">
+        <Textarea bind:value={sub.input_text} label="Input" rows={3} placeholder="stdin input for this subtask" />
+      </div>
 
-      <label for={`out-${i}`}>Expected output</label>
-      <textarea id={`out-${i}`} rows="3" bind:value={sub.expected_output} placeholder="expected stdout"></textarea>
+      <div class="form-field">
+        <Textarea bind:value={sub.expected_output} label="Expected output" rows={3} placeholder="expected stdout" />
+      </div>
 
       {#if sub.comparison === 'custom_evaluator'}
-        <label for={`ev-${i}`}>Evaluator source (single file)</label>
-        <textarea id={`ev-${i}`} rows="5" bind:value={sub.evaluator_source} placeholder="# custom evaluator: reads the statement, submission output and expected output, and prints a JSON object with score and reason"></textarea>
+        <div class="form-field">
+          <Textarea bind:value={sub.evaluator_source} label="Evaluator source (single file)" rows={5} placeholder="# custom evaluator: reads the statement, submission output and expected output, and prints a JSON object with score and reason" />
+        </div>
       {/if}
     </div>
   {/each}
 
-  <button type="button" class="btn secondary" onclick={addSubtask} style="margin-top: 12px;">+ Add subtask</button>
+  <div class="add-subtask">
+    <Button variant="secondary" onclick={addSubtask}>+ Add subtask</Button>
+  </div>
 
-  <div style="margin-top: 22px; display:flex; gap: 10px;">
-    <button class="btn" type="submit" disabled={busy}>
+  <div class="form-submit">
+    <Button type="submit" disabled={busy}>
       {busy ? 'Submitting…' : mode === 'create' ? 'Create statement (draft)' : 'Save changes'}
-    </button>
+    </Button>
   </div>
 </form>
+
+<style>
+  /* Kit fields render their own labels; these wrappers only add vertical
+     rhythm between form sections. */
+  .form-field {
+    margin-top: var(--space-3);
+  }
+  .field-help {
+    font-size: 0.75rem;
+    margin: 4px 0 0;
+  }
+  .slug-note {
+    margin: 10px 0 0;
+    font-size: 0.8rem;
+  }
+  .ref-details {
+    margin-top: var(--space-4);
+  }
+  .ref-details summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 0.9rem;
+  }
+  .subtasks-heading {
+    margin-top: 28px;
+  }
+
+  /* Subtask cards — token-driven variants of the kit Card look (example vs
+     hidden), scoped here because the border color varies per subtask. */
+  .subtask {
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-xl);
+    padding: var(--space-3) var(--space-4);
+    margin-top: var(--space-3);
+    background: var(--color-surface);
+  }
+  .subtask--example {
+    border-color: var(--color-accent);
+  }
+  .subtask--hidden {
+    border-color: var(--color-border-strong);
+  }
+  .sub-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+  }
+  .example-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.95rem;
+    font-weight: 600;
+    margin: 0;
+  }
+  .example-toggle input[type='checkbox'] {
+    width: auto;
+    margin: 0;
+    vertical-align: middle;
+  }
+  .subtask-fields {
+    margin-top: 10px;
+  }
+  .add-subtask {
+    margin-top: var(--space-3);
+  }
+  .form-submit {
+    margin-top: 22px;
+    display: flex;
+    gap: 10px;
+  }
+</style>
