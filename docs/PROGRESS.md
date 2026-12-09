@@ -46,7 +46,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 11 — Reliable queue, retries, worker scale & accurate timing | ✅ Done | `49a8010` |
 | 12 — Languages: Rust, C, Go | ✅ Done | `8fe9873` |
 | 13 — Design system, dark mode & rich-text foundations | ✅ Done | `0f2b903` |
-| 14 — Route migration & SPA polish | ✅ Done | _(this commit)_ |
+| 14 — Route migration & SPA polish | ✅ Done | `2b0d9a9` |
 
 **Next up: Phase 15 — E2E harness & CI**
 
