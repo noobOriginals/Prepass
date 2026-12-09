@@ -15,6 +15,18 @@
   let error = $state<string | null>(null);
   let busy = $state(false);
 
+  // Phase 17 edit policy (mirrors the API rules):
+  //   * pending curation locks the statement — the form is disabled and the
+  //     API would answer a PUT/DELETE with 409 anyway;
+  //   * editing a curated + approved statement demotes it to user-created
+  //     (it leaves the Curated category and needs re-curation) — warned here;
+  //   * delete is draft-only and blocked while statements have submissions —
+  //     the API error is surfaced below the header when it happens.
+  const curationPending = $derived(stmt?.curation_status === 'pending');
+  const curatedApproved = $derived(
+    stmt?.category === 'curated' && stmt?.curation_status === 'approved'
+  );
+
   onMount(async () => {
     if (!getToken()) {
       goto('/login');
@@ -84,12 +96,37 @@
     {#if stmt.status === 'draft'}
       <div class="edit-actions">
         <Button disabled={busy} onclick={publish}>Publish</Button>
-        <Button variant="danger" disabled={busy} onclick={remove}>Delete</Button>
+        <Button
+          variant="danger"
+          disabled={busy || curationPending}
+          title={curationPending
+            ? 'Curation in progress — wait for the decision or reject to delete'
+            : undefined}
+          onclick={remove}
+        >
+          Delete
+        </Button>
       </div>
     {:else}
       <Button variant="secondary" href={`/statements/${stmt.slug}`}>View published</Button>
     {/if}
   </div>
+
+  {#if curationPending}
+    <Alert tone="info" title="Curation in progress">
+      This statement is under curator review and is locked: editing (and deleting) it will be
+      rejected until the curator decides. You will be able to edit again after the decision —
+      a rejection comes back with feedback you can act on.
+    </Alert>
+  {/if}
+
+  {#if curatedApproved}
+    <Alert tone="warning" title="Editing will demote this statement">
+      This statement is curator-verified. Saving changes removes the verification: it moves back
+      to the user-created category and must be submitted for curation again to regain the
+      “Curator-verified” badge.
+    </Alert>
+  {/if}
 
   {#if error}
     <Alert tone="danger">{error}</Alert>
@@ -97,7 +134,7 @@
 
   <div class="edit-stack">
     <CurationPanel statement={stmt} />
-    <StatementForm mode="edit" statement={stmt} />
+    <StatementForm mode="edit" statement={stmt} locked={curationPending} />
   </div>
 {/if}
 

@@ -101,6 +101,10 @@ const RESULT_SELECT: &str = "
     FROM subtask_results r
     JOIN subtasks st ON st.id = r.subtask_id
 ";
+// NOTE (Phase 17): the join above deliberately does NOT filter
+// `st.is_current` — a result row's position comes from the subtask it was
+// judged against, which may be a superseded (is_current = FALSE) row. Old
+// submissions must keep showing their original positions.
 
 // ---------------------------------------------------------------- helpers
 
@@ -139,7 +143,7 @@ async fn load_example_preview(
     let row = sqlx::query_as::<_, ExampleSubtaskRow>(
         "SELECT io_mode, input_text, input_files, expected_output, expected_files,
                 time_target_ms, time_limit_ms, memory_limit_mb, comparison, tolerance
-         FROM subtasks WHERE statement_id = $1 AND is_example = true",
+         FROM subtasks WHERE statement_id = $1 AND is_example = true AND is_current = TRUE",
     )
     .bind(statement_id)
     .fetch_optional(&state.pool)

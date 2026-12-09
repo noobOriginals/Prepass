@@ -56,9 +56,16 @@ struct SubmissionRow {
 
 // Queries -----------------------------------------------------------------
 
-/// Load all subtasks for a statement (the example included), ordered by
-/// position. The example is not excluded here — callers decide whether it
+/// Load all CURRENT subtasks for a statement (the example included), ordered
+/// by position. The example is not excluded here — callers decide whether it
 /// is judged (curation auto-check) or merely a preview (submissions).
+///
+/// Phase 17: `is_current = TRUE` — superseded rows (an earlier edit marked
+/// them `is_current = FALSE`) are invisible. **Judge-time semantics:** the
+/// worker loads subtasks when the job RUNS, so a submission queued before an
+/// edit is judged against the post-edit (current) subtasks; the old
+/// submission's already-persisted results keep their original subtask rows
+/// and positions (those rows survive the edit — see migrations/0007).
 pub async fn load_subtask_records(
     pool: &sqlx::PgPool,
     statement_id: Uuid,
@@ -68,7 +75,7 @@ pub async fn load_subtask_records(
                 input_text, input_files, expected_output, expected_files, \
                 time_target_ms, time_limit_ms, memory_limit_mb, comparison, tolerance, \
                 evaluator_source, evaluator_args \
-         FROM subtasks WHERE statement_id = $1 ORDER BY position ASC",
+         FROM subtasks WHERE statement_id = $1 AND is_current = TRUE ORDER BY position ASC",
     )
     .bind(statement_id)
     .fetch_all(pool)

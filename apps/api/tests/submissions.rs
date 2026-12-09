@@ -4,6 +4,14 @@
 //! validation, the hourly rate limit, persistence, the Redis enqueue and the
 //! results endpoints. Tests that need a real Redis skip gracefully when
 //! `REDIS_URL` is unset (e.g. CI jobs without the redis service).
+//!
+//! Phase 17 — dedicated test queue: these tests enqueue REAL judge jobs. They
+//! run against a per-harness queue key (`prepass:judge:test-submissions-*`,
+//! never the shared dev queue `prepass:judge`), so a running dev worker
+//! cannot eat test jobs and test assertions cannot observe another run's
+//! queue state. The same isolation the curation tests got with
+//! `prepass:judge:test` and the worker queue tests get with
+//! `unique_queue_key` (tests/common).
 
 use axum::{
     body::Body,
@@ -26,6 +34,8 @@ const TEST_SECRET: &str = "test-secret-key-for-only-this-test";
 struct TestHarness {
     router: Router,
     storage_dir: String,
+    /// The dedicated queue key this harness enqueues onto (Phase 17).
+    redis_queue: String,
 }
 
 /// Build the API router against the throwaway database.
@@ -37,6 +47,8 @@ fn app(db: &TestDb, redis_url: &str, max_upload_bytes: i64) -> TestHarness {
         .join(format!("prepass-submissions-test-{}", Uuid::new_v4()))
         .to_string_lossy()
         .into_owned();
+    // Dedicated per-harness test queue — never the shared dev queue.
+    let redis_queue = format!("prepass:judge:test-submissions-{}", Uuid::new_v4().simple());
     let config = Config {
         database_url: db.url.clone(),
         api_host: "127.0.0.1".to_string(),
@@ -45,7 +57,7 @@ fn app(db: &TestDb, redis_url: &str, max_upload_bytes: i64) -> TestHarness {
         jwt_access_ttl_secs: 900,
         harness_memory_max_mb: 2048,
         redis_url: redis_url.to_string(),
-        redis_queue: "prepass:judge".to_string(),
+        redis_queue: redis_queue.clone(),
         storage_dir: storage_dir.clone(),
         max_upload_bytes,
         static_dir: None,
@@ -57,6 +69,7 @@ fn app(db: &TestDb, redis_url: &str, max_upload_bytes: i64) -> TestHarness {
     TestHarness {
         router: prepass_api::router(state),
         storage_dir,
+        redis_queue,
     }
 }
 
@@ -343,18 +356,19 @@ async fn submit_happy_path_enqueues_job_and_persists_source() {
     let id = body["id"].as_str().unwrap().to_string();
     assert_eq!(body["status"], "queued");
 
-    // The job landed on the queue, carrying the submission id.
+    // The job landed on the DEDICATED test queue, carrying the submission id
+    // (never the shared dev queue — Phase 17).
     use redis::AsyncCommands;
     let client = redis::Client::open(redis_url.clone()).unwrap();
     let mut conn = client.get_multiplexed_async_connection().await.unwrap();
     let payload: String = serde_json::json!({ "submission_id": id }).to_string();
-    let listed: Vec<String> = conn.lrange("prepass:judge", 0, -1).await.unwrap();
+    let listed: Vec<String> = conn.lrange(&h.redis_queue, 0, -1).await.unwrap();
     assert!(
         listed.iter().any(|p| p == &payload),
         "job not found in queue: {listed:?}"
     );
     // Clean up the job so the queue is left as we found it.
-    conn.lrem::<_, _, usize>("prepass:judge", 1, payload)
+    conn.lrem::<_, _, usize>(&h.redis_queue, 1, payload)
         .await
         .unwrap();
 
@@ -442,13 +456,13 @@ async fn submit_accepts_phase12_language_extensions() {
         );
         let id = body["id"].as_str().unwrap().to_string();
 
-        // The job landed on the queue; clean it up so the queue is left as
-        // we found it.
+        // The job landed on the dedicated test queue; clean it up so the
+        // queue is left as we found it (Phase 17).
         use redis::AsyncCommands;
         let client = redis::Client::open(redis_url.clone()).unwrap();
         let mut conn = client.get_multiplexed_async_connection().await.unwrap();
         let payload: String = serde_json::json!({ "submission_id": id }).to_string();
-        conn.lrem::<_, _, usize>("prepass:judge", 1, payload)
+        conn.lrem::<_, _, usize>(&h.redis_queue, 1, payload)
             .await
             .unwrap();
 

@@ -8,6 +8,13 @@
 //!
 //! The check is fail-closed: a solution that cannot compile fails (with the
 //! compiler tail), a subtask that cannot be judged fails (with its reason).
+//!
+//! Phase 17: the subtasks loaded here (`db::load_check_statement` →
+//! `load_subtask_records`) are filtered to `is_current = TRUE` — the check
+//! runs against the subtasks that are current at CHECK time. Statements are
+//! locked while a curation request is pending (the API rejects edits with a
+//! 409), so the reviewed version and the checked version are the same; an
+//! edit after a rejection is checked against the edited set on resubmission.
 
 use std::sync::Arc;
 

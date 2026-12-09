@@ -1047,3 +1047,672 @@ async fn create_rejects_unknown_fields_and_missing_subtasks() {
 
     db.cleanup().await;
 }
+
+// ------------------------------------------------------------------ phase 17
+// Edit policy: supersede-instead-of-delete, demote-on-edit, pending lock,
+// both-400, delete rule, is_current read filtering.
+
+/// A statement body whose hidden subtask expects a different output — used to
+/// prove the edit actually replaced the graded set.
+fn edited_statement_body() -> Value {
+    let mut body = valid_statement_body();
+    body["title"] = json!("Add two numbers (v2)");
+    body["subtasks"][1]["expected_output"] = json!("13\n");
+    body["subtasks"][1]["input_text"] = json!("6 7\n");
+    body
+}
+
+async fn put_statement(db: &TestDb, token: &str, slug: &str, body: Value) -> (StatusCode, Value) {
+    request(
+        app(db),
+        Method::PUT,
+        &format!("/api/author/statements/{slug}"),
+        Some(body),
+        Some(token),
+    )
+    .await
+}
+
+/// The subtask ids that are current for a statement, by position.
+async fn current_subtask_ids(db: &TestDb, slug: &str) -> Vec<Uuid> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT st.id FROM subtasks st JOIN statements s ON s.id = st.statement_id
+         WHERE s.slug = $1 AND st.is_current ORDER BY st.position",
+    )
+    .bind(slug)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap()
+}
+
+/// Insert a scored judge run (one hidden-subtask result) for the statement's
+/// current set, exactly the shape the worker writes. Returns the subtask ids
+/// the results reference.
+async fn seed_judge_history(db: &TestDb, slug: &str) -> Vec<Uuid> {
+    let statement_id: Uuid = sqlx::query_scalar("SELECT id FROM statements WHERE slug = $1")
+        .bind(slug)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let user_id: Uuid = sqlx::query_scalar("SELECT author_id FROM statements WHERE id = $1")
+        .bind(statement_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let hidden_ids = current_subtask_ids(db, slug).await;
+    let hidden_id = *hidden_ids.last().unwrap();
+
+    let submission_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO submissions (statement_id, user_id, language, source_file, status)
+         VALUES ($1, $2, 'python', 'submissions/test/source.py', 'scored')
+         RETURNING id",
+    )
+    .bind(statement_id)
+    .bind(user_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let run_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO judge_runs (submission_id, status, aggregate_score, duration_ms)
+         VALUES ($1, 'scored', 100.0, 1234) RETURNING id",
+    )
+    .bind(submission_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO subtask_results (judge_run_id, subtask_id, verdict, time_ms, memory_kb,
+                                        output_score, time_factor, memory_ok, score, diff_summary)
+         VALUES ($1, $2, 'correct', 42, 2048, 1.0, 1.0, true, 100.0, NULL)",
+    )
+    .bind(run_id)
+    .bind(hidden_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    hidden_ids
+}
+
+#[tokio::test]
+async fn edit_supersedes_subtasks_and_preserves_judge_history() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
+    let slug = created["slug"].as_str().unwrap().to_string();
+    publish_statement(&db, &token, &slug).await;
+
+    let old_ids = seed_judge_history(&db, &slug).await;
+    assert_eq!(old_ids.len(), 2);
+
+    // Edit: change the subtasks (positions restart, old rows superseded).
+    let (status, updated) = put_statement(&db, &token, &slug, edited_statement_body()).await;
+    assert_eq!(status, StatusCode::OK, "body: {updated}");
+    assert_eq!(updated["title"], "Add two numbers (v2)");
+
+    // The author view shows ONLY the new current set — positions restart at 0.
+    let subtasks = updated["subtasks"].as_array().unwrap();
+    assert_eq!(subtasks.len(), 2);
+    assert_eq!(subtasks[0]["position"], 0);
+    assert_eq!(subtasks[1]["position"], 1);
+    assert_eq!(subtasks[1]["expected_output"], "13\n");
+    assert_eq!(subtasks[1]["input_text"], "6 7\n");
+
+    // The old subtask rows SURVIVE, marked superseded — they keep their ids.
+    let new_ids = current_subtask_ids(&db, &slug).await;
+    assert_eq!(new_ids.len(), 2);
+    assert!(
+        new_ids.iter().all(|id| !old_ids.contains(id)),
+        "the new set must be fresh rows"
+    );
+    let superseded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM subtasks WHERE statement_id =
+            (SELECT id FROM statements WHERE slug = $1) AND is_current = FALSE",
+    )
+    .bind(&slug)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(superseded, 2, "old subtask rows must survive as superseded");
+
+    // The judge history is intact: results still reference the SUPERSEDED
+    // subtask ids (no cascade wipe) and the aggregate is unchanged.
+    let results: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT r.subtask_id FROM subtask_results r
+         JOIN judge_runs j ON j.id = r.judge_run_id
+         JOIN submissions s ON s.id = j.submission_id
+         JOIN statements st ON st.id = s.statement_id
+         WHERE st.slug = $1",
+    )
+    .bind(&slug)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(results.len(), 1, "the old result row must survive the edit");
+    assert!(
+        old_ids.contains(&results[0]),
+        "the result must still reference its original (superseded) subtask"
+    );
+    let aggregate: Option<f64> = sqlx::query_scalar(
+        "SELECT j.aggregate_score FROM judge_runs j
+         JOIN submissions s ON s.id = j.submission_id
+         JOIN statements st ON st.id = s.statement_id
+         WHERE st.slug = $1",
+    )
+    .bind(&slug)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(aggregate, Some(100.0));
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn edit_demotes_curated_approved_statement_to_user_uploaded() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
+    let slug = created["slug"].as_str().unwrap().to_string();
+    publish_statement(&db, &token, &slug).await;
+
+    // Simulate a curator approval (the approve flow sets both fields).
+    sqlx::query(
+        "UPDATE statements SET category = 'curated', curation_status = 'approved'
+         WHERE slug = $1",
+    )
+    .bind(&slug)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let (status, updated) = put_statement(&db, &token, &slug, edited_statement_body()).await;
+    assert_eq!(status, StatusCode::OK, "body: {updated}");
+    assert_eq!(updated["category"], "user_uploaded");
+    assert_eq!(updated["curation_status"], "none");
+
+    let (category, curation): (String, String) = sqlx::query_as(
+        "SELECT category::text, curation_status::text FROM statements WHERE slug = $1",
+    )
+    .bind(&slug)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(category, "user_uploaded");
+    assert_eq!(curation, "none");
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn edit_keeps_curation_state_for_user_uploaded_and_draft_statements() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    // A rejected user-uploaded statement keeps its state on edit.
+    let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
+    let slug = created["slug"].as_str().unwrap().to_string();
+    publish_statement(&db, &token, &slug).await;
+    sqlx::query("UPDATE statements SET curation_status = 'rejected' WHERE slug = $1")
+        .bind(&slug)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let (status, updated) = put_statement(&db, &token, &slug, edited_statement_body()).await;
+    assert_eq!(status, StatusCode::OK, "body: {updated}");
+    assert_eq!(updated["category"], "user_uploaded");
+    assert_eq!(updated["curation_status"], "rejected");
+
+    // A draft edit does not touch the curation fields at all.
+    let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
+    let draft_slug = created["slug"].as_str().unwrap().to_string();
+    let (status, updated) = put_statement(&db, &token, &draft_slug, edited_statement_body()).await;
+    assert_eq!(status, StatusCode::OK, "body: {updated}");
+    assert_eq!(updated["status"], "draft");
+    assert_eq!(updated["category"], "user_uploaded");
+    assert_eq!(updated["curation_status"], "none");
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn edit_and_delete_are_locked_while_curation_pending() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
+    let slug = created["slug"].as_str().unwrap().to_string();
+    publish_statement(&db, &token, &slug).await;
+    sqlx::query("UPDATE statements SET curation_status = 'pending' WHERE slug = $1")
+        .bind(&slug)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // Edit → 409 with a clear message.
+    let (status, body) = put_statement(&db, &token, &slug, edited_statement_body()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("curation in progress"),
+        "unexpected message: {message}"
+    );
+
+    // Delete on a PUBLISHED statement is rejected by the draft rule first
+    // (409 either way). The pending delete-lock itself is exercised on a
+    // DRAFT + pending statement below — the state Phase 18's unpublish will
+    // make reachable; the guard exists now.
+    let (status, _) = request(
+        app(&db),
+        Method::DELETE,
+        &format!("/api/author/statements/{slug}"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // A draft under curation is locked against deletion too.
+    let (_s, created2) = create_statement(&db, &token, valid_statement_body()).await;
+    let draft_slug = created2["slug"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE statements SET curation_status = 'pending' WHERE slug = $1")
+        .bind(&draft_slug)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (status, body) = request(
+        app(&db),
+        Method::DELETE,
+        &format!("/api/author/statements/{draft_slug}"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("curation in progress"),
+        "body: {body}"
+    );
+
+    // The subtasks were NOT touched by the rejected edit.
+    let current = current_subtask_ids(&db, &slug).await;
+    assert_eq!(current.len(), 2);
+    let superseded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM subtasks WHERE statement_id =
+            (SELECT id FROM statements WHERE slug = $1) AND is_current = FALSE",
+    )
+    .bind(&slug)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(superseded, 0);
+
+    // After the decision lands (rejected here) the statement unlocks.
+    sqlx::query("UPDATE statements SET curation_status = 'rejected' WHERE slug = $1")
+        .bind(&slug)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (status, _) = put_statement(&db, &token, &slug, edited_statement_body()).await;
+    assert_eq!(status, StatusCode::OK);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn create_and_update_reject_io_mode_both() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    // Create with statement-level 'both' → 400.
+    let mut body = valid_statement_body();
+    body["io_mode"] = json!("both");
+    let (status, resp) = create_statement(&db, &token, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {resp}");
+    assert!(resp["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("io_mode 'both' is not supported"));
+
+    // Update with statement-level 'both' → 400.
+    let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
+    let slug = created["slug"].as_str().unwrap().to_string();
+    let mut body = valid_statement_body();
+    body["io_mode"] = json!("both");
+    let (status, resp) = put_statement(&db, &token, &slug, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {resp}");
+    assert!(resp["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("io_mode 'both' is not supported"));
+
+    // A per-subtask 'both' override is rejected the same way.
+    let mut body = valid_statement_body();
+    body["subtasks"][0]["io_mode"] = json!("both");
+    let (status, resp) = create_statement(&db, &token, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {resp}");
+    assert!(resp["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("io_mode 'both' is not supported"));
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn delete_requires_draft_and_zero_submissions() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    // A draft with zero submissions deletes fine (covered above too); the
+    // new rule is the submission guard.
+    let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
+    let slug = created["slug"].as_str().unwrap().to_string();
+
+    // Give the DRAFT a submission directly (the API cannot — submissions need
+    // a published statement — but history must block the delete either way).
+    sqlx::query(
+        "INSERT INTO submissions (statement_id, user_id, language, source_file, status)
+         VALUES (
+            (SELECT id FROM statements WHERE slug = $1),
+            (SELECT author_id FROM statements WHERE slug = $1),
+            'python', 'submissions/test/source.py', 'scored')",
+    )
+    .bind(&slug)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let (status, body) = request(
+        app(&db),
+        Method::DELETE,
+        &format!("/api/author/statements/{slug}"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("statements with submissions cannot be deleted"),
+        "body: {body}"
+    );
+
+    // A non-draft still gets the draft-only message (checked before the
+    // submission guard).
+    let (_s, created2) = create_statement(&db, &token, valid_statement_body()).await;
+    let slug2 = created2["slug"].as_str().unwrap().to_string();
+    publish_statement(&db, &token, &slug2).await;
+    let (status, body) = request(
+        app(&db),
+        Method::DELETE,
+        &format!("/api/author/statements/{slug2}"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("only draft statements can be deleted"));
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn superseded_subtasks_are_invisible_in_every_read_path() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    // Statement with TWO hidden subtasks; after the edit only ONE remains.
+    let mut body = valid_statement_body();
+    body["subtasks"] = json!([
+        {
+            "is_example": true,
+            "input_text": "1 2\n",
+            "expected_output": "3\n",
+            "time_target_ms": 100,
+            "time_limit_ms": 500,
+            "memory_limit_mb": 256,
+            "comparison": "exact"
+        },
+        {
+            "is_example": false,
+            "input_text": "5 7\n",
+            "expected_output": "12\n",
+            "time_target_ms": 100,
+            "time_limit_ms": 500,
+            "memory_limit_mb": 256,
+            "comparison": "exact"
+        },
+        {
+            "is_example": false,
+            "input_text": "9 9\n",
+            "expected_output": "18\n",
+            "time_target_ms": 100,
+            "time_limit_ms": 500,
+            "memory_limit_mb": 256,
+            "comparison": "exact"
+        }
+    ]);
+    let (_s, created) = create_statement(&db, &token, body).await;
+    let slug = created["slug"].as_str().unwrap().to_string();
+    publish_statement(&db, &token, &slug).await;
+
+    // Edit down to one hidden subtask with a NEW example output.
+    let mut edited = edited_statement_body();
+    edited["subtasks"][0]["expected_output"] = json!("4\n");
+    let (status, _) = put_statement(&db, &token, &slug, edited).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Public detail: the example is the CURRENT one (the superseded example
+    // with "3\n" is gone).
+    let (_status, public) = request(
+        app(&db),
+        Method::GET,
+        &format!("/api/statements/{slug}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(public["example"]["expected_output"], "4\n");
+
+    // Author view: only the current subtasks (example + one hidden).
+    let (_status, author) = request(
+        app(&db),
+        Method::GET,
+        &format!("/api/author/statements/{slug}"),
+        None,
+        Some(&token),
+    )
+    .await;
+    let subtasks = author["subtasks"].as_array().unwrap();
+    assert_eq!(subtasks.len(), 2, "superseded subtasks must not appear");
+    assert_eq!(subtasks[0]["expected_output"], "4\n");
+
+    // Browse list: the hidden count reflects the CURRENT set only.
+    let (_status, list) = request(app(&db), Method::GET, "/api/statements", None, None).await;
+    let card = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["slug"] == slug)
+        .expect("statement in browse list");
+    assert_eq!(card["hidden_subtask_count"], 1);
+
+    // Curation review payload: insert a curation request directly (the API
+    // path needs Redis) and check the curator-facing detail as a curator —
+    // it must expose only the current subtasks.
+    sqlx::query(
+        "INSERT INTO curation_requests (statement_id, submitter_id, decision)
+         VALUES (
+            (SELECT id FROM statements WHERE slug = $1),
+            (SELECT author_id FROM statements WHERE slug = $1),
+            'pending')",
+    )
+    .bind(&slug)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let request_id: Uuid = sqlx::query_scalar(
+        "SELECT cr.id FROM curation_requests cr
+         JOIN statements s ON s.id = cr.statement_id WHERE s.slug = $1",
+    )
+    .bind(&slug)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    // Promote a second user to curator (direct SQL — same pattern as the
+    // curation tests) and read the review payload: it must expose only the
+    // current subtasks.
+    let (curator_token, curator_handle) = register_user(&db).await;
+    sqlx::query("UPDATE users SET role = 'curator' WHERE handle = $1")
+        .bind(&curator_handle)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let (status, detail) = request(
+        app(&db),
+        Method::GET,
+        &format!("/api/curation/requests/{request_id}"),
+        None,
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {detail}");
+    let subtasks = detail["statement"]["subtasks"].as_array().unwrap();
+    assert_eq!(
+        subtasks.len(),
+        2,
+        "the curation review payload must not expose superseded subtasks"
+    );
+    assert_eq!(subtasks[0]["expected_output"], "4\n");
+
+    db.cleanup().await;
+}
+
+/// Phase 17 (review addition): the edit transaction must leave NO partial
+/// state when an insert fails mid-way. `update_my_statement` runs
+/// statement-update → supersede → insert-loop in ONE transaction and only
+/// commits at the very end; every failure before the commit propagates with
+/// `?`, dropping the `sqlx::Transaction` — whose `Drop` starts a rollback
+/// (sqlx-core 0.8). A half-superseded statement (old rows marked
+/// `is_current = FALSE`, no current rows left) would be corrupted: no example,
+/// nothing to judge, nothing to show. This test forces exactly that failure
+/// mode — a partial-unique-index violation inside the insert loop — and
+/// proves the whole transaction unwinds.
+#[tokio::test]
+async fn failed_edit_rolls_back_the_supersede_and_inserts() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    let (_s, created) = create_statement(&db, &token, valid_statement_body()).await;
+    let slug = created["slug"].as_str().unwrap().to_string();
+    publish_statement(&db, &token, &slug).await;
+
+    let before = current_subtask_ids(&db, &slug).await;
+    assert_eq!(before.len(), 2);
+
+    let statement_id: Uuid = sqlx::query_scalar("SELECT id FROM statements WHERE slug = $1")
+        .bind(&slug)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+
+    let mut tx = db.pool.begin().await.unwrap();
+    // 1. supersede — the handler's exact SQL.
+    sqlx::query(
+        "UPDATE subtasks SET is_current = FALSE WHERE statement_id = $1 AND is_current = TRUE",
+    )
+    .bind(statement_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    // 2. first new current row — succeeds.
+    sqlx::query(
+        "INSERT INTO subtasks (statement_id, position, weight, is_example, hidden, input_text, \
+         expected_output, time_target_ms, time_limit_ms, memory_limit_mb, comparison, is_current) \
+         VALUES ($1, 0, 1.0, true, false, '1 2\n', '3\n', 100, 500, 256, 'exact', TRUE)",
+    )
+    .bind(statement_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    // 3. second insert collides with the first on the current position → error.
+    let dup = sqlx::query(
+        "INSERT INTO subtasks (statement_id, position, weight, is_example, hidden, input_text, \
+         expected_output, time_target_ms, time_limit_ms, memory_limit_mb, comparison, is_current) \
+         VALUES ($1, 0, 1.0, false, true, '5 7\n', '12\n', 100, 500, 256, 'exact', TRUE)",
+    )
+    .bind(statement_id)
+    .execute(&mut *tx)
+    .await;
+    assert!(
+        dup.is_err(),
+        "the partial unique index must reject the duplicate current position"
+    );
+    // 4. the handler's error path: `?` propagates, the transaction is dropped
+    //    WITHOUT commit → sqlx starts a rollback on drop.
+    drop(tx);
+
+    // No partial state: the ORIGINAL set is still current, ids unchanged,
+    // and not a single new row was written.
+    let after = current_subtask_ids(&db, &slug).await;
+    assert_eq!(
+        after, before,
+        "the rolled-back edit must leave the current set untouched"
+    );
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM subtasks WHERE statement_id = $1")
+        .bind(statement_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(total, 2, "no partial inserts may survive the rollback");
+    let superseded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM subtasks WHERE statement_id = $1 AND is_current = FALSE",
+    )
+    .bind(statement_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(superseded, 0, "the supersede itself must be rolled back");
+
+    db.cleanup().await;
+}

@@ -49,8 +49,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 14 — Route migration & SPA polish | ✅ Done | `2b0d9a9` |
 | 15 — E2E harness & CI | ✅ Done | `44aa0d4` |
 | 16 — Operational readiness | ✅ Done | `6ebd70b` |
+| 17 — Statement integrity & edit policy | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 17 — Statement integrity & edit policy**
+**Next up: Phase 18 — Moderation & statement lifecycle**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -1443,3 +1444,148 @@ make audit                    # deps changed (lockfile: new member)
   it; wire into CI as a follow-up if desired.
 - Restore of an older dump forward-applies newer migrations on restart (linear,
   additive); full point-in-time rollback = redeploy the matching commit (DEPLOY §12).
+
+### Phase 17 — Statement integrity & edit policy — ✅ Done
+
+**Scope**: edits never destroy history or void curation — `subtasks.is_current` +
+partial unique index (migration 0007; forward-looking `statements.closed_by/
+closed_at/closed_reason` for Phase 18); supersede-instead-of-delete on edit
+(fixes the `ON DELETE CASCADE` judge-history wipe); all subtask reads filter
+`is_current` (API list/detail/author view/curation payload; worker
+`load_submission` + `check.rs`); 409 while curation pending (edit + delete);
+demote-on-edit for curated+approved; `io_mode='both'` rejected at authoring
+(400); delete requires draft AND zero submissions; frontend edit-policy
+notices; submissions tests on a dedicated Redis queue.
+
+**Done**
+- **Migration 0007 (additive)** — `subtasks.is_current BOOLEAN NOT NULL DEFAULT
+  TRUE` + explicit backfill; 0001's `subtasks_statement_id_position_uniq`
+  dropped → partial unique index `subtasks_statement_id_position_current_uniq
+  …(statement_id, position) WHERE is_current` (superseded rows may reuse
+  positions; the current set may not); `statements.closed_by/closed_at/
+  closed_reason` nullable + inert until Phase 18. Proven fresh AND on data:
+  staged 0001–0006 → insert rows → apply 0007 (`schema.rs`); dev volume
+  (`make db-migrate` → 7 recorded); prod volume upgraded over live rows
+  (reviewer verified independently: 37 statements / 82 subtasks all backfilled
+  / 27 submissions / 35 subtask_results, `_sqlx_migrations` v7, then e2e 7/7
+  against the upgraded stack).
+- **Supersede-instead-of-delete** — `PUT /api/author/statements/{slug}` marks
+  the current subtasks `is_current = FALSE` and inserts the fresh set
+  (positions restart at 0) in ONE transaction (statement UPDATE + demote +
+  supersede + inserts; commit at the end). Superseded rows survive →
+  `subtask_results`/`judge_runs` keep their FKs — old submissions' results
+  stay intact WITH their positions. Supersede-before-insert is required by
+  the partial index (commented; lockstep comment ↔ `edit_preservation.rs`).
+  The results-position join (`RESULT_SELECT`) deliberately does NOT filter
+  `is_current` (commented) — old results keep their positions.
+- **Read filtering** — `hidden_subtask_count` (SUMMARY_SELECT), SUBTASK_SELECT
+  (author view + curation review payload via `author_view_by_id`), public
+  example (`get_statement`), results-page example preview
+  (`load_example_preview`); worker `load_subtask_records` (covers judging via
+  `load_submission` + curation auto-check via `load_check_statement`/
+  `check.rs`). **Judge-time semantics**: the worker loads subtasks when the job
+  RUNS — a submission queued before an edit judges the post-edit subtasks;
+  persisted old results keep their original subtask rows/positions (documented
+  in `db.rs` + `check.rs` headers, pinned by `edit_preservation.rs`).
+- **Pending lock** — edit AND delete while `curation_status='pending'` → 409
+  "curation in progress — wait for the decision or reject to edit/delete";
+  approve/reject flows untouched (Phase 6 suite green, 19 tests).
+- **Demote-on-edit** — curated+approved → user_uploaded/none in the same
+  transaction (badge/tab/disclaimer derive from these fields and follow);
+  user_uploaded keeps state (rejected stays rejected); drafts untouched.
+- **both-400** — statement-level AND per-subtask `io_mode='both'` rejected at
+  create+update (400 "io_mode 'both' is not supported"); the old permissive
+  `Both` validation branch replaced by a defensive error; the enum value stays
+  in the DB for legacy rows (additive-only). Frontend select drops 'both'
+  ('files' stays listed-but-disabled until Phase 21).
+- **Delete rule** — draft AND zero submissions AND not-pending; owner-only
+  authz unchanged. Messages: "only draft statements can be deleted" /
+  "statements with submissions cannot be deleted" / "curation in progress — …".
+- **Frontend** — edit page: pending-lock Alert + `locked` prop disables
+  StatementForm (button "Locked — curation in progress"); demote warning Alert
+  (warning tone) on curated+approved; Delete disabled-with-reason while
+  pending, other API errors surfaced via the error Alert (author-list page
+  already surfaces them). Kit Alert/Badge + tokens, both themes, Phase 14
+  migration intact.
+- **Dedicated test queue** — the submissions API tests (real enqueues) ran on
+  the SHARED dev queue `prepass:judge` (a running dev worker eats test jobs;
+  `lrange` assertions observe other runs' state). Now a per-harness unique key
+  `prepass:judge:test-submissions-<uuid>` (exposed as `h.redis_queue`;
+  assertions updated) — mirrors the curation tests' `prepass:judge:test` and
+  the worker tests' `unique_queue_key`. Empty Redis keys self-expire; no
+  cleanup needed.
+- **Tests** — `apps/worker/tests/edit_preservation.rs` (real Docker judging,
+  `make test-judging` suite): submit → judge 100 → supersede (the handler's
+  exact SQL) → old results intact (row/verdict/score/position/aggregate/status
+  unchanged, still referencing the superseded subtask id) → new submission
+  with the old source scores 0 (wrong_answer vs the new subtask) → new source
+  scores 100. API tests: demote, draft/rejected-keeps-state, pending lock
+  (edit+delete, subtasks untouched by the rejected edit, unlock after the
+  decision), both-400 (create+update+override), delete rule, is_current
+  filtering across public detail / author view / browse hidden-count /
+  curation review payload, migration-on-data (staged), and the reviewer's
+  `failed_edit_rolls_back_the_supersede_and_inserts` (partial-unique violation
+  mid-insert-loop → the whole transaction unwinds; the original current set
+  survives byte-identical). statements suite: 38 tests.
+
+**Key files**: `migrations/0007_statement_integrity.sql`,
+`apps/api/src/handlers/{statements,submissions}.rs`,
+`apps/api/src/validation.rs`, `apps/worker/src/{db,check,runner}.rs`,
+`apps/web/src/lib/components/StatementForm.svelte`,
+`apps/web/src/routes/author/statements/[slug]/edit/+page.svelte`,
+`apps/api/tests/{statements,schema,submissions}.rs`,
+`apps/worker/tests/edit_preservation.rs`, `docs/PLAN.md` §2
+
+**Verify by**:
+```sh
+make lint && make test       # cargo suites green (statements 38, schema 8,
+                             # submissions 13, curation 19 unchanged)
+make test-judging            # sandbox suite + edit_preservation (real judging:
+                             # old results intact with positions; new
+                             # submissions judge the new subtasks)
+make web-check && make web-test
+make e2e                     # 7/7 — golden + curation paths survive the
+                             # edit-path changes (0007 applied on the live
+                             # prod volume over existing data)
+make smoke                   # register → statement → publish → upload → 100%
+```
+
+**Notes / gotchas**
+- **Demote rule matrix** (on edit): (curated, approved) → (user_uploaded,
+  none); (user_uploaded, none|rejected) → unchanged; (curated, pending) →
+  unreachable (the 409 lock fires first); any draft → curation fields
+  untouched (drafts cannot be curated+approved — curation requires published;
+  revisit if Phase 18 unpublish creates that state). The rule is
+  content-based (an edit invalidates the attestation), not status-based.
+- **Pending-lock scope**: edit + delete. On delete the draft check fires first
+  for published statements (pending ⇒ published today), so the pending
+  delete-lock is exercised via draft+pending (direct SQL in the test) — the
+  state Phase 18 unpublish will make reachable; the guard exists now.
+- **Transactional edit is all-or-nothing** (reviewer analysis): supersede +
+  inserts run in one `sqlx::Transaction`; any pre-commit error propagates with
+  `?` and the dropped transaction rolls back (sqlx-core 0.8) — a half-
+  superseded statement (old rows marked, no current rows) is impossible. Pinned
+  by `failed_edit_rolls_back_the_supersede_and_inserts`. The pending-lock
+  pre-check mirrors the publish handler's style (no in-tx guard; the race
+  window cannot corrupt data — the auto-check reads current subtasks at check
+  time).
+- **Judge-time semantics**: the worker judges the subtasks current at job run
+  time (db.rs/check.rs comments + the edit_preservation test). The pending
+  lock keeps the reviewed version and the checked version identical during
+  curation.
+- **Lockstep**: `update_my_statement`'s supersede/insert SQL is mirrored by
+  `apps/worker/tests/edit_preservation.rs` — both sides carry pointer comments;
+  handler changes must be mirrored there.
+- **Legacy `io_mode='both'` rows**: the enum value is kept (additive-only);
+  editing such a statement 400s until the author switches mode — the UI no
+  longer offers 'both'. The worker's defensive `Both` branch fails the run
+  with a clear verdict (comment refreshed — authoring rejects 'both' since
+  Phase 17).
+- **File modes matter for the Docker build**: 0007 initially landed mode 600 —
+  the prod image's migrate bin panicked "Permission denied" (the Dockerfile
+  COPYs migrations for non-root uid 1000). Fixed to 644 before the phase
+  commit; e2e re-run green. Check modes on new files.
+- **`subtasks_statement_id_idx` kept** (position-agnostic); audited 0001–0006 —
+  nothing else assumed one row per position.
+- **Submissions-test queues are unique per harness** — leftover keys self-
+  expire (Redis drops empty lists).

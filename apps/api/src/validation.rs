@@ -65,6 +65,15 @@ pub fn validate_statement(
     req: &CreateStatementRequest,
     harness_memory_max_mb: i64,
 ) -> Result<ValidatedStatement, ApiError> {
+    // Phase 17: 'both' is not a supported authoring mode (the judge stages
+    // one I/O shape per subtask; the UI never offered it). Rejected with a
+    // 400 at create AND update — the enum value stays in the database for
+    // pre-existing rows (additive-only migrations), but nothing new is
+    // accepted.
+    if req.io_mode == IoMode::Both {
+        return Err(err("io_mode 'both' is not supported"));
+    }
+
     let title = req.title.trim();
     if title.is_empty() || title.chars().count() > MAX_TITLE_LEN {
         return Err(err(format!(
@@ -170,6 +179,14 @@ fn validate_subtask(
     statement_io_mode: IoMode,
     harness_memory_max_mb: i64,
 ) -> Result<NormalizedSubtask, ApiError> {
+    // Phase 17: a per-subtask 'both' override is rejected the same way as the
+    // statement-level mode.
+    if sub.io_mode == Some(IoMode::Both) {
+        return Err(err(format!(
+            "subtask #{position}: io_mode 'both' is not supported"
+        )));
+    }
+
     let eff = effective_io_mode(sub, statement_io_mode);
 
     if sub.time_target_ms <= 0 {
@@ -304,44 +321,12 @@ fn validate_subtask(
             }
         }
         IoMode::Both => {
-            let has_text_in = !sub
-                .input_text
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty();
-            let has_text_out = !sub
-                .expected_output
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty();
-            let has_file_in = sub
-                .input_files
-                .as_ref()
-                .map(|f| !f.is_empty())
-                .unwrap_or(false);
-            let has_file_out = sub
-                .expected_files
-                .as_ref()
-                .map(|f| !f.is_empty())
-                .unwrap_or(false);
-            if !has_text_in && !has_file_in {
-                return Err(err(format!(
-                    "subtask #{position}: 'both' mode requires input_text or input_files"
-                )));
-            }
-            if !has_text_out && !has_file_out {
-                return Err(err(format!(
-                    "subtask #{position}: 'both' mode requires expected_output or expected_files"
-                )));
-            }
-            if let Some(files) = &sub.input_files {
-                validate_file_side(files, position, "input_files")?;
-            }
-            if let Some(files) = &sub.expected_files {
-                validate_file_side(files, position, "expected_files")?;
-            }
+            // Unreachable: both the statement-level and the per-subtask
+            // 'both' modes are rejected above (Phase 17). Defensive — never
+            // accept a shape the judge cannot stage.
+            return Err(err(format!(
+                "subtask #{position}: io_mode 'both' is not supported"
+            )));
         }
     }
 

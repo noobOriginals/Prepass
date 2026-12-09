@@ -89,7 +89,7 @@ struct SubtaskRow {
 const SUMMARY_SELECT: &str = "
     SELECT s.slug, s.title, s.language, s.io_mode, s.category, s.curation_status, s.status,
            u.handle AS author_handle, s.created_at,
-           (SELECT COUNT(*)::bigint FROM subtasks st WHERE st.statement_id = s.id AND st.hidden) AS hidden_subtask_count
+           (SELECT COUNT(*)::bigint FROM subtasks st WHERE st.statement_id = s.id AND st.hidden AND st.is_current) AS hidden_subtask_count
     FROM statements s
     JOIN users u ON u.id = s.author_id
 ";
@@ -102,11 +102,17 @@ const DETAIL_SELECT: &str = "
     JOIN users u ON u.id = s.author_id
 ";
 
+// Phase 17: every subtask read filters `is_current = TRUE` — superseded rows
+// (from earlier edits) survive in the table for judge history, but are never
+// exposed. The exception is the results path (`submissions.rs`), which joins
+// subtasks to read the POSITION recorded with an old result; that join must
+// NOT filter, or superseded results would lose their positions.
 const SUBTASK_SELECT: &str = "
     SELECT position, weight, is_example, hidden, io_mode, input_text, input_files,
            expected_output, expected_files, time_target_ms, time_limit_ms, memory_limit_mb,
            comparison, tolerance, evaluator_source, evaluator_args
     FROM subtasks
+    WHERE is_current = TRUE
 ";
 
 // ---------------------------------------------------------------- helpers
@@ -130,7 +136,7 @@ async fn load_own_statement(
 
 async fn load_subtasks(state: &AppState, statement_id: Uuid) -> Result<Vec<SubtaskRow>, ApiError> {
     sqlx::query_as::<_, SubtaskRow>(&format!(
-        "{SUBTASK_SELECT} WHERE statement_id = $1 ORDER BY position ASC"
+        "{SUBTASK_SELECT} AND statement_id = $1 ORDER BY position ASC"
     ))
     .bind(statement_id)
     .fetch_all(&state.pool)
@@ -315,7 +321,7 @@ pub async fn get_statement(
     .ok_or_else(|| ApiError::NotFound("statement not found".to_string()))?;
 
     let example_row = sqlx::query_as::<_, SubtaskRow>(&format!(
-        "{SUBTASK_SELECT} WHERE statement_id = $1 AND is_example = true"
+        "{SUBTASK_SELECT} AND statement_id = $1 AND is_example = true"
     ))
     .bind(row.id)
     .fetch_optional(&state.pool)
@@ -416,9 +422,13 @@ async fn insert_subtask(
     statement_id: Uuid,
     sub: &validation::NormalizedSubtask,
 ) -> Result<(), ApiError> {
+    // `is_current = TRUE` explicit (the column default is also TRUE): every
+    // row this path writes is part of the statement's current set — create or
+    // post-edit insert. Superseded rows are only ever produced by the
+    // `is_current = FALSE` mark in update_my_statement.
     sqlx::query(
-        "INSERT INTO subtasks (statement_id, position, weight, is_example, hidden, io_mode, input_text, input_files, expected_output, expected_files, time_target_ms, time_limit_ms, memory_limit_mb, comparison, tolerance, evaluator_source, evaluator_args)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+        "INSERT INTO subtasks (statement_id, position, weight, is_example, hidden, io_mode, input_text, input_files, expected_output, expected_files, time_target_ms, time_limit_ms, memory_limit_mb, comparison, tolerance, evaluator_source, evaluator_args, is_current)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, TRUE)",
     )
     .bind(statement_id)
     .bind(sub.position)
@@ -512,6 +522,23 @@ pub async fn get_my_statement(
 /// PUT /api/author/statements/{slug} — full update (owner only).
 ///
 /// The slug is immutable: passing a different slug is a 400.
+///
+/// Phase 17 edit policy:
+///   * **Supersede, never delete.** The current subtask rows are marked
+///     `is_current = FALSE` and a fresh set is inserted (`is_current = TRUE`,
+///     positions restarting at 0). Superseded rows survive, so
+///     `subtask_results`/`judge_runs` rows referencing them keep their FKs —
+///     old submissions' results stay intact WITH their positions (the old
+///     `DELETE FROM subtasks` cascaded the judge history away).
+///   * **Pending curation locks the statement**: editing while
+///     `curation_status = 'pending'` is a 409 (the curator is reviewing the
+///     version that was submitted; an edit underneath would void the review).
+///   * **Demote on edit**: a `curated` + `approved` statement that gets edited
+///     loses its curation attestation — it is demoted to `user_uploaded` +
+///     `none` in the same transaction (badge/tab/disclaimer derive from these
+///     fields and follow automatically). Any other state is kept as-is; a
+///     draft (never curated+approved — curation happens on published
+///     statements) is untouched curation-wise.
 pub async fn update_my_statement(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -530,31 +557,72 @@ pub async fn update_my_statement(
         }
     }
 
+    // Pending curation → the statement is locked until the decision lands.
+    if row.curation_status == CurationStatus::Pending {
+        return Err(ApiError::Conflict(
+            "curation in progress — wait for the decision or reject to edit".to_string(),
+        ));
+    }
+
     let validated = validation::validate_statement(&payload, state.config.harness_memory_max_mb)?;
 
     let reference_solutions =
         serde_json::to_value(&validated.reference_solutions).map_err(ApiError::internal)?;
 
+    // Editing a curated + approved statement invalidates the curator's
+    // attestation → demote to user_uploaded/none in the same transaction.
+    let demote = row.category == StatementCategory::Curated
+        && row.curation_status == CurationStatus::Approved;
+
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+
+    if demote {
+        sqlx::query(
+            "UPDATE statements SET title = $2, statement_md = $3, language = $4, io_mode = $5, reference_solutions = $6, category = 'user_uploaded', curation_status = 'none' WHERE id = $1",
+        )
+        .bind(row.id)
+        .bind(&validated.title)
+        .bind(&validated.statement_md)
+        .bind(validated.language)
+        .bind(validated.io_mode)
+        .bind(reference_solutions)
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::internal)?;
+    } else {
+        sqlx::query(
+            "UPDATE statements SET title = $2, statement_md = $3, language = $4, io_mode = $5, reference_solutions = $6 WHERE id = $1",
+        )
+        .bind(row.id)
+        .bind(&validated.title)
+        .bind(&validated.statement_md)
+        .bind(validated.language)
+        .bind(validated.io_mode)
+        .bind(reference_solutions)
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::internal)?;
+    }
+
+    // Supersede the current set — the rows stay (history), they just stop
+    // being current. Must happen BEFORE the inserts: the partial unique
+    // index only covers `is_current` rows, so the new set may reuse the
+    // positions of the superseded one.
+    //
+    // LOCKSTEP: this supersede/insert sequence is mirrored verbatim by
+    // apps/worker/tests/edit_preservation.rs (the real-judging
+    // edit-preservation test simulates it in SQL). Any change to the shape
+    // here MUST be mirrored there.
     sqlx::query(
-        "UPDATE statements SET title = $2, statement_md = $3, language = $4, io_mode = $5, reference_solutions = $6 WHERE id = $1",
+        "UPDATE subtasks SET is_current = FALSE WHERE statement_id = $1 AND is_current = TRUE",
     )
     .bind(row.id)
-    .bind(&validated.title)
-    .bind(&validated.statement_md)
-    .bind(validated.language)
-    .bind(validated.io_mode)
-    .bind(reference_solutions)
     .execute(&mut *tx)
     .await
     .map_err(ApiError::internal)?;
 
-    sqlx::query("DELETE FROM subtasks WHERE statement_id = $1")
-        .bind(row.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(ApiError::internal)?;
-
+    // The new current set — positions restart at 0 in the validated order
+    // (`is_current` defaults to TRUE).
     for sub in &validated.subtasks {
         insert_subtask(&mut tx, row.id, sub).await?;
     }
@@ -598,7 +666,14 @@ pub async fn publish_my_statement(
     author_view(&state, &row).await.map(Json)
 }
 
-/// DELETE /api/author/statements/{slug} — owner, draft only.
+/// DELETE /api/author/statements/{slug} — owner only.
+///
+/// Phase 17 delete rule: the statement must be a **draft** AND have **zero
+/// submissions** — anything else is a 409 with the reason. Deleting a
+/// statement cascades its submissions/judge history away, so a statement that
+/// was ever submitted to keeps its record. Pending curation locks the delete
+/// too (same reasoning as the edit lock — the reviewer is looking at this
+/// statement right now).
 pub async fn delete_my_statement(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -610,6 +685,24 @@ pub async fn delete_my_statement(
     if row.status != StatementStatus::Draft {
         return Err(ApiError::Conflict(
             "only draft statements can be deleted".to_string(),
+        ));
+    }
+
+    if row.curation_status == CurationStatus::Pending {
+        return Err(ApiError::Conflict(
+            "curation in progress — wait for the decision or reject to delete".to_string(),
+        ));
+    }
+
+    let submission_count =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM submissions WHERE statement_id = $1")
+            .bind(row.id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(ApiError::internal)?;
+    if submission_count > 0 {
+        return Err(ApiError::Conflict(
+            "statements with submissions cannot be deleted".to_string(),
         ));
     }
 

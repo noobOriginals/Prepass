@@ -47,8 +47,10 @@
 
   const IOMODE_OPTIONS: SelectOption[] = [
     { value: 'stdin', label: 'stdin / stdout' },
-    { value: 'files', label: 'files (API only — not supported in the UI yet)', disabled: true },
-    { value: 'both', label: 'both (API only — not supported in the UI yet)', disabled: true }
+    // Phase 17: 'both' removed — the API rejects it at authoring (400) and
+    // the judge cannot stage it. 'files' stays listed-but-disabled until
+    // Phase 21 (file-mode authoring).
+    { value: 'files', label: 'files (API only — not supported in the UI yet)', disabled: true }
   ];
 
   const COMPARISON_OPTIONS: SelectOption[] = [
@@ -60,10 +62,15 @@
 
   let {
     mode,
-    statement = null
+    statement = null,
+    // Phase 17: the edit page locks the form while a curation request is
+    // pending (the API answers a PUT with 409 then); `locked` surfaces the
+    // lock in the UI instead of letting the author hit the 409.
+    locked = false
   }: {
     mode: 'create' | 'edit';
     statement?: AuthorStatement | null;
+    locked?: boolean;
   } = $props();
 
   let title = $state('');
@@ -204,6 +211,7 @@
   }
 
   async function submit() {
+    if (locked) return;
     error = null;
     saved = false;
     const v = validate();
@@ -234,6 +242,12 @@
 </script>
 
 <form onsubmit={(e) => { e.preventDefault(); submit(); }}>
+  {#if locked}
+    <Alert tone="info" title="Curation in progress">
+      This statement is under curator review, so it is locked for editing. Wait for the
+      decision (or a rejection) — then your changes can be saved.
+    </Alert>
+  {/if}
   {#if error}
     <Alert tone="danger">{error}</Alert>
   {/if}
@@ -330,8 +344,8 @@
   </div>
 
   <div class="form-submit">
-    <Button type="submit" disabled={busy}>
-      {busy ? 'Submitting…' : mode === 'create' ? 'Create statement (draft)' : 'Save changes'}
+    <Button type="submit" disabled={busy || locked}>
+      {locked ? 'Locked — curation in progress' : busy ? 'Submitting…' : mode === 'create' ? 'Create statement (draft)' : 'Save changes'}
     </Button>
   </div>
 </form>

@@ -660,8 +660,9 @@ pub(crate) async fn execute_subtask(
             create_writable_dir(&sub_dir.join("output"))?;
         }
         IoMode::Both => {
-            // Authoring accepts "both"; the judge does not yet (see
-            // PROGRESS.md notes). Record a clear failure and continue.
+            // Legacy rows may carry "both"; authoring rejects it since
+            // Phase 17 — the judge fails it defensively. Record a clear
+            // failure and continue.
             return Ok(SubtaskOutcome {
                 verdict: SubtaskVerdict::RuntimeError,
                 time_ms: None,

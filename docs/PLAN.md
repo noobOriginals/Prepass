@@ -30,7 +30,8 @@
 
 ## 2. Product shapes
 
-- **Statement** (problem): statement text (markdown), language, io mode (stdin | files | both),
+- **Statement** (problem): statement text (markdown), language, io mode (stdin | files;
+  'both' is rejected at authoring since Phase 17 — legacy rows may exist),
   category (curated | user_uploaded), curation state, difficulty, author_id, creation/update times,
   submission rate profile (optional per-statement override of the global cap).
 - **Subtask** (test unit): the atomic scored unit — one input set + expected output +
