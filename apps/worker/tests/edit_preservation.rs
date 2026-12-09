@@ -49,6 +49,7 @@ fn test_config(storage_dir: std::path::PathBuf) -> WorkerConfig {
         staging_volume: None,
         heartbeat_file: "/tmp/prepass-worker-test-heartbeat".into(),
         evaluator_time_limit_ms: 15_000,
+        generator_time_limit_ms: 10_000,
         sandbox_runtime: common::runtime_for_tests(),
         disk_max_mb: 256,
         worker_concurrency: 1,

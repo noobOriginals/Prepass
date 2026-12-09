@@ -3,6 +3,9 @@
 pub mod admin;
 pub mod auth;
 pub mod curation;
+/// Phase 23: test-generator + stress-test endpoints (generate → review →
+/// save flow + the per-case stress report).
+pub mod generation;
 pub mod health;
 pub mod revisions;
 pub mod statements;

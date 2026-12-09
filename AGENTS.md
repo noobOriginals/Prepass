@@ -193,7 +193,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: `GET /api/statements` gains `q` (title ILIKE, escaped), `language` (enum-validated), `sort` (newest|oldest|title whitelist); UI controls with shareable URL state; `/account` settings page (profile info, change handle, change password via `PATCH /api/me` — now bumps `auth_version`); owner-only `GET /api/submissions/{id}/source` + collapsible "Your submitted code" card on results (clear 404 if missing).
   - Acceptance: search/filter/sort URL-shareable; password change invalidates old sessions; source view owner-only; tests green.
 
-- [ ] **Phase 23 — Test generators, stress testing & special-judge polish**
+- [x] **Phase 23 — Test generators, stress testing & special-judge polish**
   - Goal: CP-grade problem-setting tooling (roadmap 2).
   - Deliverables: `statements.generator_source` (+ args) — Python program reading a seed from argv, printing subtask input; "Generate tests" runs the generator per seed **in the sandbox** and computes expected outputs via each reference solution, returning candidate subtasks into the authoring form (author reviews/edits; saved via existing PUT — no new subtask schema); lightweight form helpers (bulk paste, templates, random-case builder); stress-test action (chosen solution × N generated cases, per-case pass/fail report); custom-evaluator templates + contract docs + partial-credit display in results + evaluator failure-mode tests.
   - Acceptance: generate → review → save flow works; stress test reports per-case results; templates documented; generator runs sandboxed + capped + tested.

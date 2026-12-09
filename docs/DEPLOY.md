@@ -112,6 +112,7 @@ Key decisions:
 | `HARNESS_MEMORY_MAX_MB` | Ceiling for per-subtask memory limits (default 2048). Authors cannot exceed it. |
 | `MAX_UPLOAD_BYTES` | Upload cap (default 262144). |
 | `JUDGE_COMPILE_TIME_LIMIT_MS` / `JUDGE_EVALUATOR_TIME_LIMIT_MS` | Compile + evaluator budgets. |
+| `JUDGE_GENERATOR_TIME_LIMIT_MS` | Budget (ms) for the Phase 23 generator pipeline runs — the per-seed generator run, the expected-output reference runs and the stress re-judge (default 10000). |
 | `WORKER_CONCURRENCY` | Concurrent jobs per worker (default 1 — sequential). Jobs are fully isolated; see §6.1. |
 | `JUDGE_KILL_GRACE_MS` | Hard-kill grace (ms) past the subtask time limit (default 1000). TLE classification uses the measured in-container program time; this is the host-side backstop. |
 | `JUDGE_MAX_ATTEMPTS` | Max processing attempts per job (default 3). Transient failures requeue (attempt+1) until exhausted, then fail with a reason naming the attempts. |

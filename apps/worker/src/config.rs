@@ -45,6 +45,14 @@ pub struct WorkerConfig {
     /// from the submission time limit so a slow evaluator cannot be
     /// mistaken for a slow solution.
     pub evaluator_time_limit_ms: u64,
+    /// Phase 23: time budget for the test-GENERATOR pipeline runs, in ms —
+    /// the per-seed generator run AND the expected-output reference-solution
+    /// runs (and the stress re-judge). Kept separate from the evaluator
+    /// budget with the same rationale: a slow generator run must not be
+    /// confused with a slow evaluator, and the author tooling gets its own
+    /// tunable knob (`JUDGE_GENERATOR_TIME_LIMIT_MS`). Generous by design —
+    /// an expected output that times out is not an expected output.
+    pub generator_time_limit_ms: u64,
     /// OCI runtime for sandbox containers (`SANDBOX_RUNTIME=runc|runsc`,
     /// default `runc`). Validated at load; the worker probes the daemon at
     /// startup (`runtime::probe`) and fails fast when it is missing — never
@@ -167,6 +175,10 @@ impl WorkerConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(10_000);
+        let generator_time_limit_ms = env::var("JUDGE_GENERATOR_TIME_LIMIT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10_000);
         // Phase 9: the runtime is security-relevant — an invalid value must
         // fail loudly here rather than be silently normalized to runc.
         let sandbox_runtime = crate::runtime::validate(
@@ -200,6 +212,7 @@ impl WorkerConfig {
             image_go,
             docker_bin,
             evaluator_time_limit_ms,
+            generator_time_limit_ms,
             heartbeat_file,
             sandbox_runtime,
             disk_max_mb,

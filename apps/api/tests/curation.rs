@@ -25,7 +25,24 @@ use prepass_api::state::AppState;
 
 const TEST_SECRET: &str = "test-secret-key-for-only-this-test";
 
-fn app(db: &TestDb, redis_url: &str) -> Router {
+/// The test harness: the router + the DEDICATED per-harness queue key it
+/// enqueues onto (Phase 17 pattern, as submissions.rs/phase22.rs). NEVER a
+/// shared `prepass:judge:test` key: cargo runs the API test BINARIES
+/// concurrently (and libtest runs the tests within a binary concurrently),
+/// so another suite's queue DEL can land between a POST and its LRANGE —
+/// a per-harness unique key kills that race class permanently.
+struct TestHarness {
+    router: Router,
+    redis_queue: String,
+}
+
+fn app(db: &TestDb, redis_url: &str) -> TestHarness {
+    // A dedicated per-harness test queue (Phase 17 pattern) — never the real
+    // dev queue (prepass:judge), never another suite's test key.
+    let redis_queue = format!(
+        "prepass:judge:test-curation-{}",
+        uuid::Uuid::new_v4().simple()
+    );
     let config = Config {
         database_url: db.url.clone(),
         api_host: "127.0.0.1".to_string(),
@@ -34,9 +51,7 @@ fn app(db: &TestDb, redis_url: &str) -> Router {
         jwt_access_ttl_secs: 900,
         harness_memory_max_mb: 2048,
         redis_url: redis_url.to_string(),
-        // A dedicated test queue — never the real dev queue (prepass:judge),
-        // which would clog the shared dev broker with test jobs.
-        redis_queue: "prepass:judge:test".to_string(),
+        redis_queue: redis_queue.clone(),
         storage_dir: std::env::temp_dir()
             .join(format!("prepass-curation-test-{}", Uuid::new_v4()))
             .to_string_lossy()
@@ -48,10 +63,13 @@ fn app(db: &TestDb, redis_url: &str) -> Router {
         register_throttle_window_secs: 3600,
     };
     let state = AppState::new(db.pool.clone(), config);
-    prepass_api::router(state)
+    TestHarness {
+        router: prepass_api::router(state),
+        redis_queue,
+    }
 }
 
-fn app_no_redis(db: &TestDb) -> Router {
+fn app_no_redis(db: &TestDb) -> TestHarness {
     app(db, "")
 }
 
@@ -99,7 +117,7 @@ fn unique_handle() -> String {
 async fn register_user(db: &TestDb) -> (String, String) {
     let handle = unique_handle();
     let (status, body) = request(
-        app_no_redis(db),
+        app_no_redis(db).router,
         Method::POST,
         "/api/auth/register",
         Some(json!({ "email": unique_email(), "password": "password123", "handle": handle })),
@@ -169,7 +187,7 @@ async fn create_published_statement_with_body(
     body: Value,
 ) -> (String, Uuid) {
     let (status, resp) = request(
-        app_no_redis(db),
+        app_no_redis(db).router,
         Method::POST,
         "/api/statements",
         Some(body),
@@ -180,7 +198,7 @@ async fn create_published_statement_with_body(
     let slug = resp["slug"].as_str().unwrap().to_string();
 
     let (status, _) = request(
-        app_no_redis(db),
+        app_no_redis(db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/publish"),
         None,
@@ -277,7 +295,7 @@ async fn submit_requires_auth() {
         return;
     };
     let (status, _) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         "/api/author/statements/does-not-exist/curation-requests",
         None,
@@ -299,7 +317,7 @@ async fn submit_forbidden_for_non_owner() {
 
     let (other_token, _other) = register_user(&db).await;
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -322,7 +340,7 @@ async fn submit_404_for_unknown_statement() {
     };
     let (token, _) = register_user(&db).await;
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         "/api/author/statements/nope/curation-requests",
         None,
@@ -341,7 +359,7 @@ async fn submit_rejects_draft_statement() {
     };
     let (token, _) = register_user(&db).await;
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         "/api/statements",
         Some(statement_body()),
@@ -352,7 +370,7 @@ async fn submit_rejects_draft_statement() {
     let slug = body["slug"].as_str().unwrap();
 
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -373,7 +391,7 @@ async fn submit_rejects_when_no_reference_solutions() {
     let mut body = statement_body();
     body["reference_solutions"] = json!([]);
     request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         "/api/statements",
         Some(body),
@@ -387,7 +405,7 @@ async fn submit_rejects_when_no_reference_solutions() {
             .unwrap();
 
     request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/publish"),
         None,
@@ -396,7 +414,7 @@ async fn submit_rejects_when_no_reference_solutions() {
     .await;
 
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -423,7 +441,7 @@ async fn submit_rejects_language_mismatched_reference_solution() {
         { "language": "cpp", "source": "int main() {}\n" }
     ]);
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         "/api/statements",
         Some(body),
@@ -433,7 +451,7 @@ async fn submit_rejects_language_mismatched_reference_solution() {
     assert_eq!(status, StatusCode::CREATED, "body: {body}");
     let slug = body["slug"].as_str().unwrap().to_string();
     request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/publish"),
         None,
@@ -442,7 +460,7 @@ async fn submit_rejects_language_mismatched_reference_solution() {
     .await;
 
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -467,7 +485,7 @@ async fn submit_rolls_back_when_queue_unavailable() {
     let (slug, id) = create_published_statement(&db, &token).await;
 
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -511,16 +529,17 @@ async fn submit_happy_path_enqueues_pending_request() {
     let (token, _) = register_user(&db).await;
     let (slug, id) = create_published_statement(&db, &token).await;
 
-    // Start from a clean dedicated queue.
+    // Start from a clean dedicated queue (the harness's per-run unique key).
+    let h = app(&db, &redis_url);
     let client = redis::Client::open(redis_url.clone()).unwrap();
     let mut conn = client.get_multiplexed_async_connection().await.unwrap();
     {
         use redis::AsyncCommands;
-        let _: () = conn.del("prepass:judge:test").await.unwrap();
+        let _: () = conn.del(&h.redis_queue).await.unwrap();
     }
 
     let (status, body) = request(
-        app(&db, &redis_url),
+        h.router.clone(),
         Method::POST,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -547,7 +566,7 @@ async fn submit_happy_path_enqueues_pending_request() {
     // The job landed on the queue with the right shape.
     let payloads: Vec<String> = {
         use redis::AsyncCommands;
-        conn.lrange("prepass:judge:test", 0, -1).await.unwrap()
+        conn.lrange(&h.redis_queue, 0, -1).await.unwrap()
     };
     let matches: Vec<&String> = payloads
         .iter()
@@ -562,7 +581,7 @@ async fn submit_happy_path_enqueues_pending_request() {
 
     // Re-submitting while pending conflicts.
     let (status, _body) = request(
-        app(&db, &redis_url),
+        h.router,
         Method::POST,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -574,7 +593,7 @@ async fn submit_happy_path_enqueues_pending_request() {
     // Clean the dedicated test queue so it cannot pile up.
     {
         use redis::AsyncCommands;
-        let _: () = conn.del("prepass:judge:test").await.unwrap();
+        let _: () = conn.del(&h.redis_queue).await.unwrap();
     }
 
     db.cleanup().await;
@@ -594,7 +613,7 @@ async fn submit_409_when_one_pending_request_exists() {
     set_pending(&db, id).await;
 
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -618,7 +637,7 @@ async fn author_list_requires_owner_and_lists_own_requests() {
 
     // Own list — sees the request.
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -634,7 +653,7 @@ async fn author_list_requires_owner_and_lists_own_requests() {
     // Another user cannot see the list (existence not leaked).
     let (other_token, _) = register_user(&db).await;
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -656,7 +675,7 @@ async fn curator_list_requires_curator_role() {
     };
     let (token, _) = register_user(&db).await; // plain user
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         "/api/curation/requests",
         None,
@@ -681,7 +700,7 @@ async fn curator_list_filters_pending_by_default() {
     let (curator_token, _) = register_curator(&db).await;
 
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         "/api/curation/requests",
         None,
@@ -695,7 +714,7 @@ async fn curator_list_filters_pending_by_default() {
 
     // ?decision=all returns everything.
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         "/api/curation/requests?decision=all",
         None,
@@ -707,7 +726,7 @@ async fn curator_list_filters_pending_by_default() {
 
     // Pending filter hides decided requests.
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         "/api/curation/requests?decision=approved",
         None,
@@ -719,7 +738,7 @@ async fn curator_list_filters_pending_by_default() {
 
     // Bad filter → 400.
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         "/api/curation/requests?decision=bogus",
         None,
@@ -744,7 +763,7 @@ async fn curation_detail_visibility() {
 
     // Owner sees the detail (and the hidden subtasks in it — the owner owns them).
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/curation/requests/{request_id}"),
         None,
@@ -757,7 +776,7 @@ async fn curation_detail_visibility() {
     // A stranger gets a 404 (existence is not leaked).
     let (stranger_token, _) = register_user(&db).await;
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/curation/requests/{request_id}"),
         None,
@@ -769,7 +788,7 @@ async fn curation_detail_visibility() {
     // A curator sees the detail (hidden subtasks for review — allowed).
     let (curator_token, _) = register_curator(&db).await;
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/curation/requests/{request_id}"),
         None,
@@ -802,7 +821,7 @@ async fn curation_detail_includes_hidden_files() {
     // statement detail never carries them — pinned in statements.rs).
     let (curator_token, _) = register_curator(&db).await;
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/curation/requests/{request_id}"),
         None,
@@ -827,7 +846,7 @@ async fn curation_detail_includes_hidden_files() {
 
     // The owner sees the same (they own the files).
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/curation/requests/{request_id}"),
         None,
@@ -844,7 +863,7 @@ async fn curation_detail_includes_hidden_files() {
     // stays behind the curator/owner gate.
     let (stranger_token, _) = register_user(&db).await;
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/curation/requests/{request_id}"),
         None,
@@ -871,7 +890,7 @@ async fn approve_forbidden_for_non_curator() {
     set_pending(&db, id).await;
 
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/curation/requests/{request_id}/approve"),
         Some(json!({ "note": "looks good" })),
@@ -896,7 +915,7 @@ async fn approve_happy_path_flips_statement_to_curated() {
 
     let (curator_token, _) = register_curator(&db).await;
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/curation/requests/{request_id}/approve"),
         Some(json!({ "note": "well-formed and fair" })),
@@ -920,7 +939,7 @@ async fn approve_happy_path_flips_statement_to_curated() {
 
     // The curation detail now exposes the curated statement as curated.
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/curation/requests/{request_id}"),
         None,
@@ -948,7 +967,7 @@ async fn approve_409_when_auto_check_did_not_pass() {
 
     let (curator_token, _) = register_curator(&db).await;
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/curation/requests/{request_id}/approve"),
         Some(json!({ "note": null })),
@@ -982,7 +1001,7 @@ async fn approve_409_when_not_pending() {
 
     let (curator_token, _) = register_curator(&db).await;
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/curation/requests/{request_id}/approve"),
         Some(json!({ "note": "late" })),
@@ -1009,7 +1028,7 @@ async fn reject_requires_note() {
 
     let (curator_token, _) = register_curator(&db).await;
     let (status, _body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/curation/requests/{request_id}/reject"),
         Some(json!({ "note": "" })),
@@ -1034,7 +1053,7 @@ async fn reject_happy_path_returns_to_author_with_feedback() {
 
     let (curator_token, _) = register_curator(&db).await;
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/curation/requests/{request_id}/reject"),
         Some(json!({ "note": "hidden subtask 3 is too easy — tighten it up" })),
@@ -1063,7 +1082,7 @@ async fn reject_happy_path_returns_to_author_with_feedback() {
 
     // The author sees the rejection note via the author list.
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!(
             "/api/author/statements/{}/curation-requests",

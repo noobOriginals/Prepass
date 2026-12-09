@@ -34,7 +34,24 @@ use prepass_api::state::AppState;
 
 const TEST_SECRET: &str = "test-secret-key-for-only-this-test";
 
-fn app(db: &TestDb, redis_url: &str) -> Router {
+/// The test harness: the router + the DEDICATED per-harness queue key it
+/// enqueues onto (Phase 17 pattern, as submissions.rs/phase22.rs). NEVER a
+/// shared `prepass:judge:test` key: cargo runs the API test BINARIES
+/// concurrently (and libtest runs the tests within a binary concurrently),
+/// so another suite's queue DEL can land between a POST and its LRANGE —
+/// a per-harness unique key kills that race class permanently.
+struct TestHarness {
+    router: Router,
+    redis_queue: String,
+}
+
+fn app(db: &TestDb, redis_url: &str) -> TestHarness {
+    // A dedicated per-harness test queue (Phase 17 pattern) — never the real
+    // dev queue (prepass:judge), never another suite's test key.
+    let redis_queue = format!(
+        "prepass:judge:test-revisions-{}",
+        uuid::Uuid::new_v4().simple()
+    );
     let config = Config {
         database_url: db.url.clone(),
         api_host: "127.0.0.1".to_string(),
@@ -43,8 +60,7 @@ fn app(db: &TestDb, redis_url: &str) -> Router {
         jwt_access_ttl_secs: 900,
         harness_memory_max_mb: 2048,
         redis_url: redis_url.to_string(),
-        // Dedicated test queue — never the real dev queue (prepass:judge).
-        redis_queue: "prepass:judge:test".to_string(),
+        redis_queue: redis_queue.clone(),
         storage_dir: std::env::temp_dir()
             .join(format!("prepass-revisions-test-{}", Uuid::new_v4()))
             .to_string_lossy()
@@ -56,10 +72,13 @@ fn app(db: &TestDb, redis_url: &str) -> Router {
         register_throttle_window_secs: 3600,
     };
     let state = AppState::new(db.pool.clone(), config);
-    prepass_api::router(state)
+    TestHarness {
+        router: prepass_api::router(state),
+        redis_queue,
+    }
 }
 
-fn app_no_redis(db: &TestDb) -> Router {
+fn app_no_redis(db: &TestDb) -> TestHarness {
     app(db, "")
 }
 
@@ -106,7 +125,7 @@ fn unique_handle() -> String {
 async fn register_user(db: &TestDb) -> (String, String) {
     let handle = unique_handle();
     let (status, body) = request(
-        app_no_redis(db),
+        app_no_redis(db).router,
         Method::POST,
         "/api/auth/register",
         Some(json!({ "email": unique_email(), "password": "password123", "handle": handle })),
@@ -174,7 +193,7 @@ fn statement_body() -> Value {
 
 async fn create_statement(db: &TestDb, token: &str, body: Value) -> (StatusCode, Value) {
     request(
-        app_no_redis(db),
+        app_no_redis(db).router,
         Method::POST,
         "/api/statements",
         Some(body),
@@ -185,7 +204,7 @@ async fn create_statement(db: &TestDb, token: &str, body: Value) -> (StatusCode,
 
 async fn publish_statement(db: &TestDb, token: &str, slug: &str) -> (StatusCode, Value) {
     request(
-        app_no_redis(db),
+        app_no_redis(db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/publish"),
         None,
@@ -196,7 +215,7 @@ async fn publish_statement(db: &TestDb, token: &str, slug: &str) -> (StatusCode,
 
 async fn put_statement(db: &TestDb, token: &str, slug: &str, body: Value) -> (StatusCode, Value) {
     request(
-        app_no_redis(db),
+        app_no_redis(db).router,
         Method::PUT,
         &format!("/api/author/statements/{slug}"),
         Some(body),
@@ -207,7 +226,7 @@ async fn put_statement(db: &TestDb, token: &str, slug: &str, body: Value) -> (St
 
 async fn list_revisions(db: &TestDb, token: &str, slug: &str) -> (StatusCode, Value) {
     request(
-        app_no_redis(db),
+        app_no_redis(db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/revisions"),
         None,
@@ -227,7 +246,14 @@ async fn get_revision(
         Some(from) => format!("/api/author/statements/{slug}/revisions/{n}?from={from}"),
         None => format!("/api/author/statements/{slug}/revisions/{n}"),
     };
-    request(app_no_redis(db), Method::GET, &uri, None, Some(token)).await
+    request(
+        app_no_redis(db).router,
+        Method::GET,
+        &uri,
+        None,
+        Some(token),
+    )
+    .await
 }
 
 /// Insert a curation-request row directly (skips the queue/worker — these
@@ -619,7 +645,7 @@ async fn revision_endpoints_are_author_curator_gated() {
 
     // Anonymous → 401.
     let (status, _) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/revisions"),
         None,
@@ -722,9 +748,13 @@ async fn curation_pins_the_current_revision_and_the_indicator_flips() {
     let (status, _) = publish_statement(&db, &owner, &slug).await;
     assert_eq!(status, StatusCode::OK);
 
+    // One harness for both curation submits — its per-run unique queue key
+    // (Phase 17 pattern); the tests assert the REQUEST rows, not the queue.
+    let h = app(&db, &redis_url);
+
     // Submit for curation → the request pins the CURRENT revision (1).
     let (status, body) = request(
-        app(&db, &redis_url),
+        h.router.clone(),
         Method::POST,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -740,7 +770,7 @@ async fn curation_pins_the_current_revision_and_the_indicator_flips() {
     let curator = register_with_role(&db, "curator").await;
     let request_id = body["id"].as_str().unwrap().to_string();
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/curation/requests/{request_id}/reject"),
         Some(json!({ "note": "needs work" })),
@@ -760,7 +790,7 @@ async fn curation_pins_the_current_revision_and_the_indicator_flips() {
     assert_eq!(status, StatusCode::OK);
 
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -779,7 +809,7 @@ async fn curation_pins_the_current_revision_and_the_indicator_flips() {
 
     // Resubmit pins the NEW current revision → indicator false again.
     let (status, body) = request(
-        app(&db, &redis_url),
+        h.router,
         Method::POST,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -794,7 +824,7 @@ async fn curation_pins_the_current_revision_and_the_indicator_flips() {
     // The author list now shows BOTH requests: the new one clean, the old
     // rejected one still carrying the indicator.
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -806,6 +836,15 @@ async fn curation_pins_the_current_revision_and_the_indicator_flips() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0]["has_newer_revisions"], false); // newest first
     assert_eq!(requests[1]["has_newer_revisions"], true);
+
+    // Clean the dedicated test queue so the two curation-check jobs this
+    // test enqueued cannot pile up (the harness's per-run unique key).
+    {
+        let client = redis::Client::open(redis_url.clone()).unwrap();
+        let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+        use redis::AsyncCommands;
+        let _: () = conn.del(&h.redis_queue).await.unwrap();
+    }
 
     db.cleanup().await;
 }
@@ -834,7 +873,7 @@ async fn legacy_request_without_a_pin_carries_no_indicator() {
     // Documented behavior: a NULL-pinned request shows the CURRENT revision
     // but NO indicator — with no pin there is nothing to compare against.
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/curation-requests"),
         None,
@@ -873,7 +912,7 @@ async fn edit_while_closed_creates_a_revision_and_lifecycle_transitions_do_not()
     // A moderator closes the statement (Phase 18 tooling).
     let admin = register_with_role(&db, "admin").await;
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/admin/statements/{statement_id}/close"),
         Some(json!({ "reason": "e2e close" })),
@@ -906,7 +945,7 @@ async fn edit_while_closed_creates_a_revision_and_lifecycle_transitions_do_not()
 
     // Reopen (moderator) → still no new revision; the edit survives.
     let (status, _) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/admin/statements/{statement_id}/reopen"),
         None,
@@ -920,7 +959,7 @@ async fn edit_while_closed_creates_a_revision_and_lifecycle_transitions_do_not()
 
     // Unpublish + republish → still no new revisions.
     let (status, _) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/unpublish"),
         None,
@@ -955,7 +994,7 @@ async fn public_endpoints_never_serve_revision_snapshots() {
     // The hidden subtask's unique content must not appear in ANY public
     // response (detail, browse) even though the snapshot holds it.
     let (status, detail_body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/statements/{slug}"),
         None,
@@ -978,7 +1017,7 @@ async fn public_endpoints_never_serve_revision_snapshots() {
     );
 
     let (status, browse_body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         "/api/statements",
         None,

@@ -179,6 +179,23 @@ pub fn router(state: AppState) -> Router {
             "/api/author/statements/{slug}/lint",
             get(handlers::validation::lint_statement),
         )
+        // Test generators + stress testing (Phase 23). Owner-gated: the
+        // generation rows carry generated inputs/expected outputs +
+        // reference timings (the author's own data); candidates become
+        // subtask rows via the existing PUT. No public endpoint reads
+        // statement_generations.
+        .route(
+            "/api/author/statements/{slug}/generate-tests",
+            post(handlers::generation::generate_tests),
+        )
+        .route(
+            "/api/author/statements/{slug}/stress-test",
+            post(handlers::generation::stress_test),
+        )
+        .route(
+            "/api/author/statements/{slug}/generations/latest",
+            get(handlers::generation::get_latest_generation),
+        )
         // Every unknown /api path still answers with a JSON error.
         .route("/api/{*rest}", any(api_not_found));
 

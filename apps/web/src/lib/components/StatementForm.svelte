@@ -27,6 +27,8 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { api } from '#lib/api';
+  import { parseBulkPaste } from '#lib/bulk-paste';
+  import { GENERATOR_TEMPLATES } from '#lib/generator-templates';
   import { Alert, Badge, Button, Input, Select, Textarea, type SelectOption } from '#lib/components/ui';
   import FileRowsEditor from '#lib/components/FileRowsEditor.svelte';
   import { decodeFileContent, encodeFileContent, type FileRowDraft } from '#lib/files';
@@ -36,8 +38,14 @@
     MAX_REFERENCE_SOLUTIONS,
     type LintDraftInput
   } from '#lib/lint';
+  import {
+    generateRandomCases,
+    RANDOM_CASE_MAX_COUNT,
+    RANDOM_CASE_MAX_VALUES
+  } from '#lib/random-cases';
   import type {
     AuthorStatement,
+    CandidateSubtask,
     ComparisonType,
     CreateStatementRequest,
     FileEntry,
@@ -120,12 +128,21 @@
     // callback carries the UPDATED statement (the PUT response) so the
     // page's sibling panels (validation, curation) stop rendering stale
     // state — e.g. the Validate button's "no reference solutions" gate.
-    onSaved = undefined
+    onSaved = undefined,
+    // Phase 23: candidate subtasks returned from a completed test
+    // generation (the GeneratorPanel on the edit page). The form consumes
+    // them as DRAFT rows (the author reviews/edits; saved via the existing
+    // PUT — never auto-saved) and calls `onCandidatesAdded` so the parent
+    // can clear the prop (one consumption per array).
+    pendingCandidates = undefined,
+    onCandidatesAdded = undefined
   }: {
     mode: 'create' | 'edit';
     statement?: AuthorStatement | null;
     locked?: boolean;
     onSaved?: (updated: AuthorStatement) => void;
+    pendingCandidates?: CandidateSubtask[] | null;
+    onCandidatesAdded?: () => void;
   } = $props();
 
   let title = $state('');
@@ -140,6 +157,24 @@
   let error = $state<string | null>(null);
   let saved = $state(false);
   let busy = $state(false);
+
+  // Phase 23: the test-generator fields (saved with the statement via the
+  // existing POST/PUT — the GENERATE/STRESS actions live on the edit page's
+  // GeneratorPanel, which needs the stored statement).
+  let generator_source = $state('');
+  let generator_args = $state('');
+  // Phase 23: the lightweight form helpers — bulk paste + random cases.
+  let bulkPasteText = $state('');
+  let bulkPasteNotice = $state<string | null>(null);
+  let randomMin = $state('1');
+  let randomMax = $state('100');
+  let randomValues = $state('2');
+  let randomCount = $state('5');
+  let randomNotice = $state<string | null>(null);
+  let templateId = $state(GENERATOR_TEMPLATES[0]?.id ?? '');
+  // Phase 23: the notice after candidates entered the form from a
+  // generation (cleared on the next save attempt).
+  let candidatesNotice = $state<string | null>(null);
 
   function emptyFileRow(): FileRowDraft {
     return { path: '', content: '' };
@@ -241,10 +276,51 @@
         language: s.language,
         source: s.source
       }));
+      // Phase 23: prefill the generator fields (the args JSON is shown
+      // pretty-printed for editing; it round-trips as parsed JSON).
+      generator_source = statement.generator_source ?? '';
+      generator_args =
+        statement.generator_args !== null && statement.generator_args !== undefined
+          ? JSON.stringify(statement.generator_args, null, 2)
+          : '';
       subtasks = statement.subtasks.map(draftFromSubtask);
     } else {
       subtasks = [draftFor({ is_example: true }), draftFor()];
     }
+  });
+
+  // Phase 23: consume candidate subtasks returned from a generation — they
+  // enter the form's subtask state as DRAFT rows (is_example false, the
+  // form's default limits, comparison exact — the generated expected output
+  // is the reference solutions' agreed stdout, whose natural comparison is
+  // exact). The author reviews/edits them and saves via the existing PUT;
+  // nothing is auto-saved. The parent clears the prop via the callback; the
+  // consumed-array marker makes each batch idempotent even if the effect
+  // re-runs before the prop update lands (a fresh array is a fresh batch).
+  let consumedCandidates: CandidateSubtask[] | null = null;
+  $effect(() => {
+    const incoming = pendingCandidates;
+    if (!incoming || incoming.length === 0) return;
+    if (consumedCandidates === incoming) return;
+    consumedCandidates = incoming;
+    for (const candidate of incoming) {
+      subtasks = [
+        ...subtasks,
+        draftFor({
+          input_text: candidate.input,
+          expected_output: candidate.expected_output,
+          // Generous budgets for GENERATED rows: the generation pipeline
+          // proved the reference solutions run within the generator budget
+          // (10 s by default), and the form's tight 100/500 defaults would
+          // unfairly decay solvers before the author tunes them. The author
+          // reviews/adjusts every candidate before saving.
+          time_target_ms: '1000',
+          time_limit_ms: '5000'
+        })
+      ];
+    }
+    candidatesNotice = `Added ${incoming.length} candidate subtask${incoming.length === 1 ? '' : 's'} from the generator (seed${incoming.length === 1 ? '' : 's'} ${incoming.map((c) => c.seed).join(', ')}) — review and adjust the limits, then save.`;
+    onCandidatesAdded?.();
   });
 
   function addSubtask() {
@@ -267,10 +343,83 @@
     refSolutions = refSolutions.filter((_, idx) => idx !== i);
   }
 
+  // ---- Phase 23: the lightweight form helpers --------------------------
+
+  /** Bulk paste: parse the textarea into subtask rows (the documented
+   *  format — blank-line-separated blocks, the `---` input/expected
+   *  separator; #lib/bulk-paste.ts). Rows enter as DRAFTS like every other
+   *  addition — nothing is auto-saved. */
+  function applyBulkPaste() {
+    const cases = parseBulkPaste(bulkPasteText);
+    if (cases.length === 0) {
+      bulkPasteNotice = 'Nothing to paste — add cases (blank-line-separated blocks; `---` splits input from expected output).';
+      return;
+    }
+    for (const c of cases) {
+      subtasks = [
+        ...subtasks,
+        draftFor({ input_text: c.input, expected_output: c.expected })
+      ];
+    }
+    bulkPasteNotice = null;
+    bulkPasteText = '';
+  }
+
+  /** Random-case builder: purely client-side (no sandbox) — N random small
+   *  inputs within the author's bounds, added as input-only candidate rows
+   *  (#lib/random-cases.ts). Expected outputs stay empty — pair them with
+   *  the generator/reference solutions or fill them in. */
+  function applyRandomCases() {
+    const min = Number(randomMin);
+    const max = Number(randomMax);
+    const values = Math.floor(Number(randomValues));
+    const count = Math.floor(Number(randomCount));
+    if (
+      !Number.isFinite(min) ||
+      !Number.isFinite(max) ||
+      min > max ||
+      !Number.isInteger(values) ||
+      values < 1 ||
+      values > RANDOM_CASE_MAX_VALUES ||
+      !Number.isInteger(count) ||
+      count < 1 ||
+      count > RANDOM_CASE_MAX_COUNT
+    ) {
+      randomNotice = `Invalid bounds — ${RANDOM_CASE_MAX_COUNT} cases max, ${RANDOM_CASE_MAX_VALUES} values per case max, min <= max.`;
+      return;
+    }
+    const inputs = generateRandomCases({ min, max, valuesPerCase: values, count });
+    if (inputs.length === 0) {
+      randomNotice = 'No cases generated — check the bounds.';
+      return;
+    }
+    for (const input of inputs) {
+      subtasks = [...subtasks, draftFor({ input_text: input })];
+    }
+    randomNotice = null;
+  }
+
+  /** Insert a starter generator template into the source field (the author
+   *  adapts it; docs/TEST-TOOLING.md documents the set). */
+  function insertTemplate() {
+    const template = GENERATOR_TEMPLATES.find((t) => t.id === templateId);
+    if (template) generator_source = template.source;
+  }
+
   function validate(): string | null {
     if (!title.trim()) return 'Title is required';
     if (title.trim().length > 200) return 'Title must be at most 200 characters';
     if (!statement_md.trim()) return 'Statement text is required';
+
+    // Phase 23: the generator args are a JSON document on the wire — an
+    // unparseable draft would 400 at the server, so mirror that here.
+    if (generator_args.trim()) {
+      try {
+        JSON.parse(generator_args);
+      } catch {
+        return 'Generator args must be valid JSON';
+      }
+    }
 
     const exampleCount = subtasks.filter((s) => s.is_example).length;
     if (exampleCount !== 1) return 'Exactly one subtask must be marked as the example (is_example)';
@@ -410,6 +559,11 @@
         source: r.source
       }));
     }
+    // Phase 23: the generator fields travel with the statement (the
+    // whitespace-only source normalizes to null — the API's rule; the args
+    // parse to the JSON document the server stores as jsonb).
+    body.generator_source = generator_source.trim() ? generator_source : null;
+    body.generator_args = generator_args.trim() ? JSON.parse(generator_args) : null;
     return body;
   }
 
@@ -417,6 +571,7 @@
     if (locked) return;
     error = null;
     saved = false;
+    candidatesNotice = null;
     const v = validate();
     if (v) {
       error = v;
@@ -521,7 +676,115 @@
     </div>
   </details>
 
+  {#if mode === 'edit'}
+    <!-- Phase 23: the test-generator fields — saved with the statement via
+      the existing PUT; the GENERATE/STRESS actions live on the edit page's
+      GeneratorPanel (they need the stored statement). The generator is a
+      Python program run in the sandbox per seed: it reads a seed from
+      argv[1] and prints one subtask's stdin input to stdout. -->
+    <details class="ref-details">
+      <summary>Test generator (optional)</summary>
+      <p class="muted field-help">
+        A Python program that reads a seed from argv[1] and prints one subtask's
+        stdin input. The "Generate tests" action on this page runs it per seed
+        in the sandbox and computes expected outputs through your reference
+        solutions — candidates come back into the form for review (never
+        auto-saved). Files-mode statements are not supported (the generator
+        produces stdin inputs). Save the statement first — generation runs the
+        STORED generator.
+      </p>
+      <div class="form-field">
+        <Textarea
+          bind:value={generator_source}
+          label="Generator source (Python)"
+          rows={7}
+          placeholder={'import random, sys\n\nseed = int(sys.argv[1])\nrandom.seed(seed)\nprint(random.randint(1, 100), random.randint(1, 100))'}
+        />
+      </div>
+      <div class="form-field">
+        <Input
+          bind:value={generator_args}
+          label="Generator args (JSON, optional)"
+          type="text"
+          placeholder="an arbitrary JSON document — your generator reads it at argv[2]"
+        />
+        <p class="muted field-help">
+          An arbitrary JSON document handed to the generator as a JSON file at
+          argv[2] (≤16 KiB).
+        </p>
+      </div>
+      <div class="row">
+        <Select
+          bind:value={templateId}
+          options={GENERATOR_TEMPLATES.map((t) => ({ value: t.id, label: t.label }))}
+          label="Starter template"
+        />
+        <div class="template-insert">
+          <Button variant="secondary" size="sm" onclick={insertTemplate} title="Replace the generator source with the selected template">
+            Insert template
+          </Button>
+        </div>
+      </div>
+      <p class="muted field-help template-help">
+        {GENERATOR_TEMPLATES.find((t) => t.id === templateId)?.description ?? ''}
+      </p>
+    </details>
+  {/if}
+
   <h3 class="subtasks-heading">Subtasks</h3>
+
+  {#if mode === 'edit'}
+    <!-- Phase 23: the lightweight form helpers — bulk paste + the random-case
+      builder (purely client-side). Both add DRAFT rows; nothing is saved
+      until the author saves. -->
+    <details class="helper-details">
+      <summary>Case helpers</summary>
+      <div class="helper-grid">
+        <div class="helper-block">
+          <h4>Bulk paste</h4>
+          <p class="muted field-help">
+            Paste multiple cases: blank-line-separated blocks; a
+            <code>---</code> line splits a block's input from its expected
+            output; a block without <code>---</code> is input-only. Cases with
+            blank lines inside need the generator or the per-case editors.
+          </p>
+          <Textarea bind:value={bulkPasteText} label="Cases" rows={5} placeholder={'1 2\n---\n3\n\n10 20\n---\n30'} />
+          <div class="add-subtask">
+            <Button variant="secondary" size="sm" onclick={applyBulkPaste}>Parse &amp; add cases</Button>
+          </div>
+          {#if bulkPasteNotice}
+            <p class="helper-notice">{bulkPasteNotice}</p>
+          {/if}
+        </div>
+        <div class="helper-block">
+          <h4>Random cases (client-side)</h4>
+          <p class="muted field-help">
+            Generate random small inputs within your bounds — no sandbox. Each
+            case is one line of space-separated integers; expected outputs
+            stay empty (fill them in, or generate them via the generator).
+          </p>
+          <div class="row">
+            <Input bind:value={randomMin} label="Min" type="number" />
+            <Input bind:value={randomMax} label="Max" type="number" />
+          </div>
+          <div class="row">
+            <Input bind:value={randomValues} label="Values per case" type="number" min="1" max={RANDOM_CASE_MAX_VALUES} />
+            <Input bind:value={randomCount} label="How many" type="number" min="1" max={RANDOM_CASE_MAX_COUNT} />
+          </div>
+          <div class="add-subtask">
+            <Button variant="secondary" size="sm" onclick={applyRandomCases}>Add random cases</Button>
+          </div>
+          {#if randomNotice}
+            <p class="helper-notice">{randomNotice}</p>
+          {/if}
+        </div>
+      </div>
+    </details>
+  {/if}
+
+  {#if candidatesNotice}
+    <Alert tone="info">{candidatesNotice}</Alert>
+  {/if}
   {#each subtasks as sub, i (i)}
     <div class="subtask {sub.is_example ? 'subtask--example' : 'subtask--hidden'}">
       <div class="sub-head">
@@ -691,6 +954,43 @@
     margin-top: 22px;
     display: flex;
     gap: 10px;
+  }
+
+  /* Phase 23: the generator section + the case-helper blocks. */
+  .template-insert {
+    display: flex;
+    align-items: flex-end;
+    padding-bottom: 2px;
+  }
+  .template-help {
+    margin-top: 2px;
+  }
+  .helper-details {
+    margin-top: var(--space-3);
+  }
+  .helper-details summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 0.9rem;
+  }
+  .helper-grid {
+    display: grid;
+    gap: var(--space-4);
+    margin-top: var(--space-3);
+  }
+  @media (min-width: 720px) {
+    .helper-grid {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
+  .helper-block h4 {
+    margin: 0 0 4px;
+    font-size: 0.9rem;
+  }
+  .helper-notice {
+    margin: var(--space-2) 0 0;
+    font-size: 0.8rem;
+    color: var(--color-danger, #b00020);
   }
 
   /* Phase 20: reference-solution rows + lint findings. */

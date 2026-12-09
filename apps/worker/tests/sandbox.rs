@@ -47,6 +47,7 @@ fn test_config(storage_dir: std::path::PathBuf) -> WorkerConfig {
         staging_volume: None,
         heartbeat_file: "/tmp/prepass-worker-test-heartbeat".into(),
         evaluator_time_limit_ms: 15_000,
+        generator_time_limit_ms: 10_000,
         sandbox_runtime: runtime_for_tests(),
         disk_max_mb: 256,
         worker_concurrency: 1,
@@ -552,6 +553,234 @@ async fn python_custom_evaluator_partial_credit() {
     let results = fetch_results(&db.pool, seeded.submission_id).await;
     assert_eq!(results[0].verdict, "wrong_answer");
     assert!((results[0].score - 50.0).abs() < 1.0);
+
+    db.cleanup().await;
+}
+
+// ---- Phase 23: the custom-evaluator FAILURE MODES -------------------------
+//
+// The documented contract (docs/EVALUATORS.md + the runner's header): the
+// evaluator returns JSON {score, reason}; a LEGITIMATE score grades
+// normally (>= 1.0 → correct, else wrong_answer — even a legitimate 0),
+// while an evaluator INFRASTRUCTURE failure (crash, timeout, invalid JSON,
+// missing score) is verdict runtime_error — a judge-side failure, never a
+// silent wrong_answer. These tests pin the split in both directions.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_custom_evaluator_crash_is_runtime_error() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    // The evaluator crashes (non-zero exit).
+    let evaluator = "import sys\nsys.stderr.write('boom')\nsys.exit(2)".to_string();
+    let spec = SubtaskSpec {
+        input_text: Some("hello".to_string()),
+        expected_output: Some("hello".to_string()),
+        comparison: "custom_evaluator",
+        evaluator_source: Some(evaluator),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "print('hello')",
+        &[spec],
+    )
+    .await;
+
+    process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "runtime_error");
+    assert_eq!(results[0].score, 0.0);
+    assert!(results[0]
+        .diff_summary
+        .as_deref()
+        .unwrap()
+        .contains("evaluator failed"));
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_custom_evaluator_invalid_json_is_runtime_error() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    // The evaluator exits 0 but prints non-JSON.
+    let evaluator = "print('this is not json')".to_string();
+    let spec = SubtaskSpec {
+        input_text: Some("hello".to_string()),
+        expected_output: Some("hello".to_string()),
+        comparison: "custom_evaluator",
+        evaluator_source: Some(evaluator),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "print('hello')",
+        &[spec],
+    )
+    .await;
+
+    process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "runtime_error");
+    assert_eq!(results[0].score, 0.0);
+    assert!(results[0]
+        .diff_summary
+        .as_deref()
+        .unwrap()
+        .contains("no JSON score"));
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_custom_evaluator_missing_score_is_runtime_error() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    // Valid JSON, but no `score` field — no gradeable result.
+    let evaluator = "print('{\"reason\": \"oops, forgot the score\"}')".to_string();
+    let spec = SubtaskSpec {
+        input_text: Some("hello".to_string()),
+        expected_output: Some("hello".to_string()),
+        comparison: "custom_evaluator",
+        evaluator_source: Some(evaluator),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "print('hello')",
+        &[spec],
+    )
+    .await;
+
+    process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "runtime_error");
+    assert_eq!(results[0].score, 0.0);
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_custom_evaluator_timeout_is_runtime_error() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    // The evaluator hangs past its budget (a tight budget keeps the test
+    // fast — the kill deadline is budget + JUDGE_KILL_GRACE_MS).
+    let evaluator = "import time\ntime.sleep(30)".to_string();
+    let spec = SubtaskSpec {
+        input_text: Some("hello".to_string()),
+        expected_output: Some("hello".to_string()),
+        comparison: "custom_evaluator",
+        evaluator_source: Some(evaluator),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "print('hello')",
+        &[spec],
+    )
+    .await;
+
+    let mut config = test_config(storage);
+    config.evaluator_time_limit_ms = 1_000;
+    process_submission(&db.pool, &config, seeded.submission_id)
+        .await
+        .unwrap();
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "runtime_error");
+    assert_eq!(results[0].score, 0.0);
+    assert!(results[0]
+        .diff_summary
+        .as_deref()
+        .unwrap()
+        .contains("evaluator timed out"));
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_custom_evaluator_legitimate_zero_score_is_wrong_answer() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    // The OTHER side of the Phase 23 split: a legitimate score of 0 (the
+    // evaluator ran fine and graded the output zero) grades as
+    // wrong_answer — NOT runtime_error. The reason renders verbatim.
+    let evaluator = "print('{\"score\": 0.0, \"reason\": \"no overlap at all\"}')".to_string();
+    let spec = SubtaskSpec {
+        input_text: Some("hello".to_string()),
+        expected_output: Some("hello".to_string()),
+        comparison: "custom_evaluator",
+        evaluator_source: Some(evaluator),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "print('hello')",
+        &[spec],
+    )
+    .await;
+
+    process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "wrong_answer");
+    assert_eq!(results[0].score, 0.0);
+    assert_eq!(
+        results[0].diff_summary.as_deref().unwrap(),
+        "no overlap at all"
+    );
 
     db.cleanup().await;
 }

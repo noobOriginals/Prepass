@@ -128,6 +128,8 @@ pub enum JobType {
     Submission,
     CurationCheck,
     ValidateStatement,
+    /// Phase 23: a test-generator run (candidate subtasks or stress report).
+    GenerateStatementTests,
 }
 
 /// What a claimed payload actually is — the dispatch result. `Malformed`
@@ -140,6 +142,15 @@ pub enum JobDispatch {
     /// Phase 20: both ids — the statement to check AND the
     /// `statement_validations` row to finalize (the job's OWN row).
     Validation {
+        statement_id: Uuid,
+        row_id: Uuid,
+    },
+    /// Phase 23: both ids — the statement to generate for AND the
+    /// `statement_generations` row to finalize (the job's OWN row). The
+    /// row carries the kind (generate/stress), the seed count and the
+    /// stress solution index — the payload stays id-only (the Phase 20
+    /// contract).
+    Generation {
         statement_id: Uuid,
         row_id: Uuid,
     },
@@ -161,6 +172,11 @@ pub enum JobDispatch {
 ///     requeued/recovered job therefore finalizes ITS OWN row — even if the
 ///     startup reaper errored it first (error → real result overwrite) —
 ///     and a stale job can never finalize a newer validation's row.
+///   * `generate_statement_id` + `generate_row_id` — a test-generator run
+///     (Phase 23: the generator per seed in the sandbox + expected outputs
+///     via the reference solutions; candidates or the stress report land in
+///     `statement_generations`). Same both-ids/finalize-own-row contract —
+///     BOTH ids REQUIRED, no compat fallback (brand-new shape).
 ///
 /// `job_type` (Phase 20) is the discriminator for the new shape; legacy
 /// payloads omit it and dispatch on the id fields (see [`JobDispatch`]).
@@ -177,7 +193,11 @@ pub enum JobDispatch {
 /// NOTE: a pre-Phase-20 worker would reject the `job_type`/
 /// `validate_statement_id`/`validate_row_id` fields (deny_unknown_fields)
 /// and discard the job — do not mix worker revisions across a deploy (same
-/// caveat as the Phase 6/11 payload extensions).
+/// caveat as the Phase 6/11 payload extensions). The SAME mechanism applies
+/// to the Phase 23 `generate_statement_id`/`generate_row_id` fields: a
+/// pre-Phase-23 worker rejects a generation payload (and a pre-Phase-20
+/// worker rejects the Phase 20 validation fields) — the worker revision on
+/// both sides of a deploy must know every job type in flight.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobPayload {
@@ -191,6 +211,10 @@ pub struct JobPayload {
     pub validate_statement_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validate_row_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generate_statement_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generate_row_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
 }
@@ -205,6 +229,8 @@ impl JobPayload {
             curation_request_id: None,
             validate_statement_id: None,
             validate_row_id: None,
+            generate_statement_id: None,
+            generate_row_id: None,
             attempt: Some(attempt.max(1)),
         }
     }
@@ -218,6 +244,8 @@ impl JobPayload {
             curation_request_id: Some(request_id),
             validate_statement_id: None,
             validate_row_id: None,
+            generate_statement_id: None,
+            generate_row_id: None,
             attempt: Some(attempt.max(1)),
         }
     }
@@ -233,6 +261,26 @@ impl JobPayload {
             curation_request_id: None,
             validate_statement_id: Some(statement_id),
             validate_row_id: Some(row_id),
+            generate_statement_id: None,
+            generate_row_id: None,
+            attempt: Some(attempt.max(1)),
+        }
+    }
+
+    /// A test-generator run at the given attempt (1-based) — the Phase 23
+    /// shape (explicit job_type discriminator + BOTH ids: the statement to
+    /// generate for and the `statement_generations` row to finalize). The
+    /// row carries the kind (generate/stress), the seed count and the
+    /// stress solution index — the payload stays id-only.
+    pub fn generation(statement_id: Uuid, row_id: Uuid, attempt: u32) -> Self {
+        Self {
+            job_type: Some(JobType::GenerateStatementTests),
+            submission_id: None,
+            curation_request_id: None,
+            validate_statement_id: None,
+            validate_row_id: None,
+            generate_statement_id: Some(statement_id),
+            generate_row_id: Some(row_id),
             attempt: Some(attempt.max(1)),
         }
     }
@@ -252,6 +300,10 @@ impl JobPayload {
     ///     "the newest running row" would let a stale job clobber a newer
     ///     validation. No compat fallback — validation jobs are brand-new
     ///     this phase, no legacy validation payloads exist);
+    ///   * `job_type = generate_statement_tests` + BOTH
+    ///     `generate_statement_id` and `generate_row_id` → Generation
+    ///     (Phase 23 — the same both-ids-required stance; one id alone is
+    ///     Malformed);
     ///   * NO job_type + exactly one legacy id → the Phase 6/11 dispatch
     ///     (submission_id ⇒ Submission, curation_request_id ⇒ CurationCheck)
     ///     — the discriminator DEFAULTS to the legacy meaning, so new worker
@@ -267,17 +319,36 @@ impl JobPayload {
             self.curation_request_id,
             self.validate_statement_id,
             self.validate_row_id,
+            self.generate_statement_id,
+            self.generate_row_id,
         ) {
-            (Some(JobType::ValidateStatement), None, None, Some(stmt), Some(row)) => {
+            (Some(JobType::ValidateStatement), None, None, Some(stmt), Some(row), None, None) => {
                 JobDispatch::Validation {
                     statement_id: stmt,
                     row_id: row,
                 }
             }
-            (None, Some(id), None, None, None) => JobDispatch::Submission(id),
-            (None, None, Some(id), None, None) => JobDispatch::CurationCheck(id),
-            (Some(JobType::Submission), Some(id), None, None, None) => JobDispatch::Submission(id),
-            (Some(JobType::CurationCheck), None, Some(id), None, None) => {
+            // Phase 23: the generation shape — BOTH ids required (same
+            // stance as validation: the row id is what the job finalizes;
+            // guessing would let a stale job clobber a newer row).
+            (
+                Some(JobType::GenerateStatementTests),
+                None,
+                None,
+                None,
+                None,
+                Some(stmt),
+                Some(row),
+            ) => JobDispatch::Generation {
+                statement_id: stmt,
+                row_id: row,
+            },
+            (None, Some(id), None, None, None, None, None) => JobDispatch::Submission(id),
+            (None, None, Some(id), None, None, None, None) => JobDispatch::CurationCheck(id),
+            (Some(JobType::Submission), Some(id), None, None, None, None, None) => {
+                JobDispatch::Submission(id)
+            }
+            (Some(JobType::CurationCheck), None, Some(id), None, None, None, None) => {
                 JobDispatch::CurationCheck(id)
             }
             _ => JobDispatch::Malformed,
@@ -387,6 +458,71 @@ mod tests {
             }
         );
         assert_eq!(job.attempt_no(), 1);
+    }
+
+    #[test]
+    fn generation_payload_round_trips_and_dispatches() {
+        let stmt = Uuid::from_u128(11);
+        let row = Uuid::from_u128(12);
+        let raw = JobPayload::generation(stmt, row, 2).to_payload_string();
+        assert_eq!(
+            raw,
+            format!(
+                r#"{{"job_type":"generate_statement_tests","generate_statement_id":"{stmt}","generate_row_id":"{row}","attempt":2}}"#
+            )
+        );
+        let back: JobPayload = serde_json::from_str(&raw).expect("round-trip");
+        assert_eq!(
+            back.dispatch(),
+            JobDispatch::Generation {
+                statement_id: stmt,
+                row_id: row
+            }
+        );
+        assert_eq!(back.attempt_no(), 2);
+
+        // The API's enqueue shape (no attempt) parses and dispatches.
+        let api_shape = format!(
+            r#"{{"job_type":"generate_statement_tests","generate_statement_id":"{stmt}","generate_row_id":"{row}"}}"#
+        );
+        let job: JobPayload = serde_json::from_str(&api_shape).unwrap();
+        assert_eq!(
+            job.dispatch(),
+            JobDispatch::Generation {
+                statement_id: stmt,
+                row_id: row
+            }
+        );
+        assert_eq!(job.attempt_no(), 1);
+    }
+
+    #[test]
+    fn generation_shapes_require_both_ids_and_reject_mixes() {
+        let stmt = "00000000-0000-0000-0000-000000000003";
+        let row = "00000000-0000-0000-0000-000000000004";
+        // One id alone → Malformed (same stance as the validation shape).
+        let bad: JobPayload = serde_json::from_str(&format!(
+            r#"{{"job_type":"generate_statement_tests","generate_statement_id":"{stmt}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(bad.dispatch(), JobDispatch::Malformed);
+        let bad: JobPayload = serde_json::from_str(&format!(
+            r#"{{"job_type":"generate_statement_tests","generate_row_id":"{row}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(bad.dispatch(), JobDispatch::Malformed);
+        // Generation ids under a WRONG job_type → Malformed.
+        let bad: JobPayload = serde_json::from_str(&format!(
+            r#"{{"job_type":"submission","generate_statement_id":"{stmt}","generate_row_id":"{row}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(bad.dispatch(), JobDispatch::Malformed);
+        // Generation ids mixed with a validation id → Malformed.
+        let bad: JobPayload = serde_json::from_str(&format!(
+            r#"{{"job_type":"generate_statement_tests","generate_statement_id":"{stmt}","generate_row_id":"{row}","validate_row_id":"{row}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(bad.dispatch(), JobDispatch::Malformed);
     }
 
     #[test]
@@ -502,6 +638,52 @@ impl CurationDecision {
 impl std::fmt::Display for CurationDecision {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Generator run kind (migrations/0010 `statement_generation_kind`;
+/// Phase 23). 'generate' = candidate subtasks; 'stress' = the selected
+/// reference solution judged against the generated cases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "statement_generation_kind", rename_all = "lowercase")]
+pub enum GenerationKind {
+    Generate,
+    Stress,
+}
+
+impl GenerationKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GenerationKind::Generate => "generate",
+            GenerationKind::Stress => "stress",
+        }
+    }
+}
+
+/// Generator run status (migrations/0010 `statement_generation_status`;
+/// Phase 23). `Running` = the job is queued/processing; `Completed` = the
+/// job ran with at least one usable case (a stress run's pass rate is the
+/// report, any rate completes); `Failed` = every seed failed; `Error` = the
+/// job could not complete (the queue's failure paths + the reaper drive it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "statement_generation_status", rename_all = "lowercase")]
+pub enum GenerationStatus {
+    Running,
+    Completed,
+    Failed,
+    Error,
+}
+
+impl GenerationStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GenerationStatus::Running => "running",
+            GenerationStatus::Completed => "completed",
+            GenerationStatus::Failed => "failed",
+            GenerationStatus::Error => "error",
+        }
     }
 }
 

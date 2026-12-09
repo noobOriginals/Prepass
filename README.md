@@ -44,7 +44,8 @@ apps/
   api/      # Rust + axum API server   (crate: prepass-api)
   web/      # SvelteKit frontend        (package: web)
   worker/   # Judge worker              (crate: prepass-worker)
-docs/       # product design (PLAN.md — source of truth) + deployment guide
+docs/       # product design (PLAN.md — source of truth), deployment guide,
+            #   evaluator contract (EVALUATORS.md), authoring tooling (TEST-TOOLING.md)
 scripts/    # dev/CI helper scripts
 .githooks/  # git pre-commit/pre-push hooks (make hooks)
 deploy/     # production compose profile + .env.example

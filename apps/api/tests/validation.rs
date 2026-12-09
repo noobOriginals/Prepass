@@ -28,7 +28,24 @@ use prepass_api::state::AppState;
 
 const TEST_SECRET: &str = "test-secret-key-for-only-this-test";
 
-fn app(db: &TestDb, redis_url: &str) -> Router {
+/// The test harness: the router + the DEDICATED per-harness queue key it
+/// enqueues onto (Phase 17 pattern, as submissions.rs/phase22.rs). NEVER a
+/// shared `prepass:judge:test` key: cargo runs the API test BINARIES
+/// concurrently (and libtest runs the tests within a binary concurrently),
+/// so another suite's queue DEL can land between a POST and its LRANGE —
+/// a per-harness unique key kills that race class permanently.
+struct TestHarness {
+    router: Router,
+    redis_queue: String,
+}
+
+fn app(db: &TestDb, redis_url: &str) -> TestHarness {
+    // A dedicated per-harness test queue (Phase 17 pattern) — never the real
+    // dev queue (prepass:judge), never another suite's test key.
+    let redis_queue = format!(
+        "prepass:judge:test-validation-{}",
+        uuid::Uuid::new_v4().simple()
+    );
     let config = Config {
         database_url: db.url.clone(),
         api_host: "127.0.0.1".to_string(),
@@ -37,9 +54,7 @@ fn app(db: &TestDb, redis_url: &str) -> Router {
         jwt_access_ttl_secs: 900,
         harness_memory_max_mb: 2048,
         redis_url: redis_url.to_string(),
-        // A dedicated test queue — never the real dev queue (prepass:judge),
-        // which would clog the shared dev broker with test jobs.
-        redis_queue: "prepass:judge:test".to_string(),
+        redis_queue: redis_queue.clone(),
         storage_dir: std::env::temp_dir()
             .join(format!("prepass-validation-test-{}", Uuid::new_v4()))
             .to_string_lossy()
@@ -51,10 +66,13 @@ fn app(db: &TestDb, redis_url: &str) -> Router {
         register_throttle_window_secs: 3600,
     };
     let state = AppState::new(db.pool.clone(), config);
-    prepass_api::router(state)
+    TestHarness {
+        router: prepass_api::router(state),
+        redis_queue,
+    }
 }
 
-fn app_no_redis(db: &TestDb) -> Router {
+fn app_no_redis(db: &TestDb) -> TestHarness {
     app(db, "")
 }
 
@@ -115,7 +133,7 @@ fn unique_handle() -> String {
 async fn register_user(db: &TestDb) -> (String, String) {
     let handle = unique_handle();
     let (status, body) = request(
-        app_no_redis(db),
+        app_no_redis(db).router,
         Method::POST,
         "/api/auth/register",
         Some(json!({ "email": unique_email(), "password": "password123", "handle": handle })),
@@ -161,7 +179,7 @@ fn statement_body(title: &str) -> Value {
 /// Create + publish a statement; returns (slug, statement row id).
 async fn create_published_statement(db: &TestDb, token: &str, title: &str) -> (String, Uuid) {
     let (status, body) = request(
-        app_no_redis(db),
+        app_no_redis(db).router,
         Method::POST,
         "/api/statements",
         Some(statement_body(title)),
@@ -172,7 +190,7 @@ async fn create_published_statement(db: &TestDb, token: &str, title: &str) -> (S
     let slug = body["slug"].as_str().unwrap().to_string();
 
     let (status, body) = request(
-        app_no_redis(db),
+        app_no_redis(db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/publish"),
         None,
@@ -317,7 +335,7 @@ async fn validate_requires_auth() {
     let (slug, _) = create_published_statement(&db, &token, "Authz validate").await;
 
     let (status, _) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/validate"),
         None,
@@ -341,7 +359,7 @@ async fn validate_404_for_non_owner() {
 
     // POST and GET both hide the statement from non-owners (404, not 403).
     let (status, _) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/validate"),
         None,
@@ -351,7 +369,7 @@ async fn validate_404_for_non_owner() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, _) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/validation"),
         None,
@@ -376,7 +394,7 @@ async fn validate_400_without_reference_solutions() {
     let mut body = statement_body("No solutions");
     body.as_object_mut().unwrap().remove("reference_solutions");
     let (status, resp) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         "/api/statements",
         Some(body),
@@ -387,7 +405,7 @@ async fn validate_400_without_reference_solutions() {
     let slug = resp["slug"].as_str().unwrap();
 
     let (status, resp) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/validate"),
         None,
@@ -417,17 +435,18 @@ async fn validate_happy_path_running_then_completed() {
     let (token, _) = register_user(&db).await;
     let (slug, id) = create_published_statement(&db, &token, "Happy validate").await;
 
-    // Start from a clean dedicated queue.
+    // Start from a clean dedicated queue (the harness's per-run unique key).
+    let h = app(&db, &redis_url);
     let client = redis::Client::open(redis_url.clone()).unwrap();
     let mut conn = client.get_multiplexed_async_connection().await.unwrap();
     {
         use redis::AsyncCommands;
-        let _: () = conn.del("prepass:judge:test").await.unwrap();
+        let _: () = conn.del(&h.redis_queue).await.unwrap();
     }
 
     // POST → 201 + a running row (passed/detail/per_subtask all null).
     let (status, body) = request(
-        app(&db, &redis_url),
+        h.router,
         Method::POST,
         &format!("/api/author/statements/{slug}/validate"),
         None,
@@ -448,7 +467,7 @@ async fn validate_happy_path_running_then_completed() {
     // finalize-own-row).
     let payloads: Vec<String> = {
         use redis::AsyncCommands;
-        conn.lrange("prepass:judge:test", 0, -1).await.unwrap()
+        conn.lrange(&h.redis_queue, 0, -1).await.unwrap()
     };
     let matches: Vec<&String> = payloads
         .iter()
@@ -467,7 +486,7 @@ async fn validate_happy_path_running_then_completed() {
 
     // GET (the polling endpoint) → running.
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/validation"),
         None,
@@ -483,7 +502,7 @@ async fn validate_happy_path_running_then_completed() {
     simulate_worker_passed(&db, id).await;
 
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/validation"),
         None,
@@ -512,7 +531,7 @@ async fn validate_happy_path_running_then_completed() {
     // Clean the dedicated test queue.
     {
         use redis::AsyncCommands;
-        let _: () = conn.del("prepass:judge:test").await.unwrap();
+        let _: () = conn.del(&h.redis_queue).await.unwrap();
     }
 
     db.cleanup().await;
@@ -531,7 +550,7 @@ async fn validate_409_while_running() {
     insert_running_validation(&db, id, owner_id(&db, id).await).await;
 
     let (status, resp) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/validate"),
         None,
@@ -572,7 +591,7 @@ async fn validate_error_status_surfaces_reason() {
     .unwrap();
 
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/validation"),
         None,
@@ -600,7 +619,7 @@ async fn validation_404_when_never_run() {
     let (slug, _) = create_published_statement(&db, &token, "Never validated").await;
 
     let (status, _) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/validation"),
         None,
@@ -624,7 +643,7 @@ async fn validate_rolls_back_when_queue_unavailable() {
     // Redis is unavailable in this test — the handler must roll back the
     // running row and 503 (the curation-submit rollback pattern).
     let (status, _) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/validate"),
         None,
@@ -665,7 +684,7 @@ async fn validate_rate_limited() {
 
     // ONE shared app — the throttle window lives in AppState, so both
     // requests must hit the same instance (the rate_limits.rs pattern).
-    let app = app_no_redis(&db);
+    let app = app_no_redis(&db).router;
 
     // First validate: the limiter passes (1 of 1), the row is created, the
     // enqueue fails (no Redis in this app) → 503 + rollback — but the
@@ -744,7 +763,7 @@ async fn lint_endpoint_reports_findings_for_bad_shapes() {
         .unwrap();
 
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{raw_slug}/lint"),
         None,
@@ -781,7 +800,7 @@ async fn lint_endpoint_reports_findings_for_bad_shapes() {
     // The clean statement (unique title, reference solution present): no
     // findings at all — not even the no-reference-solutions warning.
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{clean_slug}/lint"),
         None,
@@ -811,7 +830,7 @@ async fn lint_endpoint_warns_without_reference_solutions() {
     let mut body = statement_body("Lint warn");
     body.as_object_mut().unwrap().remove("reference_solutions");
     let (status, resp) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         "/api/statements",
         Some(body),
@@ -822,7 +841,7 @@ async fn lint_endpoint_warns_without_reference_solutions() {
     let slug = resp["slug"].as_str().unwrap();
 
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/lint"),
         None,
@@ -853,7 +872,7 @@ async fn lint_endpoint_owner_only() {
     let (slug, _) = create_published_statement(&db, &token, "Lint authz").await;
 
     let (status, _) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/lint"),
         None,
@@ -863,7 +882,7 @@ async fn lint_endpoint_owner_only() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, _) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}/lint"),
         None,
@@ -913,7 +932,7 @@ async fn publish_blocked_by_lint_errors() {
         .unwrap();
 
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{raw_slug}/publish"),
         None,
@@ -952,7 +971,7 @@ async fn publish_passes_with_warnings_only() {
     let mut body = statement_body("Warns pass");
     body.as_object_mut().unwrap().remove("reference_solutions");
     let (status, resp) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         "/api/statements",
         Some(body),
@@ -963,7 +982,7 @@ async fn publish_passes_with_warnings_only() {
     let slug = resp["slug"].as_str().unwrap();
 
     let (status, resp) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{slug}/publish"),
         None,
@@ -1014,7 +1033,7 @@ async fn curation_submit_blocked_by_duplicate_title() {
         .unwrap();
 
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{raw_slug}/curation-requests"),
         None,
@@ -1077,7 +1096,7 @@ async fn curation_submit_blocked_by_files_shape_violation() {
         .unwrap();
 
     let (status, body) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         &format!("/api/author/statements/{raw_slug}/curation-requests"),
         None,
@@ -1118,7 +1137,7 @@ async fn reference_solutions_zero_to_five_authoring() {
         { "language": "python", "source": "print(5)" }
     ]);
     let (status, resp) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         "/api/statements",
         Some(body),
@@ -1140,7 +1159,7 @@ async fn reference_solutions_zero_to_five_authoring() {
         { "language": "python", "source": "print(6)" }
     ]);
     let (status, resp) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         "/api/statements",
         Some(body),
@@ -1157,7 +1176,7 @@ async fn reference_solutions_zero_to_five_authoring() {
         { "language": "python", "source": "print(43)" }
     ]);
     let (status, resp) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::PUT,
         &format!("/api/author/statements/{slug}"),
         Some(edit),
@@ -1171,7 +1190,7 @@ async fn reference_solutions_zero_to_five_authoring() {
 
     // The author view re-reads the same set (prefill stability).
     let (status, resp) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::GET,
         &format!("/api/author/statements/{slug}"),
         None,
@@ -1202,7 +1221,7 @@ async fn duplicate_reference_solutions_are_allowed() {
         { "language": "python", "source": "print(1)" }
     ]);
     let (status, resp) = request(
-        app_no_redis(&db),
+        app_no_redis(&db).router,
         Method::POST,
         "/api/statements",
         Some(body),

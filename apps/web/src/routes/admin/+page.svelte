@@ -139,7 +139,9 @@
     statement_create_per_user_hour: 'Statement creations per user per hour',
     curation_submit_per_user_hour: 'Curation submissions per user per hour',
     // Phase 20: on-demand statement validation (migration 0009).
-    statement_validate_per_user_hour: 'Statement validations per user per hour'
+    statement_validate_per_user_hour: 'Statement validations per user per hour',
+    // Phase 23: test-generator runs + stress tests (migration 0010).
+    statement_generate_per_user_hour: 'Generator runs per user per hour'
   };
 
   async function loadAll() {

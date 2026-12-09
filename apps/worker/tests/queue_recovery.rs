@@ -67,6 +67,7 @@ fn base_config(
             .to_string_lossy()
             .to_string(),
         evaluator_time_limit_ms: 15_000,
+        generator_time_limit_ms: 10_000,
         sandbox_runtime: common::runtime_for_tests(),
         disk_max_mb: 256,
         worker_concurrency: 1,

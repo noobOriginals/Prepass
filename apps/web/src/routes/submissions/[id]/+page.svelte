@@ -262,7 +262,19 @@
               <td><Badge tone={verdictTone(r.verdict)}>{verdictLabel(r.verdict)}</Badge></td>
               <td>{r.time_ms !== null ? `${r.time_ms} ms` : '—'}</td>
               <td>{memoryMb(r.memory_kb)}</td>
-              <td class="score-cell"><strong>{r.score.toFixed(1)}%</strong></td>
+              <td class="score-cell">
+                <strong>{r.score.toFixed(1)}%</strong>
+                {#if r.custom_evaluator}
+                  <!-- Phase 23: the custom evaluator's partial credit —
+                    its {score, reason} contract persists `score` as
+                    `output_score` (0..1) since Phase 4; this is the
+                    display. The reason renders in the Detail column
+                    (`diff_summary`). -->
+                  <div class="credit-note" title="Custom-evaluator output credit (score 0..1)">
+                    output credit {(r.output_score * 100).toFixed(0)}%
+                  </div>
+                {/if}
+              </td>
               <td class="muted diff-cell">{r.diff_summary ?? ''}</td>
             {/snippet}
           </Table>
@@ -426,6 +438,13 @@
   }
   .score-cell {
     text-align: right;
+  }
+  /* Phase 23: the custom-evaluator partial-credit note under the score. */
+  .credit-note {
+    font-size: 0.72rem;
+    color: var(--color-text-muted, #666);
+    margin-top: 2px;
+    white-space: nowrap;
   }
   .diff-cell {
     font-size: 0.8rem;

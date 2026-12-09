@@ -96,11 +96,16 @@ struct SubtaskResultRow {
     memory_ok: bool,
     score: f64,
     diff_summary: Option<String>,
+    /// Phase 23: the grading METHOD flag (comparison = custom_evaluator) —
+    /// drives the results page's partial-credit display. No hidden subtask
+    /// data rides on it.
+    custom_evaluator: bool,
 }
 
 const RESULT_SELECT: &str = "
     SELECT st.position, r.verdict, r.time_ms, r.memory_kb, r.output_score, r.time_factor,
-           r.memory_ok, r.score, r.diff_summary
+           r.memory_ok, r.score, r.diff_summary,
+           (st.comparison = 'custom_evaluator') AS custom_evaluator
     FROM subtask_results r
     JOIN subtasks st ON st.id = r.subtask_id
 ";
@@ -631,6 +636,7 @@ impl From<SubtaskResultRow> for SubtaskResultDto {
             memory_ok: row.memory_ok,
             score: row.score,
             diff_summary: row.diff_summary,
+            custom_evaluator: row.custom_evaluator,
         }
     }
 }

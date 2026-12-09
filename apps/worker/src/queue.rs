@@ -5,13 +5,17 @@
 //!
 //! The API pushes JSON onto `prepass:judge` — `{"submission_id": "<uuid>"}`
 //! for uploads, `{"curation_request_id": "<uuid>"}` for curation
-//! auto-checks, and (Phase 20)
-//! `{"job_type": "validate_statement", "validate_statement_id": "<uuid>"}`
-//! for on-demand statement validations. The `job_type` field is the
-//! discriminator for the new shape; LEGACY payloads carry no `job_type` and
-//! dispatch on their id field (the discriminator defaults to submission —
-//! see [`JobPayload::dispatch`] for the full matrix; new worker + old jobs
-//! work). Pre-Phase-11 producers omit `attempt`; a missing attempt means 1.
+//! auto-checks, (Phase 20)
+//! `{"job_type": "validate_statement", "validate_statement_id": "<uuid>",
+//! "validate_row_id": "<uuid>"}` for on-demand statement validations, and
+//! (Phase 23)
+//! `{"job_type": "generate_statement_tests", "generate_statement_id": "<uuid>",
+//! "generate_row_id": "<uuid>"}` for test-generator runs. The `job_type`
+//! field is the discriminator for the new shapes; LEGACY payloads carry no
+//! `job_type` and dispatch on their id field (the discriminator defaults to
+//! submission — see [`JobPayload::dispatch`] for the full matrix; new
+//! worker + old jobs work). Pre-Phase-11 producers omit `attempt`; a missing
+//! attempt means 1.
 //! This worker CLAIMS a job with
 //! `BLMOVE prepass:judge prepass:judge:processing RIGHT RIGHT <timeout>`
 //! (Redis ≥ 6.2; the `redis` 0.32 crate supports BLMOVE natively — no
@@ -79,6 +83,7 @@ use tokio::sync::watch;
 use crate::check::{self, CheckError};
 use crate::config::WorkerConfig;
 use crate::db;
+use crate::generation;
 use crate::models::{JobDispatch, JobPayload};
 use crate::runner::{self, JudgeError, JudgeOutcome};
 
@@ -300,6 +305,17 @@ async fn process_claimed_job(
                 reason: e.to_string(),
             }),
         },
+        JobDispatch::Generation {
+            statement_id,
+            row_id,
+        } => match run_generation_job(pool, config, statement_id, row_id, attempt).await {
+            Ok(()) => None,
+            Err(e) => Some(JobFailure {
+                kind: JobKind::Generation(row_id),
+                is_transient: e.is_transient(),
+                reason: e.to_string(),
+            }),
+        },
         JobDispatch::Malformed => {
             tracing::warn!(payload = %raw_payload, "discarding job with an unknown/inconsistent job type or id");
             ack_job(conn, processing, &raw_payload).await;
@@ -345,6 +361,8 @@ async fn process_claimed_job(
         // — a lost validation job never crashes the worker or leaves the
         // row stuck in 'running'.
         JobKind::Validation(_) => format!("validation could not complete: {reason}"),
+        // Phase 23: the same contract for generation rows.
+        JobKind::Generation(_) => format!("generation could not complete: {reason}"),
         JobKind::Submission(_) => reason,
     };
     tracing::error!(
@@ -366,6 +384,10 @@ enum JobKind {
     /// (failed with status 'error' + reason — finalize-own-row: the job
     /// never touches another validation's row).
     Validation(uuid::Uuid),
+    /// Phase 23: the generator job's OWN `statement_generations` ROW id
+    /// (failed with status 'error' + reason — the same finalize-own-row
+    /// contract).
+    Generation(uuid::Uuid),
 }
 
 /// A failed job attempt + its Phase 11 classification.
@@ -454,11 +476,40 @@ async fn run_validation_job(
     Ok(())
 }
 
+/// Phase 23: process a test-generator run — the generator per seed in the
+/// sandbox + expected outputs via the reference solutions (+ the stress
+/// re-judge), recorded on the job's OWN `statement_generations` row
+/// (running → completed/failed; the error state is driven by the failure
+/// paths below, so the row always reaches a terminal state).
+async fn run_generation_job(
+    pool: &sqlx::PgPool,
+    config: &Arc<WorkerConfig>,
+    statement_id: uuid::Uuid,
+    row_id: uuid::Uuid,
+    attempt: u32,
+) -> Result<(), generation::GenerationError> {
+    tracing::info!(%statement_id, %row_id, attempt, "processing statement generation");
+    let outcome =
+        generation::process_generation(pool, config, statement_id, row_id, attempt).await?;
+    if outcome.candidate_count > 0 {
+        tracing::info!(
+            %statement_id,
+            %row_id,
+            candidate_count = outcome.candidate_count,
+            "generation produced candidates"
+        );
+    } else {
+        tracing::warn!(%statement_id, %row_id, "generation produced no candidates");
+    }
+    Ok(())
+}
+
 /// Fail a job terminally: submissions are marked failed with the reason;
 /// curation requests are rejected with the note (mirroring the Phase 6
 /// auto-check-failure path: decision='rejected' + statement
 /// curation_status='rejected' while pending); validation rows (Phase 20)
-/// are failed with status 'error' + the reason (never stuck in 'running').
+/// and generation rows (Phase 23) are failed with status 'error' + the
+/// reason (never stuck in 'running').
 async fn fail_job(pool: &sqlx::PgPool, kind: &JobKind, reason: &str) {
     match kind {
         JobKind::Submission(id) => mark_failed(pool, *id, Some(reason)).await,
@@ -472,6 +523,13 @@ async fn fail_job(pool: &sqlx::PgPool, kind: &JobKind, reason: &str) {
             // validation's.
             if let Err(e) = db::fail_validation_row(pool, *row_id, reason).await {
                 tracing::error!(error = %e, %row_id, "could not fail the validation row");
+            }
+        }
+        JobKind::Generation(row_id) => {
+            // Finalize-own-row: the job fails ITS OWN row — never another
+            // generation's.
+            if let Err(e) = db::fail_generation_row(pool, *row_id, reason).await {
+                tracing::error!(error = %e, %row_id, "could not fail the generation row");
             }
         }
     }
@@ -540,13 +598,20 @@ async fn requeue_job(
         job.curation_request_id,
         job.validate_statement_id,
         job.validate_row_id,
+        job.generate_statement_id,
+        job.generate_row_id,
     ) {
-        (Some(id), _, _, _) => JobPayload::submission(id, next_attempt),
-        (None, Some(id), _, _) => JobPayload::curation(id, next_attempt),
-        (None, None, Some(stmt), Some(row)) => JobPayload::validation(stmt, row, next_attempt),
-        // No recoverable id group (a malformed validation shape — one id
-        // missing — lands here too): nothing to requeue. Unreachable in
-        // normal flow (dispatch() discards malformed jobs before this),
+        (Some(id), _, _, _, _, _) => JobPayload::submission(id, next_attempt),
+        (None, Some(id), _, _, _, _) => JobPayload::curation(id, next_attempt),
+        (None, None, Some(stmt), Some(row), _, _) => {
+            JobPayload::validation(stmt, row, next_attempt)
+        }
+        (None, None, None, None, Some(stmt), Some(row)) => {
+            JobPayload::generation(stmt, row, next_attempt)
+        }
+        // No recoverable id group (a malformed validation/generation shape —
+        // one id missing — lands here too): nothing to requeue. Unreachable
+        // in normal flow (dispatch() discards malformed jobs before this),
         // kept exhaustive + defensive.
         _ => return,
     };
@@ -807,15 +872,20 @@ pub async fn recover_processing_queue(
                 job.curation_request_id,
                 job.validate_statement_id,
                 job.validate_row_id,
+                job.generate_statement_id,
+                job.generate_row_id,
             ) {
-                (Some(id), _, _, _) => JobPayload::submission(id, attempt + 1),
-                (None, Some(id), _, _) => JobPayload::curation(id, attempt + 1),
-                (None, None, Some(stmt), Some(row)) => {
+                (Some(id), _, _, _, _, _) => JobPayload::submission(id, attempt + 1),
+                (None, Some(id), _, _, _, _) => JobPayload::curation(id, attempt + 1),
+                (None, None, Some(stmt), Some(row), _, _) => {
                     JobPayload::validation(stmt, row, attempt + 1)
                 }
-                // No recoverable id group (a malformed validation shape —
-                // one id missing — lands here too): discard, same stance as
-                // the dispatch matrix.
+                (None, None, None, None, Some(stmt), Some(row)) => {
+                    JobPayload::generation(stmt, row, attempt + 1)
+                }
+                // No recoverable id group (a malformed validation/generation
+                // shape — one id missing — lands here too): discard, same
+                // stance as the dispatch matrix.
                 _ => {
                     discarded += 1;
                     continue;
@@ -890,6 +960,16 @@ pub async fn recover_processing_queue(
                     tracing::error!(error = %e, %row_id, "recovery: could not fail the exhausted validation");
                 }
                 tracing::warn!(%row_id, attempt, "recovery: validation exhausted its attempts — row failed with reason");
+            }
+            // Phase 23: the same contract for generation rows.
+            if let (Some(_stmt), Some(row_id)) = (job.generate_statement_id, job.generate_row_id) {
+                let reason = format!(
+                    "generation could not complete: exhausted {attempt} attempts (worker recovery)"
+                );
+                if let Err(e) = db::fail_generation_row(pool, row_id, &reason).await {
+                    tracing::error!(error = %e, %row_id, "recovery: could not fail the exhausted generation");
+                }
+                tracing::warn!(%row_id, attempt, "recovery: generation exhausted its attempts — row failed with reason");
             }
             exhausted += 1;
         }
@@ -972,6 +1052,30 @@ pub async fn fail_stale_in_flight(
         tracing::warn!(
             count = vrows.len(),
             "marked stale in-flight validations as failed (queue-unaccounted work — \
+             the processing-list recovery ran first)"
+        );
+    }
+
+    // Phase 23: the same reaper class covers `statement_generations` rows
+    // stuck in `running` — a generator job whose payload was lost outside
+    // the queue's reach fails the row with a reason (status 'error'), so
+    // the author's polling UI never waits on a job that will never come.
+    // The detail shape matches the API's GenerationDetail DTO ({reason}).
+    let g_reason = "worker restarted — the generation was interrupted";
+    let grows = sqlx::query(
+        "UPDATE statement_generations SET status = 'error', \
+         detail = jsonb_build_object('reason', $1), \
+         completed_at = now() \
+         WHERE status = 'running' RETURNING id",
+    )
+    .bind(g_reason)
+    .fetch_all(pool)
+    .await?;
+
+    if !grows.is_empty() {
+        tracing::warn!(
+            count = grows.len(),
+            "marked stale in-flight generations as failed (queue-unaccounted work — \
              the processing-list recovery ran first)"
         );
     }

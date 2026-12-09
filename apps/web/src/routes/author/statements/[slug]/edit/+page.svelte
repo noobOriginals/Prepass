@@ -6,10 +6,11 @@
   import { getToken } from '#lib/auth';
   import StatementForm from '#lib/components/StatementForm.svelte';
   import CurationPanel from '#lib/components/CurationPanel.svelte';
+  import GeneratorPanel from '#lib/components/GeneratorPanel.svelte';
   import RevisionHistory from '#lib/components/RevisionHistory.svelte';
   import ValidationPanel from '#lib/components/ValidationPanel.svelte';
   import { Alert, Badge, Button } from '#lib/components/ui';
-  import type { AuthorStatement, LintFinding } from '#lib/types';
+  import type { AuthorStatement, CandidateSubtask, LintFinding } from '#lib/types';
 
   let slug = $derived(page.params.slug as string);
   let stmt = $state<AuthorStatement | null>(null);
@@ -22,6 +23,10 @@
   // Phase 19: bumped after every successful save so the revision history
   // re-loads (the edit records a revision with every save).
   let revisionTick = $state(0);
+  // Phase 23: candidate subtasks returned from a completed test generation
+  // (the GeneratorPanel) — handed to StatementForm, which consumes them as
+  // DRAFT rows and clears the prop via the callback.
+  let pendingCandidates = $state<CandidateSubtask[] | null>(null);
 
   // Phase 17 edit policy (mirrors the API rules):
   //   * pending curation locks the statement — the form is disabled and the
@@ -175,6 +180,8 @@
       mode="edit"
       statement={stmt}
       locked={curationPending}
+      pendingCandidates={pendingCandidates}
+      onCandidatesAdded={() => (pendingCandidates = null)}
       onSaved={(updated) => {
         // Phase 20: refresh the page's statement from the save response —
         // the sibling panels (validation, curation) gate on its fields
@@ -184,6 +191,10 @@
         stmt = updated;
         revisionTick++;
       }}
+    />
+    <GeneratorPanel
+      statement={stmt}
+      onCandidates={(candidates) => (pendingCandidates = candidates)}
     />
     <ValidationPanel statement={stmt} />
     <RevisionHistory slug={slug} refresh={revisionTick} />

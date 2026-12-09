@@ -9,6 +9,9 @@ pub mod compile;
 pub mod config;
 pub mod db;
 pub mod docker;
+/// Phase 23: the test-generator pipeline (generator per seed in the sandbox
+/// + expected outputs via the reference solutions + the stress re-judge).
+pub mod generation;
 pub mod languages;
 pub mod models;
 pub mod queue;

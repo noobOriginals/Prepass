@@ -464,6 +464,142 @@ pub async fn fail_validation_row(
     Ok(result.rows_affected())
 }
 
+// Statement generations (Phase 23) --------------------------------------------
+
+/// The generation-row fields the worker pipeline needs (kind, seed count,
+/// stress solution index). The status is read back only for the terminal
+/// write — the pipeline never branches on it (finalize-own-row: a requeued
+/// job finalizes its OWN row regardless of an intervening reaper 'error').
+#[derive(sqlx::FromRow)]
+pub struct GenerationRowRecord {
+    pub id: Uuid,
+    pub statement_id: Uuid,
+    pub kind: crate::models::GenerationKind,
+    pub seed_count: i32,
+    pub stress_solution_index: Option<i32>,
+}
+
+pub async fn load_generation_row(
+    pool: &sqlx::PgPool,
+    row_id: Uuid,
+) -> Result<Option<GenerationRowRecord>, sqlx::Error> {
+    sqlx::query_as::<_, GenerationRowRecord>(
+        "SELECT id, statement_id, kind, seed_count, stress_solution_index \
+         FROM statement_generations WHERE id = $1",
+    )
+    .bind(row_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Finalize a generation row — the job-completed path (completed/failed).
+///
+/// FINALIZE-OWN-ROW semantics (the Phase 20 contract): the update targets
+/// the job's OWN row (`row_id` from the payload), no status guard — a
+/// requeued/recovered job finalizes the row it was enqueued for, even if the
+/// startup reaper errored it first (the real results overwrite the error).
+/// `detail`/`result` are the typed jsonb shapes the API decodes
+/// (generation.rs `build_result` — the schema contract test pins them).
+/// Returns the rows affected (0 = the row is gone — e.g. a cascade delete;
+/// not an error).
+pub async fn finalize_generation_row(
+    pool: &sqlx::PgPool,
+    row_id: Uuid,
+    status: crate::models::GenerationStatus,
+    detail: &serde_json::Value,
+    result: &serde_json::Value,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE statement_generations SET status = $2::statement_generation_status, \
+         detail = $3, result = $4, completed_at = now() \
+         WHERE id = $1",
+    )
+    .bind(row_id)
+    .bind(status.as_str())
+    .bind(detail)
+    .bind(result)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Fail a generation row with a reason — the queue's terminal-failure path
+/// (exhausted attempts) and the startup recovery drive it (the Phase 8
+/// reaper has its own bulk update for the queue-unaccounted class). The row
+/// reaches a terminal state with a reason (`status = 'error'`,
+/// `detail.reason`) — a lost generation job fails the row, never crashes
+/// the worker, never leaves the row stuck in `running`.
+///
+/// The `status = 'running'` guard does NOT clobber a terminal result (the
+/// documented double-processing overlap window). Returns the rows affected.
+pub async fn fail_generation_row(
+    pool: &sqlx::PgPool,
+    row_id: Uuid,
+    reason: &str,
+) -> Result<u64, sqlx::Error> {
+    let detail = serde_json::json!({ "reason": reason });
+    let result = sqlx::query(
+        "UPDATE statement_generations SET status = 'error', \
+         detail = $2, completed_at = now() \
+         WHERE id = $1 AND status = 'running'",
+    )
+    .bind(row_id)
+    .bind(&detail)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// The statement row needed for a generator run (Phase 23): language +
+/// I/O mode + reference solutions + the generator fields.
+pub struct GenerationStatementRecord {
+    pub id: Uuid,
+    pub language: crate::models::Language,
+    pub io_mode: crate::models::IoMode,
+    pub reference_solutions: Vec<ReferenceSolution>,
+    pub generator_source: Option<String>,
+    pub generator_args: Option<serde_json::Value>,
+}
+
+#[derive(sqlx::FromRow)]
+struct GenerationStatementRow {
+    id: Uuid,
+    language: crate::models::Language,
+    io_mode: crate::models::IoMode,
+    reference_solutions: serde_json::Value,
+    generator_source: Option<String>,
+    generator_args: Option<serde_json::Value>,
+}
+
+pub async fn load_generation_statement(
+    pool: &sqlx::PgPool,
+    statement_id: Uuid,
+) -> Result<Option<GenerationStatementRecord>, sqlx::Error> {
+    let row = sqlx::query_as::<_, GenerationStatementRow>(
+        "SELECT id, language, io_mode, reference_solutions, generator_source, generator_args \
+         FROM statements WHERE id = $1",
+    )
+    .bind(statement_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let reference_solutions: Vec<ReferenceSolution> =
+        serde_json::from_value(row.reference_solutions).unwrap_or_default();
+
+    Ok(Some(GenerationStatementRecord {
+        id: row.id,
+        language: row.language,
+        io_mode: row.io_mode,
+        reference_solutions,
+        generator_source: row.generator_source,
+        generator_args: row.generator_args,
+    }))
+}
+
 /// Resolve a relative source_file storage key into the local path, refusing
 /// absolute paths and traversal.
 ///

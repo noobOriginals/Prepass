@@ -911,15 +911,41 @@ async fn classify_run(
         st.time_limit_ms as u64,
     );
 
-    let (output_score, diff_summary) = compare_outputs(ctx, st, io, language, sub_dir, pos).await?;
+    let (output_score, diff_summary, forced_verdict) =
+        match compare_outputs(ctx, st, io, language, sub_dir, pos).await? {
+            ComparisonResult::Scored(score, summary) => (score, summary, None),
+            // Phase 23 (the evaluator failure-mode fix): the comparison
+            // INFRASTRUCTURE failed (custom-evaluator crash/timeout/invalid
+            // output) — the documented intent (this module's header + the
+            // Phase 4 contract) is verdict `runtime_error`, NOT a silent
+            // wrong_answer: a broken evaluator is a judge-side failure, not
+            // a wrong answer by the submission.
+            ComparisonResult::Failed(reason) => {
+                (0.0, Some(reason), Some(SubtaskVerdict::RuntimeError))
+            }
+        };
 
-    let (verdict, memory_ok) = if output_score >= 1.0 {
+    let (verdict, memory_ok) = if let Some(v) = forced_verdict {
+        (v, true)
+    } else if output_score >= 1.0 {
         (SubtaskVerdict::Correct, true)
     } else {
         (SubtaskVerdict::WrongAnswer, true)
     };
 
     Ok((verdict, time_factor, output_score, diff_summary, memory_ok))
+}
+
+/// The outcome of one comparison — a graded score, or an infrastructure
+/// failure (the custom evaluator itself crashed/timed out/produced invalid
+/// output). Phase 23: the split exists so an evaluator failure lands as
+/// verdict `runtime_error` (the documented contract) instead of being
+/// indistinguishable from a legitimate low score.
+enum ComparisonResult {
+    /// A graded comparison: (output_score 0..1, diff summary).
+    Scored(f64, Option<String>),
+    /// The comparison infrastructure failed — verdict runtime_error.
+    Failed(String),
 }
 
 /// Built-in or custom-evaluator comparison over the captured outputs.
@@ -930,14 +956,14 @@ async fn compare_outputs(
     language: Language,
     sub_dir: &Path,
     pos: i32,
-) -> Result<(f64, Option<String>), JudgeError> {
+) -> Result<ComparisonResult, JudgeError> {
     match st.comparison {
         ComparisonType::FileDiff => {
             let expected = expected_files_map(st)?;
             let actual = collect_files(&sub_dir.join("output"))?;
             match scoring::file_diff_match(&expected, &actual) {
-                Ok(()) => Ok((1.0, None)),
-                Err(summary) => Ok((0.0, Some(summary))),
+                Ok(()) => Ok(ComparisonResult::Scored(1.0, None)),
+                Err(summary) => Ok(ComparisonResult::Scored(0.0, Some(summary))),
             }
         }
         ComparisonType::Exact
@@ -950,9 +976,9 @@ async fn compare_outputs(
             let expected = st.expected_output.as_deref().unwrap_or("");
             match st.comparison {
                 ComparisonType::Exact => Ok(if scoring::exact_match(expected, &actual) {
-                    (1.0, None)
+                    ComparisonResult::Scored(1.0, None)
                 } else {
-                    (
+                    ComparisonResult::Scored(
                         0.0,
                         Some(format!(
                             "output mismatch (expected {} bytes, got {})",
@@ -963,9 +989,9 @@ async fn compare_outputs(
                 }),
                 ComparisonType::UnorderedLines => {
                     Ok(if scoring::unordered_lines_match(expected, &actual) {
-                        (1.0, None)
+                        ComparisonResult::Scored(1.0, None)
                     } else {
-                        (
+                        ComparisonResult::Scored(
                             0.0,
                             Some(format!(
                                 "unordered-line mismatch (expected {} lines, got {})",
@@ -979,9 +1005,12 @@ async fn compare_outputs(
                     let tol = st.tolerance.unwrap_or(0.0);
                     Ok(
                         if scoring::numeric_tolerance_match(expected, &actual, tol) {
-                            (1.0, None)
+                            ComparisonResult::Scored(1.0, None)
                         } else {
-                            (0.0, Some("numeric mismatch within tolerance".to_string()))
+                            ComparisonResult::Scored(
+                                0.0,
+                                Some("numeric mismatch within tolerance".to_string()),
+                            )
                         },
                     )
                 }
@@ -1005,7 +1034,13 @@ fn expected_files_map(st: &SubtaskRecord) -> Result<BTreeMap<String, Vec<u8>>, J
 }
 
 /// Stage the expected outputs + evaluator script and run the evaluator in a
-/// fresh sandbox (same limits). Returns (output_score, diff_summary).
+/// fresh sandbox (same limits). Returns a graded [`ComparisonResult`] —
+/// Phase 23: evaluator INFRASTRUCTURE failures (timeout, non-zero exit,
+/// invalid JSON, missing score) are [`ComparisonResult::Failed`] → verdict
+/// `runtime_error` (the documented contract), while a legitimate score (any
+/// value 0..1, clamped) grades normally (>= 1.0 → correct, else
+/// wrong_answer). The failure modes are pinned by the worker tests
+/// (`sandbox.rs`: crash / invalid JSON / timeout / missing fields).
 async fn run_custom_evaluator(
     ctx: &RunCtx<'_>,
     st: &SubtaskRecord,
@@ -1013,7 +1048,7 @@ async fn run_custom_evaluator(
     _language: Language,
     sub_dir: &Path,
     pos: i32,
-) -> Result<(f64, Option<String>), JudgeError> {
+) -> Result<ComparisonResult, JudgeError> {
     let config = ctx.config;
     let staging = ctx.staging;
     // evaluator image is language-independent (python)
@@ -1046,7 +1081,12 @@ async fn run_custom_evaluator(
                 std::fs::write(&dest, bytes).map_err(|e| JudgeError::Resource(e.to_string()))?;
             }
         }
-        IoMode::Both => return Ok((0.0, Some("io_mode 'both' not supported".to_string()))),
+        IoMode::Both => {
+            return Ok(ComparisonResult::Scored(
+                0.0,
+                Some("io_mode 'both' not supported".to_string()),
+            ))
+        }
     }
 
     // expected output dir
@@ -1069,7 +1109,12 @@ async fn run_custom_evaluator(
                 std::fs::write(&dest, bytes).map_err(|e| JudgeError::Resource(e.to_string()))?;
             }
         }
-        IoMode::Both => return Ok((0.0, Some("io_mode 'both' not supported".to_string()))),
+        IoMode::Both => {
+            return Ok(ComparisonResult::Scored(
+                0.0,
+                Some("io_mode 'both' not supported".to_string()),
+            ))
+        }
     }
 
     // evaluator script
@@ -1107,11 +1152,13 @@ async fn run_custom_evaluator(
     let stderr_txt = read_text_file(&eval_dir.join("stderr.txt"), 4000);
 
     if outcome.timed_out {
-        return Ok((0.0, Some("evaluator timed out".to_string())));
+        return Ok(ComparisonResult::Failed("evaluator timed out".to_string()));
     }
     if outcome.exit_code != 0 {
         let tail: String = stderr_txt.chars().take(1200).collect();
-        return Ok((0.0, Some(format!("evaluator failed: {tail}"))));
+        return Ok(ComparisonResult::Failed(format!(
+            "evaluator failed: {tail}"
+        )));
     }
 
     // First line of stdout must be the JSON result.
@@ -1123,7 +1170,7 @@ async fn run_custom_evaluator(
     match score {
         Some(s) => {
             let clamped = s.clamp(0.0, 1.0);
-            Ok((
+            Ok(ComparisonResult::Scored(
                 clamped,
                 if reason.is_empty() {
                     None
@@ -1132,7 +1179,12 @@ async fn run_custom_evaluator(
                 },
             ))
         }
-        None => Ok((0.0, Some("evaluator produced no JSON score".to_string()))),
+        // Invalid JSON / a missing or non-numeric `score` — the evaluator
+        // produced no gradeable result: an infrastructure failure
+        // (runtime_error), not a legitimate 0 score (Phase 23 fix).
+        None => Ok(ComparisonResult::Failed(
+            "evaluator produced no JSON score".to_string(),
+        )),
     }
 }
 

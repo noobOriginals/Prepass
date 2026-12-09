@@ -47,7 +47,9 @@ test('curation path: submit → auto-check → admin promotes → approve → Cu
   await page.getByRole('button', { name: 'Submit for curation' }).click();
   // The panel flips to a pending state immediately: auto-check running (the
   // worker hasn't reported yet) or already passed ("Under curator review.").
-  await expect(page.locator('.pp-alert--info')).toContainText(
+  // Scoped to the curation panel — the edit page's sibling panels (Phase 20
+  // validation, Phase 23 generator) render their own alerts.
+  await expect(page.locator('.curation-panel .pp-alert--info')).toContainText(
     /Auto-check running|Under curator review/
   );
 

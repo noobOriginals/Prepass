@@ -330,6 +330,18 @@ pub struct CreateStatementRequest {
     pub io_mode: IoMode,
     #[serde(default)]
     pub reference_solutions: Option<Vec<ReferenceSolution>>,
+    /// Phase 23: the author's test-generator program (PYTHON — run in the
+    /// sandbox per seed; reads a seed from argv[1], prints one subtask's
+    /// stdin input to stdout). Optional; author-only (never public). Bounds
+    /// are enforced in validation.rs.
+    #[serde(default)]
+    pub generator_source: Option<String>,
+    /// Phase 23: optional generator arguments — an arbitrary JSON document,
+    /// handed to the generator as a JSON file at argv[2] (a staged path —
+    /// the args never need shell-quoting in the run wrapper). Bounded in
+    /// validation.rs.
+    #[serde(default)]
+    pub generator_args: Option<serde_json::Value>,
     pub subtasks: Vec<SubtaskInput>,
 }
 
@@ -442,6 +454,11 @@ pub struct AuthorStatement {
     pub author_id: Uuid,
     pub author_handle: String,
     pub reference_solutions: Vec<ReferenceSolution>,
+    /// Phase 23: the author's test-generator program + optional JSON args
+    /// (author-only — the generator is problem-setting tooling, like the
+    /// reference solutions).
+    pub generator_source: Option<String>,
+    pub generator_args: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub subtasks: Vec<SubtaskAuthor>,
@@ -536,6 +553,13 @@ pub struct SubtaskResultDto {
     pub memory_ok: bool,
     pub score: f64,
     pub diff_summary: Option<String>,
+    /// Phase 23: true when the subtask was graded by a CUSTOM EVALUATOR —
+    /// the results page renders the evaluator's partial credit (`score`
+    /// 0..1, persisted as `output_score` since Phase 4) as an explicit
+    /// "output credit" display instead of a bare percentage. The flag
+    /// exposes the grading METHOD only — no hidden subtask data (inputs,
+    /// expected outputs, evaluator source) rides on it.
+    pub custom_evaluator: bool,
 }
 
 /// The statement metadata embedded in submission responses — everything
@@ -985,6 +1009,185 @@ pub struct StatementValidation {
     pub passed: Option<bool>,
     pub detail: Option<ValidationDetail>,
     pub per_subtask: Option<Vec<ValidationSubtaskResult>>,
+    pub requested_by: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+// ---------------------------------------------------------------- test generators (Phase 23)
+
+/// Generator run kind (migrations/0010 `statement_generation_kind`).
+/// `Generate` produces candidate subtasks for the authoring form; `Stress`
+/// judges the SELECTED reference solution against the generated cases
+/// ("does my reference solution reliably solve the generated cases").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "statement_generation_kind", rename_all = "lowercase")]
+pub enum GenerationKind {
+    Generate,
+    Stress,
+}
+
+impl GenerationKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GenerationKind::Generate => "generate",
+            GenerationKind::Stress => "stress",
+        }
+    }
+}
+
+impl std::fmt::Display for GenerationKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Generator run status (migrations/0010 `statement_generation_status`).
+///
+/// Semantics: `Running` = queued/processing (`result`/`detail` NULL);
+/// `Completed` = the job ran and produced at least one usable case
+/// (generate: >= 1 candidate; stress: the pipeline ran — the per-case report
+/// is the outcome at any pass rate); `Failed` = the job ran but EVERY seed
+/// failed (per-seed reasons in `result.seeds`); `Error` = the job could NOT
+/// complete (exhausted attempts, lost job, worker restart — `detail.reason`
+/// carries why). Terminal states always carry a reason where one applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "statement_generation_status", rename_all = "lowercase")]
+pub enum GenerationStatus {
+    Running,
+    Completed,
+    Failed,
+    Error,
+}
+
+impl GenerationStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GenerationStatus::Running => "running",
+            GenerationStatus::Completed => "completed",
+            GenerationStatus::Failed => "failed",
+            GenerationStatus::Error => "error",
+        }
+    }
+}
+
+impl std::fmt::Display for GenerationStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One reference solution's run for one generated seed (generation phase) —
+/// did the solution produce an expected output cleanly, and how fast. The
+/// synthesized generation runs use a generous budget (the generator time
+/// budget + the harness memory cap), so `ok: true` means "clean exit"; the
+/// candidate's expected output is the agreed stdout (every solution must
+/// agree — a disagreement fails the seed).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationSolutionRun {
+    /// 0-based index into the statement's reference_solutions list.
+    pub solution_index: i32,
+    pub language: Language,
+    /// true = clean run (exit 0) that produced output; false = crash /
+    /// timeout / OOM / oversized output (the `reason` says which).
+    pub ok: bool,
+    pub time_ms: Option<i32>,
+    pub memory_kb: Option<i64>,
+    pub reason: Option<String>,
+}
+
+/// One seed's generation outcome — the per-case metadata (seed, generator
+/// exit status, the generated input, the agreed expected output, and the
+/// per-solution runs). `status = 'failed'` seeds carry the reason and no
+/// input/expected (partial results are the norm — one bad seed never sinks
+/// the run).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationSeed {
+    /// The seed number passed to the generator (argv[1]), 0-based.
+    pub seed: i32,
+    /// 'ok' | 'failed'.
+    pub status: String,
+    pub reason: Option<String>,
+    /// The generator's exit code (null when the run never completed —
+    /// timeout/kill).
+    pub generator_exit_code: Option<i32>,
+    /// The generated stdin input (null on failure).
+    pub input: Option<String>,
+    /// The agreed expected output — every reference solution's stdout, which
+    /// must be byte-identical for the seed to yield a candidate (null on
+    /// failure/disagreement).
+    pub expected_output: Option<String>,
+    /// One entry per reference solution (empty when the generator itself
+    /// failed).
+    pub solutions: Vec<GenerationSolutionRun>,
+}
+
+/// One stress-test case — the SELECTED reference solution judged against one
+/// generated case's expected output (exact comparison — the candidate's
+/// natural comparison; documented). Seeds whose generation failed are
+/// reported as failed cases carrying the generation reason (no timing).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationCase {
+    pub seed: i32,
+    /// 'pass' | 'fail'.
+    pub status: String,
+    pub reason: Option<String>,
+    /// The stress run's timing (null when the case never ran — a generation
+    /// failure, or a crash/timeout with no measurement).
+    pub time_ms: Option<i32>,
+    pub memory_kb: Option<i64>,
+}
+
+/// Stress-test summary (the headline numbers of the per-case report).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationSummary {
+    pub total: i32,
+    pub passed: i32,
+    pub failed: i32,
+}
+
+/// The typed `result` jsonb of a generator run (migrations/0010). `generate`
+/// rows carry `candidate_count` + `seeds`; `stress` rows additionally carry
+/// `cases` + `summary`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationResult {
+    /// Seeds that produced a candidate (input + agreed expected output).
+    pub candidate_count: i32,
+    /// Every seed's outcome, in seed order (ok AND failed).
+    pub seeds: Vec<GenerationSeed>,
+    /// Stress only: the per-case pass/fail report.
+    pub cases: Option<Vec<GenerationCase>>,
+    /// Stress only: the headline summary.
+    pub summary: Option<GenerationSummary>,
+}
+
+/// The typed `detail` jsonb of a generator run — today only the
+/// error/summary reason (NULL on a completed run).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationDetail {
+    pub reason: Option<String>,
+}
+
+/// One generator run — `POST .../generate-tests` / `POST .../stress-test`
+/// responses and `GET .../generations/latest` (the polling endpoint).
+/// Owner-gated ONLY (the generated inputs/expected outputs are author-
+/// gated data; no public endpoint reads the table). `detail`/`result` are
+/// null while running.
+#[derive(Debug, Clone, Serialize)]
+pub struct StatementGeneration {
+    pub id: Uuid,
+    pub statement_id: Uuid,
+    pub kind: GenerationKind,
+    pub status: GenerationStatus,
+    /// The requested seed count (1..=50 — the API cap, mirrored by the DB
+    /// CHECK).
+    pub seed_count: i32,
+    /// Stress only: the 0-based reference-solution index that was judged.
+    pub stress_solution_index: Option<i32>,
+    pub detail: Option<GenerationDetail>,
+    pub result: Option<GenerationResult>,
     pub requested_by: Uuid,
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,

@@ -55,8 +55,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 20 — Statement validation, quality lint & reference solutions | ✅ Done | `729c685` |
 | 21 — File-mode authoring & display | ✅ Done | `7318807` |
 | 22 — Browse search, filter & account UX | ✅ Done | `eb961ba` |
+| 23 — Test generators, stress testing & special-judge polish | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 23 — Test generators, stress testing & special-judge polish**
+**Next up: Phase 24 — Curation v2: editorial review & comments**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -2393,3 +2394,177 @@ cargo test -p prepass-api --test phase22
   old "Smoke test" rows remain in long-lived local volumes (harmless now);
   CI wipes anyway (`down -v`).
 - **New source files chmod 644** (the Phase 17/20 umask gotcha) — applied.
+
+### Phase 23 — Test generators, stress testing & special-judge polish — ✅ Done
+
+**Scope**: CP-grade problem-setting tooling (roadmap 2) — sandboxed test
+generators (`statements.generator_source` + args; Python, seed from argv[1],
+prints the subtask input), the generate → review → save flow (candidates
+return into the authoring form as drafts, saved via the existing PUT), the
+stress-test action (selected solution × N generated cases, per-case report),
+lightweight form helpers (bulk paste, templates, random-case builder), and
+custom-evaluator polish (contract docs + templates, partial-credit display,
+failure-mode fix + tests).
+
+**Done**
+- **Migration 0010 (additive)** — `statements.generator_source` (TEXT) +
+  `generator_args` (JSONB — handed to the generator as a staged JSON file at
+  argv[2]); `statement_generations` (kind generate|stress, typed status enum
+  running/completed/failed/error, seed_count 1..=50 DB CHECK, one-running
+  partial unique index EITHER kind, latest-per-statement index,
+  requested_by RESTRICT) + `statement_generate_per_user_hour = 5` seed.
+  DESIGN: dedicated table (not generic jobs) — the Phase 20 state-table
+  machinery (row-before-enqueue, finalize-own-row, reaper/recovery) reused
+  verbatim; one table for both actions via `kind`. Staged-on-data proof +
+  the SQL↔Rust jsonb contract pin (schema.rs ×2).
+- **Generator job** — `POST .../generate-tests` + `POST .../stress-test` +
+  `GET .../generations/latest` (owner-only; 400s: no generator / no
+  solutions / files-mode / count caps; 409 one-running; rate-limited;
+  row-before-enqueue + rollback-on-503). Queue: additive `job_type`
+  discriminator `generate_statement_tests` + BOTH ids (finalize-own-row);
+  dispatch matrix extended (both ids required; mixes → Malformed). Worker
+  (`generation.rs`): generator per seed in the sandbox (Phase 9 hardening,
+  per-seed attempt-suffixed staging, statement-seeded container names);
+  every reference solution runs the generated input through the judge's
+  `execute_subtask` staging; expected output = the solutions' stdouts, which
+  must be BYTE-IDENTICAL (disagreement fails the seed). Failure model:
+  per-seed failures recorded (partial results); all-fail → row `failed`;
+  all-fail + transient → requeue; compile failures / lost rows → terminal
+  with reason; recovery + reaper coverage (pinned). Caps: seeds ≤50,
+  generator stdout 256 KiB, `JUDGE_GENERATOR_TIME_LIMIT_MS` (10 s), harness
+  memory cap, 8 MiB solution stdout.
+- **Stress** — the SELECTED solution re-judged (FRESH run, exact comparison)
+  against every generated case's agreed expected output — "does my reference
+  solution reliably solve the generated cases"; the re-judge catches
+  nondeterminism (pinned). Per-case pass/fail + reason + timing; generation
+  failures reported as failed cases. UI: solution select + per-case report
+  (kit Table, badges, summary alert).
+- **UI** — StatementForm generator fields (saved via the existing POST/PUT;
+  edit-mode section; templates insert) + `GeneratorPanel` (bounded 1.5 s
+  polling, navigation-surviving, kit + tokens + both themes): candidates
+  enter the form as DRAFT rows (idempotent prop consumption; generous
+  1000/5000 ms budgets — the form's tight defaults would unfairly decay
+  solvers) — NEVER auto-saved; the author saves via the existing PUT.
+  Files-mode: API 400 (documented stance — the generator prints stdin
+  inputs).
+- **Form helpers** (docs/TEST-TOOLING.md) — bulk paste (blank-line blocks +
+  `---` input/expected separator; vitest ×10), 3 starter generator templates
+  (A+B sum / count vowels / max of N), random-case builder (purely
+  client-side, integer bounds, capped; vitest ×4).
+- **Evaluator polish** — docs/EVALUATORS.md (the contract's source of truth:
+  argv + `{score, reason}` + 0..1 partial credit + failure-mode table + 4
+  copy-paste templates; PLAN.md §5 points at it). RESULTS: `custom_evaluator`
+  flag on the result DTO (methodology only — no hidden data) → "output
+  credit N%" display (the Phase 4 `{score}` → `output_score`). FAILURE-MODE
+  FIX: evaluator crash/timeout/invalid JSON/missing score used to collapse
+  into `wrong_answer`, contradicting the documented contract — now
+  `runtime_error` (ComparisonResult split); a legitimate score (even 0)
+  grades normally. Pinned ×5 (sandbox.rs).
+- **Test-isolation fix (round-2 review blocker)** — the generation suite's
+  queue usage reproduced a flake: the API suites shared the
+  `prepass:judge:test` Redis key while cargo runs test binaries concurrently
+  (and libtest runs tests within a binary concurrently), so a concurrent
+  DEL could wipe the queue between a POST and its LRANGE. Fixed per the
+  Phase 17 pattern across ALL FIVE redis-touching API suites (generation,
+  validation, curation, revisions + the pre-existing submissions/phase22):
+  per-harness unique queue keys (`prepass:judge:test-<suite>-<uuid>` via a
+  `TestHarness { router, redis_queue }`), threaded through every
+  DEL/LRANGE/assert site; `grep '"prepass:judge:test"' apps/api/tests/` →
+  0 matches — the flake class is structurally dead (three consecutive clean
+  411/0 `make test` runs proved it). Bonus: the revisions suite now cleans
+  its queue (the curation-check jobs it enqueues no longer pile up; the
+  harness field gained a consumer).
+- **Tests** — API generation.rs 12 (lifecycle + payload shape, stress decode,
+  precondition 400s, 409, authz, rollback, rate limit, author-only leak
+  scan, bounds); schema 0010 ×2; worker statement_generation.rs 10 (real
+  judging: per-seed runs + argv seed/args contracts, partial results,
+  disagreement, all-fail, timeout, stress pass + nondeterminism catch,
+  lost-job/reaper, recovery — PLUS the reviewer-added
+  `generation_requeues_when_every_seed_fails_transiently`: a failing-docker
+  shim makes every seed fail transiently → the job requeues (Err +
+  transient), the row stays `running` with NULL detail/result); sandbox.rs
+  26 incl. the 5 evaluator failure-mode tests; vitest +14 (153); e2e
+  lifecycle +2 steps (generate → review → save; stress report) through the
+  real stack. Worker suite 133, workspace 411.
+- **E2E repair (scope-adjacent)** — the curation spec's page-wide
+  `.pp-alert--info` locator collided with the GeneratorPanel's "no generator
+  yet" alert (strict-mode violation); CurationPanel gained the
+  `.curation-panel` root class (the ValidationPanel/GeneratorPanel
+  convention) + the spec scopes to it.
+- **Doc/comment fixes (round-2 review)** — docs/EVALUATORS.md: the evaluator
+  timeout row now reads "killed at budget" (the kill GRACE is added only for
+  judged programs — Phase 11 semantics; evaluator containers die AT budget);
+  the worker `JobPayload` NOTE names the Phase 23 `generate_statement_id`/
+  `generate_row_id` fields (the same pre-Phase-20-worker rejection
+  mechanism).
+
+**Key files**: `migrations/0010_test_generators.sql`,
+`apps/api/src/handlers/generation.rs`, `apps/api/src/{models,validation,queue,rate_limit,lib}.rs`,
+`apps/api/src/handlers/{statements,submissions,mod}.rs`,
+`apps/worker/src/{generation,models,queue,db,config,runner,lib}.rs`,
+`apps/web/src/lib/{bulk-paste,random-cases,generator-templates}.ts`,
+`components/{GeneratorPanel,StatementForm,CurationPanel}.svelte`,
+`routes/{author/statements/[slug]/edit,submissions/[id],admin}/+page.svelte`,
+`docs/{EVALUATORS,TEST-TOOLING}.md`,
+`apps/api/tests/{generation,schema,admin,validation,curation,revisions}.rs`,
+`apps/worker/tests/{statement_generation,sandbox,common}.rs`,
+`apps/e2e/tests/{lifecycle,curation}.spec.ts`
+
+**Verify by**:
+```sh
+make lint && make test          # 411 cargo tests (API 266: generation 12, schema 14)
+make test-judging               # 133 worker tests incl. generation 10 + evaluator failure modes 5
+make web-check && make web-test # svelte-check 0/0 + build; 153 vitest
+make e2e                        # 13/13 incl. the lifecycle generate + stress steps
+make smoke                      # register → publish → upload → 100%
+```
+
+**Notes / gotchas**
+- **Queue discriminator + finalize-own-row**: the generation payload carries
+  `job_type` + BOTH `generate_statement_id`/`generate_row_id` (both REQUIRED
+  — brand-new shape, no compat fallback). Recovery requeues type-preserving;
+  the reaper errors stuck rows; a requeued job overwrites a reaper error on
+  its OWN row (the Phase 20 contract, verbatim). Pre-Phase-23 workers discard
+  generation jobs (deny_unknown_fields) — the documented don't-mix caveat.
+- **Evaluator failure verdict is a behavior change** (Phase 4 intent made
+  real): infrastructure failures are `runtime_error`, not `wrong_answer`.
+  Legitimate scores (incl. 0) unchanged. Old persisted results are untouched.
+- **The agreement rule is strict on purpose**: reference solutions must
+  produce BYTE-IDENTICAL stdouts for a seed to yield a candidate (stricter
+  than the judge's whitespace-normalizing exact comparison — authoring ground
+  truth, not grading).
+- **Transient requeue decision**: all-seeds-failed + any transient fault →
+  requeue (row stays running); a transient failure ALONGSIDE successful seeds
+  completes the run with partial results (the author can re-run). Pinned by
+  `generation_requeues_when_every_seed_fails_transiently` (reviewer-added).
+- **Reaper-vs-requeued-row transient `error` window (Phase 20 parity)**: a
+  generation job lost outside the processing list's reach is failed by the
+  startup reaper (status `error`), but a REQUEUED job (processing-list
+  recovery, attempt < max) finalizes ITS OWN row afterwards and OVERWRITES
+  the reaper's error with the real results — a worker crash mid-generation
+  never loses the run. Identical to the Phase 20 pinned behavior
+  (`requeued_validation_overwrites_a_reaper_error_on_its_own_row`); the
+  Phase 24 quality panel should treat a generation row's `error` as
+  provisional while a job for it may still be in flight (recovery runs
+  before the reaper at every worker startup).
+- **Latest-only polling endpoint**: one running generation per statement
+  makes `generations/latest` unambiguous; older runs stay queryable only via
+  the table (no GET-by-id — documented shape choice).
+- **Generator fields are NOT in revision snapshots** (author tooling; the
+  revision diff tracks user-facing content + reference solutions) — scope
+  decision, revisit if curation wants generator diffs.
+- **Files-mode generation is out of scope** (API 400 + worker fail-closed);
+  the contract is "printing subtask input" (stdin).
+- **Test queues are per-harness unique** (Phase 17 pattern, all five
+  redis-touching API suites) — a future suite that enqueues MUST follow it;
+  the shared `prepass:judge:test` key is a flake trap (round-2 blocker).
+- **The e2e curation-spec scoping fix** was forced by the new panel's alert
+  (page-wide locators are fragile next to sibling panels) — the spec now
+  scopes to `.curation-panel`, the convention the other panels follow.
+- **New source files chmod 644** (the Phase 17/20 umask gotcha) — applied.
+- **Phase 24 handoff** — the quality panel can reuse: the generation rows
+  (typed DTOs), the lint endpoint, the validation DTOs, the
+  `RevisionDiffView` + the `?from=` diff. **Phase 34**: the authz matrix
+  should cover the three new endpoints (owner-only 404s pinned here) + the
+  hidden-data scan pattern (the generator-field leak scan is pinned in
+  generation.rs tests).

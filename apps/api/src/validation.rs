@@ -22,6 +22,16 @@ pub const MAX_FILES_PER_SIDE: usize = 16;
 pub const MAX_FILE_BYTES: usize = 65_536; // per file
 pub const MAX_TOTAL_FILE_BYTES: usize = 262_144; // per subtask (input + expected)
 pub const MAX_TIME_MS: i32 = 3_600_000; // 1h
+                                        // Phase 23: test-generator bounds. The generator source shares the
+                                        // reference-solution source bound (both are author programs run in the
+                                        // sandbox); the args document is bounded at 16 KiB (it is configuration,
+                                        // not payload — and it is staged verbatim into every seed's sandbox).
+                                        // The generator STDOUT cap (256 KiB — the generated input becomes a
+                                        // subtask row, so it stays within the per-subtask file budget) is enforced
+                                        // worker-side per seed (apps/worker/src/generation.rs — the worker cannot
+                                        // depend on this crate, so the bound lives there).
+pub const MAX_GENERATOR_SOURCE_LEN: usize = 65_536;
+pub const MAX_GENERATOR_ARGS_BYTES: usize = 16_384;
 
 /// A subtask after validation — structurally sound and ready for insert.
 #[derive(Debug, Clone)]
@@ -53,6 +63,11 @@ pub struct ValidatedStatement {
     pub language: crate::models::Language,
     pub io_mode: IoMode,
     pub reference_solutions: Vec<crate::models::ReferenceSolution>,
+    /// Phase 23: the normalized generator program (None when absent; an
+    /// all-whitespace source normalizes to None — the generation endpoints
+    /// treat "no generator" as one state).
+    pub generator_source: Option<String>,
+    pub generator_args: Option<Value>,
     pub subtasks: Vec<NormalizedSubtask>,
 }
 
@@ -125,6 +140,8 @@ pub fn validate_statement(
     }
 
     let reference_solutions = validate_reference_solutions(req.reference_solutions.as_deref())?;
+    let (generator_source, generator_args) =
+        validate_generator(req.generator_source.as_deref(), req.generator_args.as_ref())?;
 
     let mut subtasks = Vec::with_capacity(req.subtasks.len());
     for (i, s) in req.subtasks.iter().enumerate() {
@@ -143,8 +160,57 @@ pub fn validate_statement(
         language: req.language,
         io_mode: req.io_mode,
         reference_solutions,
+        generator_source,
+        generator_args,
         subtasks,
     })
+}
+
+/// Phase 23: validate the test-generator fields. Rules (documented in
+/// docs/TEST-TOOLING.md):
+///   * `generator_source` — absent/whitespace-only = no generator (None);
+///     otherwise bounded by [`MAX_GENERATOR_SOURCE_LEN`] (the same bound as
+///     reference-solution sources — both are sandbox-run author programs).
+///   * `generator_args` — an arbitrary JSON document bounded at
+///     [`MAX_GENERATOR_ARGS_BYTES`] serialized (it is staged verbatim into
+///     every seed's sandbox); any valid JSON is accepted (the generator
+///     decides its shape).
+fn validate_generator(
+    source: Option<&str>,
+    args: Option<&Value>,
+) -> Result<(Option<String>, Option<Value>), ApiError> {
+    let generator_source = match source {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                if trimmed.chars().count() > MAX_GENERATOR_SOURCE_LEN {
+                    return Err(err(format!(
+                        "generator_source must be at most {MAX_GENERATOR_SOURCE_LEN} characters"
+                    )));
+                }
+                Some(raw.to_string())
+            }
+        }
+    };
+
+    let generator_args = match args {
+        None => None,
+        Some(value) => {
+            let serialized =
+                serde_json::to_string(value).map_err(|e| err(format!("generator_args: {e}")))?;
+            if serialized.len() > MAX_GENERATOR_ARGS_BYTES {
+                return Err(err(format!(
+                    "generator_args must be at most {MAX_GENERATOR_ARGS_BYTES} bytes of JSON"
+                )));
+            }
+            Some(value.clone())
+        }
+    };
+
+    Ok((generator_source, generator_args))
 }
 
 fn validate_reference_solutions(

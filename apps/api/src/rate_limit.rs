@@ -42,6 +42,15 @@ pub const DEFAULT_CURATION_SUBMIT: i32 = 5;
 pub const KEY_STATEMENT_VALIDATE: &str = "statement_validate_per_user_hour";
 pub const DEFAULT_STATEMENT_VALIDATE: i32 = 10;
 
+/// Config key + seeded default for the Phase 23 generator endpoints
+/// (`generate-tests` + `stress-test` — one key, one cost class): every run
+/// fans out over up to 50 seeds, each seed one sandbox generator run + one
+/// run per reference solution (the stress run adds the selected solution's
+/// judging pass). Seeded tighter than validation/curation for exactly that
+/// fan-out. Seeded in migration 0010; admin-editable via the same surface.
+pub const KEY_STATEMENT_GENERATE: &str = "statement_generate_per_user_hour";
+pub const DEFAULT_STATEMENT_GENERATE: i32 = 5;
+
 /// Reject the caller with 429 when their hourly budget for `key` is
 /// exhausted. The limit is read from `rate_limit_configs` per check; a
 /// missing row (should not happen — migrations seed every key) falls back to
@@ -86,6 +95,7 @@ fn seeded_default(key: &str) -> i32 {
         KEY_STATEMENT_CREATE => DEFAULT_STATEMENT_CREATE,
         KEY_CURATION_SUBMIT => DEFAULT_CURATION_SUBMIT,
         KEY_STATEMENT_VALIDATE => DEFAULT_STATEMENT_VALIDATE,
+        KEY_STATEMENT_GENERATE => DEFAULT_STATEMENT_GENERATE,
         other => {
             tracing::error!(key = other, "no seeded default for rate-limit key");
             1

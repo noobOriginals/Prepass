@@ -57,7 +57,9 @@
   }
 </script>
 
-<Card>
+<!-- Root class for e2e/UI scoping (the Phase 23 GeneratorPanel sibling
+     alert would otherwise collide with page-wide `.pp-alert--*` locators). -->
+<Card class="curation-panel">
   <h2>Curation</h2>
 
   {#if isClosed}

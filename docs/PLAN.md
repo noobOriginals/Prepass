@@ -164,9 +164,16 @@ Escape-hatch hardening:
     all outputs pass → output_score = 1.0; any failure → 0.0 (statement-specific custom
     partial credit is possible, curator-controlled).
 - **Output** (custom evaluator): evaluator program returns JSON `{score: 0..1, reason: string}`
-  → output_score = 1.0 × score; verdict from reason (correct / wrong_answer / error).
+  → output_score = 1.0 × score; score ≥ 1.0 → correct, 0 ≤ score < 1.0 →
+  wrong_answer (partial credit — displayed per subtask in the results);
+  evaluator INFRASTRUCTURE failures (crash / timeout / invalid JSON / missing
+  score) → runtime_error. The full contract, starter templates and the pinned
+  failure modes: **docs/EVALUATORS.md**.
 - **Subtask score** = `weight × output_score × time_factor` (0..1), memory_ok
   is a hard gate (score=0 if memory exceeded).
+
+Problem-setting tooling (test generators, stress testing, the bulk-paste /
+template / random-case form helpers): **docs/TEST-TOOLING.md**.
 
 ### Aggregate
 

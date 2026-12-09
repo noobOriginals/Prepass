@@ -1459,3 +1459,384 @@ async fn migration_0009_validation_jsonb_deserializes_into_the_rust_dto() {
         .await;
     }
 }
+
+// ---------------------------------------------------------------- Phase 23 (migration 0010)
+
+#[tokio::test]
+async fn migration_0010_applies_on_a_database_with_data_and_enforces_its_rules() {
+    dotenvy::dotenv().ok();
+    let Some(base_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    let database = format!(
+        "prepass_schema_0010_test_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before UNIX epoch")
+            .as_nanos()
+    );
+    let admin = sqlx::PgPool::connect(&with_database(&base_url, "postgres"))
+        .await
+        .expect("connect to maintenance db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{database}""#))
+        .execute(&admin)
+        .await
+        .expect("create throwaway db");
+    drop(admin);
+
+    let url = with_database(&base_url, &database);
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to throwaway db");
+
+    // --- stage 1: apply migrations 0001–0009 only (the pre-Phase-23 schema).
+    let staged_dir = std::env::temp_dir().join(format!(
+        "prepass-schema-staged-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&staged_dir).expect("create staged migrations dir");
+    for name in [
+        "0001_init.sql",
+        "0002_judging.sql",
+        "0003_curation.sql",
+        "0004_submissions_failure_reason.sql",
+        "0005_sessions_audit_rate_limits.sql",
+        "0006_languages_rust_c_go.sql",
+        "0007_statement_integrity.sql",
+        "0008_revisions.sql",
+        "0009_statement_validations.sql",
+    ] {
+        std::fs::copy(migrations_dir().join(name), staged_dir.join(name))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    sqlx::migrate::Migrator::new(staged_dir.clone())
+        .await
+        .expect("load staged migrations")
+        .run(&pool)
+        .await
+        .expect("apply migrations 0001-0009");
+
+    // --- stage 2: pre-Phase-23 data (a statement that 0010 must not touch).
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v23@example.com', 'hash', 'v23', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert user");
+    let statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v23-target', 't23', '# t23', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v23@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert statement");
+
+    // --- stage 3: apply the full migration set — only 0010 runs.
+    sqlx::migrate::Migrator::new(migrations_dir())
+        .await
+        .expect("load migrations")
+        .run(&pool)
+        .await
+        .expect("apply migration 0010 on a database with data");
+
+    // The generator columns exist and are nullable (additive — the
+    // pre-existing statement keeps NULLs).
+    let (gen_source, gen_args): (Option<String>, Option<serde_json::Value>) =
+        sqlx::query_as("SELECT generator_source, generator_args FROM statements WHERE id = $1")
+            .bind(statement_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read generator columns");
+    assert!(gen_source.is_none());
+    assert!(gen_args.is_none());
+
+    // Both enums exist with exactly the documented labels.
+    let status_labels: Vec<String> = sqlx::query_scalar(
+        "SELECT e.enumlabel FROM pg_enum e \
+         JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'statement_generation_status' \
+         ORDER BY e.enumsortorder",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read status enum labels");
+    assert_eq!(
+        status_labels,
+        vec!["running", "completed", "failed", "error"]
+    );
+    let kind_labels: Vec<String> = sqlx::query_scalar(
+        "SELECT e.enumlabel FROM pg_enum e \
+         JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'statement_generation_kind' \
+         ORDER BY e.enumsortorder",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read kind enum labels");
+    assert_eq!(kind_labels, vec!["generate", "stress"]);
+
+    // The rate-limit key is seeded (the generator endpoints' budget).
+    let limit: Option<i32> = sqlx::query_scalar(
+        "SELECT value FROM rate_limit_configs WHERE key = 'statement_generate_per_user_hour'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read rate-limit key");
+    assert_eq!(limit, Some(5));
+
+    // The seed_count CHECK rejects out-of-cap counts (the API's 1..=50 as
+    // a DB backstop — the subtasks_time_window_chk stance).
+    for bad_count in [0i32, 51] {
+        let bad = sqlx::query(
+            "INSERT INTO statement_generations (statement_id, kind, status, seed_count, requested_by) \
+             VALUES ($1, 'generate', 'running', $2, (SELECT id FROM users WHERE email = 'v23@example.com'))",
+        )
+        .bind(statement_id)
+        .bind(bad_count)
+        .execute(&pool)
+        .await;
+        assert!(
+            bad.is_err(),
+            "seed_count {bad_count} must violate the 1..=50 CHECK"
+        );
+    }
+
+    // A running row inserts fine...
+    sqlx::query(
+        "INSERT INTO statement_generations (statement_id, kind, status, seed_count, requested_by) \
+         VALUES ($1, 'generate', 'running', 3, (SELECT id FROM users WHERE email = 'v23@example.com'))",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert running generation");
+
+    // ...but a SECOND running row for the same statement violates the
+    // partial unique index — for EITHER kind (one generator pipeline at a
+    // time per statement; the API's 409 race backstop).
+    let dup = sqlx::query(
+        "INSERT INTO statement_generations (statement_id, kind, status, seed_count, requested_by) \
+         VALUES ($1, 'stress', 'running', 3, (SELECT id FROM users WHERE email = 'v23@example.com'))",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        dup.is_err(),
+        "the one-running-per-statement index must reject the second row (either kind)"
+    );
+
+    // ...while a terminal row alongside a running one is fine (the index
+    // only covers status = 'running').
+    sqlx::query(
+        "INSERT INTO statement_generations (statement_id, kind, status, seed_count, requested_by) \
+         VALUES ($1, 'stress', 'completed', 3, (SELECT id FROM users WHERE email = 'v23@example.com'))",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert completed generation alongside running");
+
+    // The "latest per statement" index exists (the polling endpoint's
+    // ORDER BY created_at DESC LIMIT 1 is an index scan).
+    let idx: Option<String> = sqlx::query_scalar(
+        "SELECT indexname FROM pg_indexes \
+         WHERE tablename = 'statement_generations' AND indexname = 'statement_generations_statement_created_idx'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    assert!(
+        idx.is_some(),
+        "the (statement_id, created_at DESC) index must exist"
+    );
+
+    // The statement cascade removes the generation rows (no orphans).
+    sqlx::query("DELETE FROM statements WHERE id = $1")
+        .bind(statement_id)
+        .execute(&pool)
+        .await
+        .expect("delete statement");
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM statement_generations")
+        .fetch_one(&pool)
+        .await
+        .expect("count generations");
+    assert_eq!(remaining, 0);
+
+    let _ = std::fs::remove_dir_all(&staged_dir);
+    if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {
+        let _ = sqlx::query(&format!(
+            r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
+        ))
+        .execute(&admin)
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn migration_0010_generation_jsonb_deserializes_into_the_rust_dto() {
+    use prepass_api::models::{GenerationDetail, GenerationResult};
+
+    dotenvy::dotenv().ok();
+    let Some(base_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    let database = format!(
+        "prepass_schema_0010_dto_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before UNIX epoch")
+            .as_nanos()
+    );
+    let admin = sqlx::PgPool::connect(&with_database(&base_url, "postgres"))
+        .await
+        .expect("connect to maintenance db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{database}""#))
+        .execute(&admin)
+        .await
+        .expect("create throwaway db");
+    drop(admin);
+
+    let url = with_database(&base_url, &database);
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to throwaway db");
+
+    sqlx::migrate::Migrator::new(migrations_dir())
+        .await
+        .expect("load migrations")
+        .run(&pool)
+        .await
+        .expect("apply migrations");
+
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v23dto@example.com', 'hash', 'v23dto', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert user");
+    let statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id, generator_source)
+         VALUES ('v23dto-target', 't23-dto', '# t23', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v23dto@example.com'), 'print(1)')
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert statement");
+
+    // A generation row carrying the SQL-built jsonb in the EXACT shapes the
+    // worker persists (generation.rs build_result) — the SQL-built ↔
+    // Rust-contract seam that protects every generation row from a key
+    // rename. Stress shape (cases + summary present).
+    sqlx::query(
+        r#"INSERT INTO statement_generations (statement_id, kind, status, seed_count, stress_solution_index, detail, result, requested_by)
+           VALUES (
+             $1, 'stress', 'completed', 2, 0,
+             '{"reason": null}'::jsonb,
+             '{
+                "candidate_count": 2,
+                "seeds": [
+                  {
+                    "seed": 0,
+                    "status": "ok",
+                    "reason": null,
+                    "generator_exit_code": 0,
+                    "input": "3 4",
+                    "expected_output": "7",
+                    "solutions": [
+                      { "solution_index": 0, "language": "python", "ok": true,
+                        "time_ms": 42, "memory_kb": 1024, "reason": null }
+                    ]
+                  },
+                  {
+                    "seed": 1,
+                    "status": "failed",
+                    "reason": "generator timed out after 10000 ms (budget 10000 ms)",
+                    "generator_exit_code": null,
+                    "input": null,
+                    "expected_output": null,
+                    "solutions": []
+                  }
+                ],
+                "cases": [
+                  { "seed": 0, "status": "pass", "reason": null, "time_ms": 39, "memory_kb": 1000 },
+                  { "seed": 1, "status": "fail", "reason": "no generated input", "time_ms": null, "memory_kb": null }
+                ],
+                "summary": { "total": 2, "passed": 1, "failed": 1 }
+              }'::jsonb,
+             (SELECT id FROM users WHERE email = 'v23dto@example.com')
+           )"#,
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert generation row");
+
+    let result_json: serde_json::Value =
+        sqlx::query_scalar("SELECT result FROM statement_generations WHERE statement_id = $1")
+            .bind(statement_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read result json");
+
+    let result: GenerationResult =
+        serde_json::from_value(result_json.clone()).unwrap_or_else(|e| {
+            panic!(
+                "the worker-shaped result jsonb must deserialize into GenerationResult: {e}\n{result_json}"
+            )
+        });
+    assert_eq!(result.candidate_count, 2);
+    assert_eq!(result.seeds.len(), 2);
+    assert_eq!(result.seeds[0].seed, 0);
+    assert_eq!(result.seeds[0].status, "ok");
+    assert_eq!(result.seeds[0].input.as_deref(), Some("3 4"));
+    assert_eq!(result.seeds[0].expected_output.as_deref(), Some("7"));
+    assert_eq!(result.seeds[0].generator_exit_code, Some(0));
+    assert_eq!(result.seeds[0].solutions.len(), 1);
+    assert_eq!(result.seeds[0].solutions[0].solution_index, 0);
+    assert_eq!(
+        result.seeds[0].solutions[0].language,
+        prepass_api::models::Language::Python
+    );
+    assert!(result.seeds[0].solutions[0].ok);
+    assert_eq!(result.seeds[0].solutions[0].time_ms, Some(42));
+    assert_eq!(result.seeds[1].status, "failed");
+    assert!(result.seeds[1]
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("timed out"));
+    let cases = result.cases.expect("stress rows carry cases");
+    assert_eq!(cases.len(), 2);
+    assert_eq!(cases[0].status, "pass");
+    assert_eq!(cases[1].status, "fail");
+    let summary = result.summary.expect("stress rows carry a summary");
+    assert_eq!((summary.total, summary.passed, summary.failed), (2, 1, 1));
+
+    let detail_json: serde_json::Value =
+        sqlx::query_scalar("SELECT detail FROM statement_generations WHERE statement_id = $1")
+            .bind(statement_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read detail json");
+    let detail: GenerationDetail =
+        serde_json::from_value(detail_json.clone()).unwrap_or_else(|e| {
+            panic!("the worker-shaped detail jsonb must deserialize into GenerationDetail: {e}\n{detail_json}")
+        });
+    assert!(detail.reason.is_none());
+
+    if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {
+        let _ = sqlx::query(&format!(
+            r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
+        ))
+        .execute(&admin)
+        .await;
+    }
+}

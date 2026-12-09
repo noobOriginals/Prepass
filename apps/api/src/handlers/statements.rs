@@ -54,6 +54,10 @@ struct StatementRow {
     author_id: Uuid,
     /// Decoded as a plain Value; converted to Vec<ReferenceSolution> once.
     reference_solutions: Value,
+    /// Phase 23: the author's test-generator program + optional JSON args
+    /// (author-only data — the generator is problem-setting tooling).
+    generator_source: Option<String>,
+    generator_args: Option<Value>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     author_handle: String,
@@ -111,6 +115,7 @@ const SUMMARY_SELECT: &str = "
 const DETAIL_SELECT: &str = "
     SELECT s.id, s.slug, s.title, s.statement_md, s.language, s.io_mode, s.category,
            s.curation_status, s.status, s.author_id, s.reference_solutions,
+           s.generator_source, s.generator_args,
            s.created_at, s.updated_at, u.handle AS author_handle,
            s.closed_at, s.closed_reason
     FROM statements s
@@ -215,6 +220,8 @@ fn author_dto(row: &StatementRow, subtasks: Vec<SubtaskRow>) -> Result<AuthorSta
         author_id: row.author_id,
         author_handle: row.author_handle.clone(),
         reference_solutions: reference_solutions_of(row)?,
+        generator_source: row.generator_source.clone(),
+        generator_args: row.generator_args.clone(),
         created_at: row.created_at,
         updated_at: row.updated_at,
         subtasks,
@@ -555,8 +562,8 @@ pub async fn create_statement(
 
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
     let id = sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO statements (slug, title, statement_md, language, io_mode, category, curation_status, status, author_id, reference_solutions)
-         VALUES ($1, $2, $3, $4, $5, 'user_uploaded', 'none', 'draft', $6, $7)
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, category, curation_status, status, author_id, reference_solutions, generator_source, generator_args)
+         VALUES ($1, $2, $3, $4, $5, 'user_uploaded', 'none', 'draft', $6, $7, $8, $9)
          RETURNING id",
     )
     .bind(&slug)
@@ -566,6 +573,8 @@ pub async fn create_statement(
     .bind(validated.io_mode)
     .bind(caller.id())
     .bind(reference_solutions)
+    .bind(&validated.generator_source)
+    .bind(validated.generator_args.clone())
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -758,7 +767,7 @@ pub async fn update_my_statement(
 
     if demote {
         sqlx::query(
-            "UPDATE statements SET title = $2, statement_md = $3, language = $4, io_mode = $5, reference_solutions = $6, category = 'user_uploaded', curation_status = 'none' WHERE id = $1",
+            "UPDATE statements SET title = $2, statement_md = $3, language = $4, io_mode = $5, reference_solutions = $6, generator_source = $7, generator_args = $8, category = 'user_uploaded', curation_status = 'none' WHERE id = $1",
         )
         .bind(row.id)
         .bind(&validated.title)
@@ -766,12 +775,14 @@ pub async fn update_my_statement(
         .bind(validated.language)
         .bind(validated.io_mode)
         .bind(reference_solutions)
+        .bind(&validated.generator_source)
+        .bind(validated.generator_args.clone())
         .execute(&mut *tx)
         .await
         .map_err(ApiError::internal)?;
     } else {
         sqlx::query(
-            "UPDATE statements SET title = $2, statement_md = $3, language = $4, io_mode = $5, reference_solutions = $6 WHERE id = $1",
+            "UPDATE statements SET title = $2, statement_md = $3, language = $4, io_mode = $5, reference_solutions = $6, generator_source = $7, generator_args = $8 WHERE id = $1",
         )
         .bind(row.id)
         .bind(&validated.title)
@@ -779,6 +790,8 @@ pub async fn update_my_statement(
         .bind(validated.language)
         .bind(validated.io_mode)
         .bind(reference_solutions)
+        .bind(&validated.generator_source)
+        .bind(validated.generator_args.clone())
         .execute(&mut *tx)
         .await
         .map_err(ApiError::internal)?;

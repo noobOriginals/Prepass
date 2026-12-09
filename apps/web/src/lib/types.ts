@@ -52,6 +52,13 @@ export interface CreateStatementRequest {
   language: Language;
   io_mode: IoMode;
   reference_solutions?: ReferenceSolution[];
+  /** Phase 23: the author's test-generator program (Python — run in the
+   *  sandbox per seed; reads a seed from argv[1], prints one subtask's
+   *  stdin input to stdout). Author-only. */
+  generator_source?: string | null;
+  /** Phase 23: optional generator arguments — an arbitrary JSON document
+   *  handed to the generator as a JSON file at argv[2]. */
+  generator_args?: unknown | null;
   subtasks: SubtaskInput[];
 }
 
@@ -136,6 +143,11 @@ export interface AuthorStatement {
   author_id: string;
   author_handle: string;
   reference_solutions: ReferenceSolution[];
+  /** Phase 23: the author's test-generator program + optional JSON args
+   *  (author-only — the generator is problem-setting tooling, like the
+   *  reference solutions). */
+  generator_source: string | null;
+  generator_args: unknown | null;
   created_at: string;
   updated_at: string;
   subtasks: SubtaskAuthor[];
@@ -210,6 +222,10 @@ export interface SubtaskResultSummary {
   memory_ok: boolean;
   score: number;
   diff_summary: string | null;
+  /** Phase 23: true when the subtask was graded by a custom evaluator —
+   *  the results page renders the evaluator's partial credit
+   *  (`output_score` 0..1) as an explicit "output credit" display. */
+  custom_evaluator: boolean;
 }
 
 /** Statement metadata embedded in submission responses (never hidden subtask data). */
@@ -500,6 +516,100 @@ export interface StatementValidation {
   requested_by: string;
   created_at: string;
   completed_at: string | null;
+}
+
+// ---------------------------------------------------------------- test generators (Phase 23)
+
+/** Generator run kind: 'generate' = candidate subtasks for the authoring
+ *  form; 'stress' = the selected reference solution judged against the
+ *  generated cases. */
+export type GenerationKind = 'generate' | 'stress';
+
+/** Generator run status. `completed` = the job ran with at least one usable
+ *  case (a stress run's pass rate is the report); `failed` = every seed
+ *  failed; `error` = the job could not complete. */
+export type GenerationStatus = 'running' | 'completed' | 'failed' | 'error';
+
+/** One reference solution's run for one generated seed — did it produce an
+ *  expected output cleanly, and how fast. */
+export interface GenerationSolutionRun {
+  solution_index: number;
+  language: Language;
+  ok: boolean;
+  time_ms: number | null;
+  memory_kb: number | null;
+  reason: string | null;
+}
+
+/** One seed's generation outcome (per-case metadata: seed, generator exit
+ *  status, the generated input, the agreed expected output, per-solution
+ *  runs). Failed seeds carry the reason and no input/expected. */
+export interface GenerationSeed {
+  seed: number;
+  status: 'ok' | 'failed';
+  reason: string | null;
+  generator_exit_code: number | null;
+  input: string | null;
+  expected_output: string | null;
+  solutions: GenerationSolutionRun[];
+}
+
+/** One stress case — the selected solution judged against one generated
+ *  case's expected output (exact comparison). Generation failures are
+ *  reported as failed cases carrying the generation reason. */
+export interface GenerationCase {
+  seed: number;
+  status: 'pass' | 'fail';
+  reason: string | null;
+  time_ms: number | null;
+  memory_kb: number | null;
+}
+
+/** Stress-test summary — the headline numbers of the per-case report. */
+export interface GenerationSummary {
+  total: number;
+  passed: number;
+  failed: number;
+}
+
+/** The typed result payload of a generator run. */
+export interface GenerationResult {
+  candidate_count: number;
+  seeds: GenerationSeed[];
+  cases: GenerationCase[] | null;
+  summary: GenerationSummary | null;
+}
+
+/** The typed detail payload — today only the error/summary reason. */
+export interface GenerationDetail {
+  reason: string | null;
+}
+
+/** One generator run — the POST responses + the latest-generation polling
+ *  endpoint's payload. Owner-gated; `detail`/`result` are null while
+ *  running. */
+export interface StatementGeneration {
+  id: string;
+  statement_id: string;
+  kind: GenerationKind;
+  status: GenerationStatus;
+  seed_count: number;
+  stress_solution_index: number | null;
+  detail: GenerationDetail | null;
+  result: GenerationResult | null;
+  requested_by: string;
+  created_at: string;
+  completed_at: string | null;
+}
+
+/** A candidate subtask returned from a completed generation into the
+ *  authoring form — the author reviews/edits it as a normal subtask row
+ *  (DRAFT; saved via the existing PUT). Client-side shape (derived from a
+ *  GenerationSeed). */
+export interface CandidateSubtask {
+  seed: number;
+  input: string;
+  expected_output: string;
 }
 
 // ---------------------------------------------------------------- quality lint (Phase 20)

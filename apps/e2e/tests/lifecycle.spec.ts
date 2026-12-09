@@ -125,6 +125,63 @@ test('statement lifecycle: publish → unpublish → vanishes → republish → 
   // One timing row per subtask (example + hidden — the check covers ALL).
   await expect(validationPanel.locator('.pp-table tbody tr')).toHaveCount(2);
 
+  // ---- 5d. Phase 23: Generate tests — the generate → review → save flow
+  // through the REAL stack: the generator program runs per seed in the
+  // sandbox, the ECHO reference solution computes the expected outputs
+  // (they must agree — the echo of the generated input), and the candidates
+  // return into the form as DRAFT rows. The author saves them via the
+  // existing PUT; the final submission (step 6) then judges 4 subtasks.
+  const generatorPanel = page.locator('.generator-panel');
+  // The generator source lives in the form's generator section (edit-mode
+  // only) — set it + SAVE first (generation runs the STORED generator).
+  await page
+    .locator('details.ref-details', { hasText: 'Test generator' })
+    .locator('summary')
+    .click();
+  await page
+    .getByLabel('Generator source (Python)')
+    .fill('import sys\nprint("gen-" + sys.argv[1])\n');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.getByText('Saved — changes are live.')).toBeVisible();
+
+  // 2 seeds → 2 generator runs + 2 echo runs (the panel polls to the
+  // outcome — bounded 1.5 s polls, 120 s bound like the Validate step).
+  await generatorPanel.getByLabel('Seeds').fill('2');
+  await generatorPanel.getByRole('button', { name: 'Generate tests' }).click();
+  await expect(
+    generatorPanel.locator('.pp-badge').filter({ hasText: /generate — completed/ })
+  ).toBeVisible({ timeout: 120_000 });
+
+  // The candidates return into the form as DRAFT rows — review + save.
+  const cardsBefore = await page.locator('.subtask').count();
+  await generatorPanel
+    .getByRole('button', { name: /Add 2 candidates to the form/ })
+    .click();
+  await expect(page.locator('.subtask')).toHaveCount(cardsBefore + 2);
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.getByText('Saved — changes are live.')).toBeVisible();
+
+  // ---- 5e. Phase 23: Stress test — the selected (echo) reference solution
+  // is judged against FRESH generated cases (the re-judge catches
+  // nondeterminism); the per-case report (pass/fail badges + summary) is
+  // the outcome. Same pipeline + polling machinery as 5d.
+  await generatorPanel.getByLabel('Cases').fill('2');
+  await generatorPanel.getByRole('button', { name: 'Stress test' }).click();
+  await expect(
+    generatorPanel.locator('.pp-badge').filter({ hasText: /stress — completed/ })
+  ).toBeVisible({ timeout: 120_000 });
+  await expect(
+    generatorPanel.locator('.pp-alert--success').filter({ hasText: /2 of 2 generated case/ })
+  ).toBeVisible();
+  await expect(
+    generatorPanel.getByRole('heading', { name: 'Per-case report' })
+  ).toBeVisible();
+  // The per-case table (the first table in the panel — the per-seed results
+  // table follows): 2 rows, both passing.
+  const caseTable = generatorPanel.locator('.pp-table').first();
+  await expect(caseTable.locator('tbody tr')).toHaveCount(2);
+  await expect(caseTable.locator('.pp-badge', { hasText: /^pass$/ })).toHaveCount(2);
+
   // ---- 6. back in browse + still submittable -------------------------------
   // (The title now carries the " edited" suffix — the browse filter matches
   // on the unique identity.title prefix, which the edited title contains.)

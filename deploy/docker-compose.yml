@@ -150,6 +150,9 @@ services:
       SANDBOX_IMAGE_GO: ${SANDBOX_IMAGE_GO:-golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59}
       JUDGE_COMPILE_TIME_LIMIT_MS: ${JUDGE_COMPILE_TIME_LIMIT_MS:-30000}
       JUDGE_EVALUATOR_TIME_LIMIT_MS: ${JUDGE_EVALUATOR_TIME_LIMIT_MS:-10000}
+      # Phase 23: the test-generator pipeline budget (generator runs +
+      # expected-output reference runs + the stress re-judge).
+      JUDGE_GENERATOR_TIME_LIMIT_MS: ${JUDGE_GENERATOR_TIME_LIMIT_MS:-10000}
       # Phase 11: queue reliability, concurrency & timing (docs/DEPLOY.md
       # "Horizontal scaling").
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
