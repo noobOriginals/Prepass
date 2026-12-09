@@ -51,7 +51,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 16 — Operational readiness | ✅ Done | `6ebd70b` |
 | 17 — Statement integrity & edit policy | ✅ Done | `38f4cec` |
 | 18 — Moderation & statement lifecycle | ✅ Done | `e51b6eb` |
-| 19 — Revision history & diffs | ✅ Done | _(this commit)_ |
+| 19 — Revision history & diffs | ✅ Done | `f1abe5e` |
 
 **Next up: Phase 20 — Statement validation, quality lint & reference solutions**
 
