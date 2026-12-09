@@ -57,7 +57,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 22 — Browse search, filter & account UX | ✅ Done | `eb961ba` |
 | 23 — Test generators, stress testing & special-judge polish | ✅ Done | `b6b6796` |
 | 24 — Curation v2: editorial review & comments | ✅ Done | `55b6fcb` |
-| 25 — Profiles, contribution history & reputation | ✅ Done | `_(this commit)_` |
+| 25 — Profiles, contribution history & reputation | ✅ Done | `9b8a55d` |
 
 **Next up: Phase 26 — Favourites & collections**
 
