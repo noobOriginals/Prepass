@@ -17,8 +17,12 @@
   let busy = $state(false);
 
   // Session-expired UX (Phase 10): /login?next=<path>&reason=expired.
+  // Phase 22 adds reason=password_changed — the account page logs the user
+  // out after a successful password change (the change bumps auth_version,
+  // so every session — including the caller's — is stale) and lands here.
   let nextPath = $state<string | null>(null);
   let sessionExpired = $state(false);
+  let passwordChanged = $state(false);
 
   // Accept only in-app relative paths — never an absolute URL or a
   // protocol-relative one (no open redirect). Backslashes are rejected
@@ -35,6 +39,7 @@
     const params = new URLSearchParams(page.url.search);
     if (params.get('mode') === 'register') tab = 'register';
     if (params.get('reason') === 'expired') sessionExpired = true;
+    if (params.get('reason') === 'password_changed') passwordChanged = true;
     nextPath = safeNext(params.get('next'));
     if (getToken()) goto(nextPath ?? '/statements');
   });
@@ -70,6 +75,12 @@
     {#if sessionExpired}
       <Alert tone="info">
         Your session expired — please sign in again{nextPath ? ` to continue where you left off` : ''}.
+      </Alert>
+    {/if}
+
+    {#if passwordChanged}
+      <Alert tone="info">
+        Your password was changed — please sign in with your new password{nextPath ? ` to continue where you left off` : ''}.
       </Alert>
     {/if}
 

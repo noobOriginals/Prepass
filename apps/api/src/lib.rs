@@ -21,6 +21,7 @@ pub mod pagination;
 pub mod queue;
 pub mod rate_limit;
 pub mod revisions;
+pub mod search;
 pub mod state;
 pub mod storage;
 pub mod validation;
@@ -97,6 +98,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/submissions/{id}",
             get(handlers::submissions::get_submission_detail),
+        )
+        // Owner-only view of the submission's stored source (Phase 22).
+        .route(
+            "/api/submissions/{id}/source",
+            get(handlers::submissions::get_submission_source),
         )
         // Curation workflow (Phase 6).
         .route(

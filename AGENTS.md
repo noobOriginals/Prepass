@@ -188,7 +188,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: StatementForm per-subtask file editor (path+content rows, add/remove; client validation mirrors server rules — relative paths, no traversal, ≤16 files, ≤64 KiB/file, ≤256 KiB total; base64 on submit); `files` enabled in the I/O select; comparison select restricted to `file_diff`/`custom_evaluator` in files mode; public example DTO extended; statement page, results page, and curation review render file-based input/expected (path + content blocks).
   - Acceptance: author creates a file-mode statement end-to-end; it judges correctly; display pages render files; tests green.
 
-- [ ] **Phase 22 — Browse search, filter & account UX**
+- [x] **Phase 22 — Browse search, filter & account UX**
   - Goal: discoverability + account self-service.
   - Deliverables: `GET /api/statements` gains `q` (title ILIKE, escaped), `language` (enum-validated), `sort` (newest|oldest|title whitelist); UI controls with shareable URL state; `/account` settings page (profile info, change handle, change password via `PATCH /api/me` — now bumps `auth_version`); owner-only `GET /api/submissions/{id}/source` + collapsible "Your submitted code" card on results (clear 404 if missing).
   - Acceptance: search/filter/sort URL-shareable; password change invalidates old sessions; source view owner-only; tests green.

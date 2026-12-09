@@ -24,8 +24,8 @@ use crate::error::ApiError;
 use crate::models::{
     ComparisonType, CurationStatus, FileEntry, IoMode, Language, PublicExampleSubtask,
     ReferenceSolution, ReferenceSolutionResponse, StatementCategory, StatementStatus,
-    SubmissionCreated, SubmissionDetail, SubmissionStatementRef, SubmissionStatus,
-    SubmissionSummary, SubtaskResultDto, SubtaskVerdict,
+    SubmissionCreated, SubmissionDetail, SubmissionSource, SubmissionStatementRef,
+    SubmissionStatus, SubmissionSummary, SubtaskResultDto, SubtaskVerdict,
 };
 use crate::pagination::{Page, Pagination};
 use crate::queue;
@@ -491,6 +491,56 @@ pub async fn get_submission_detail(
         example,
         statement: statement_ref(&statement),
         results: results.into_iter().map(SubtaskResultDto::from).collect(),
+    }))
+}
+
+/// GET /api/submissions/{id}/source — the owner's submitted source code
+/// (Phase 22, the results page's "Your submitted code" card).
+///
+/// Owner-only: a stranger or a non-existent submission gets the same 404
+/// (the existence-hiding convention every submission endpoint follows).
+/// The source is read through the storage abstraction (`read_key`, the
+/// submission's stored key); a MISSING file — storage loss — answers a
+/// clear 404 ("no longer available"), never a 500. Any other storage
+/// failure (invalid key, IO permission problem) is a server-side fault.
+pub async fn get_submission_source(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<SubmissionSource>, ApiError> {
+    let caller = AuthUser::from_headers(&state, &headers).await?;
+
+    let row = sqlx::query_as::<_, (Language, String)>(
+        "SELECT language, source_file FROM submissions WHERE id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(caller.id())
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::NotFound("submission not found".to_string()))?;
+
+    let (language, key) = row;
+    let bytes = state.storage.read_key(&key).await.map_err(|e| {
+        match &e {
+            // The file is gone (storage loss) — the submission exists but
+            // its source cannot be served: a clear 404, not a 500.
+            prepass_storage::StorageError::Io { source, .. }
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                ApiError::NotFound("the stored source file is no longer available".to_string())
+            }
+            // Anything else (invalid key, permissions, …) is a server-side
+            // fault — logged, never leaked.
+            other => ApiError::internal(other),
+        }
+    })?;
+
+    // Sources are text uploads (the extension map enforces the language);
+    // lossy conversion keeps a mangled file readable instead of 500ing.
+    Ok(Json(SubmissionSource {
+        language,
+        content: String::from_utf8_lossy(&bytes).into_owned(),
     }))
 }
 

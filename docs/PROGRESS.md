@@ -54,8 +54,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 19 — Revision history & diffs | ✅ Done | `f1abe5e` |
 | 20 — Statement validation, quality lint & reference solutions | ✅ Done | `729c685` |
 | 21 — File-mode authoring & display | ✅ Done | `7318807` |
+| 22 — Browse search, filter & account UX | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 22 — Browse search, filter & account UX**
+**Next up: Phase 23 — Test generators, stress testing & special-judge polish**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -2225,3 +2226,170 @@ make e2e
   files; search/filter/sort are unaffected); the `filesIdentity` e2e helper
   and `FileBlock`/`FileRowsEditor` are reusable for any future
   file-bearing surface.
+
+### Phase 22 — Browse search, filter & account UX — ✅ Done
+
+**Scope**: discoverability + account self-service — browse `?q=`/`?language=`/
+`?sort=` with shareable URL state, the `/account` settings page (profile,
+change handle, change password via `PATCH /api/me`), and the owner-only
+submission source view + collapsible "Your submitted code" card.
+
+**Done**
+- **Browse query params** — `GET /api/statements` gains `?q=` (title ILIKE,
+  escaping SHARED with the admin list — `escape_ilike_pattern` extracted to
+  `apps/api/src/search.rs`; `%`/`_`/`\` escaped + `ESCAPE '\'`; empty/
+  whitespace = no filter; **200-char cap, TRUNCATED not rejected** — a
+  shared URL must never 400, and the cap bounds the ILIKE cost), `?language=`
+  (enum-validated python|cpp|java|rust|c|go, case-insensitive like the admin
+  `?status=` filter; invalid → 400 naming the values), `?sort=`
+  (newest|oldest|title whitelist; invalid → 400; **default stays newest** —
+  the Phase 18 e2e/lifecycle page-1 assumption; title sort is `lower(title)`
+  + id tiebreak). All combine with `category` + pagination; response shape
+  unchanged (`Page<StatementSummary>` — browse stays file-free, the Phase 21
+  handoff); drafts/closed never surface under any filter combination.
+- **Shareable browse UI** — search input (300 ms debounce + Enter applies),
+  language select (explicit "All languages" option — repo convention; a
+  disabled placeholder could never be re-selected), sort select (built from
+  the shared whitelist). The URL is the single source of truth
+  (`?tab=&q=&language=&sort=&page=`, defaults omitted): controls write via
+  `goto`, a fetch effect reads it — back/forward + shared links restore the
+  view; filters reset to page 1. **History semantics**: search REPLACES the
+  history entry (typing doesn't spam back); tab/language/sort/pagination
+  PUSH; invalid/crafted values coerce to canonical form via a replace
+  navigation. URL writes are plain gotos with `reset: false` (no scroll/
+  focus jumps; the app has no load functions → no data-fetch cost).
+  **Shallow routing was the wrong tool** — SvelteKit's `shallow: true` does
+  NOT update `page.url` (the target lives in `page.shallow`); caught by the
+  first e2e run (curated data under a selected User-created tab). Parse/
+  build logic lives in `#lib/browse-state.ts`.
+- **Self-write guard + the two review races (fix round)** — review found
+  two URL-state races, both fixed + pinned in-tree:
+  (1) *orphaned debounce hijack*: the search timer outlived the component
+  (type → click a card within 300 ms → a post-unmount `goto(REPLACE)` yanked
+  the user off the page they clicked, and Back couldn't return); fixed with
+  `onDestroy` cleanup (+ card-click cancel — reviewer-confirmed keeper: it
+  closes a real window `onDestroy` can't cover, the timer firing while the
+  click's navigation is still in flight). (2) *tab/filter selection race*:
+  while a self-write was in flight `page.url` lagged the controls, so a
+  second selection inside the navigation window no-opped against the stale
+  URL and the landing effect reverted it permanently; fixed by the
+  **self-write guard** `createBrowseUrlSync` (`browse-state.ts` — pure + 8
+  unit tests; `write`/`landed`/`forceWrite`; LAST selection supersedes via
+  the kit's navigation-token serialization; coercion guarded identically).
+  **Future browse filters (Phase 28+) must write through the guard, never
+  compare against `page.url` directly.** Regression tests:
+  `apps/e2e/tests/browse-race.spec.ts` (×3 — CPU-throttled deterministic
+  repros: the tab race, the card hijack, the non-card nav-link hijack) +
+  `Select.test.ts` (×3 — the bind:value→onchange ordering contract the
+  syncUrl reads depend on).
+- **`/account` page** — auth-gated (→ `/login?next=/account`); read-only
+  profile (email/handle/role/member since); **change handle** (`PATCH
+  /api/me {handle}` — registration rules mirrored client-side; server
+  normalize + uniqueness → 409; success re-fetches `me`); **change
+  password** (`{current_password, new_password}` — Argon2id proof, ≥8
+  policy, **bumps `auth_version` + `password_changed_at` — the Phase 10
+  mechanism, unchanged**). UX (documented): the change invalidates EVERY
+  session including the caller's → the page logs out + redirects to
+  `/login?next=/account&reason=password_changed` with a notice (login page
+  learns the reason — additive). Nav: "Account" link (desktop + mobile menu
+  — one nav-links block).
+- **Two latent bugs fixed on the way** — (1) wrong/missing current password
+  on `PATCH /api/me` answered **401**, tripping the Phase 10 frontend
+  session machinery (drop token + "session expired" redirect) on a mere
+  typo → now **400 bad_request** (the caller IS authenticated; the pinned
+  `update_me_requires_current_password` updated). (2) The taken-handle 409
+  path **500'd**: `query_scalar::<_, (Uuid,)>` never decodes (sqlx tuple
+  Decode starts at 2-tuples) → `query_scalar::<_, Uuid>`; the Phase 22
+  account test is the first ever to exercise that path.
+- **Owner-only source view** — `GET /api/submissions/{id}/source` (owner-
+  only; stranger/non-existent → 404, existence-hiding; unauth → 401), read
+  via `prepass-storage` `read_key`; **missing file → clear 404** ("no
+  longer available" — storage loss, never 500; other storage faults → 500).
+  Shape `{language, content}` (text-stored source; `from_utf8_lossy`).
+  Results page: collapsible **"Your submitted code"** card — native
+  `<details>` disclosure, collapsed by default, lazy-fetched on first
+  expand, escaped `.pre` rendering, 404 → retryable notice.
+- **Tests** — `tests/phase22.rs` (**12**): q match/escape (`%`/`_`/`\` with
+  unescaped-would-match-more proofs), empty/whitespace = no filter,
+  truncation cap, language filter + 400s, sort whitelist + default-newest,
+  combined + pagination interplay, drafts/closed hidden; account: handle
+  success/409/400s + session health, wrong-current → 400 + session survives,
+  change → bump + `session_expired` + old password dead + new login works;
+  source: owner 200 + exact content, stranger/non-existent 404, unauth 401,
+  deleted file → 404. Vitest **139** (+14 browse-state incl. the 8 guard
+  tests, +3 Select ordering, +reviewer's pins). E2E **13/13**: lifecycle
+  gains the browse-search step; NEW `account.spec.ts` (nav link → profile →
+  handle change → password change → logout + notice → old password rejected
+  → new login + new handle); NEW `browse-race.spec.ts` (×3). API suite
+  **252**, workspace **378**.
+- **Smoke gate repair (scope-adjacent)** — `scripts/smoke.sh` used a FIXED
+  title ("Smoke test"); the Phase 20 duplicate-title lint now ERRORs at
+  publish, and the production volume persists between runs (CI wipes it) —
+  every post-Phase-20 smoke run on a dirty volume 400'd at the publish gate
+  (proven on the dirty volume post-repair). Title now carries a per-run
+  timestamp — the script's own email/handle/password pattern and the e2e
+  isolation philosophy.
+
+**Key files**: `apps/api/src/{search.rs,lib.rs,models.rs}`,
+`apps/api/src/handlers/{statements,submissions,auth,admin}.rs`,
+`apps/api/tests/{phase22.rs,auth.rs}`,
+`apps/web/src/lib/{browse-state.ts,browse-state.test.ts,types.ts}`,
+`apps/web/src/routes/{statements/+page,account/+page,submissions/[id]/+page,login/+page}.svelte`,
+`apps/web/src/routes/+layout.svelte`,
+`apps/web/src/lib/components/ui/{Select.test.ts,Select.test-fixture.svelte}`,
+`apps/e2e/tests/{lifecycle.spec.ts,account.spec.ts,browse-race.spec.ts}`,
+`scripts/smoke.sh`
+
+**Verify by**:
+```sh
+make lint && make test          # 378 cargo tests (phase22 12)
+make web-check && make web-test # svelte-check 0/0 + build; 139 vitest
+make e2e                        # 13/13 incl. account + browse-race specs
+make smoke                      # register → publish → upload → 100%
+cargo test -p prepass-api --test phase22
+# manual: /statements?tab=user_uploaded&q=sum&language=python&sort=title&page=2 —
+#   reload restores; back/forward walks filter states; /account password change
+#   → /login notice → old sessions dead; results page "Your submitted code" expands
+```
+
+**Notes / gotchas**
+- **q cap = 200 chars, truncate** (documented): first 200 chars kept — a
+  pasted long query still matches on its prefix; the input carries
+  `maxlength=200`.
+- **Shallow goto is a trap here** — `page.url` stays at the last FULL
+  navigation; the shallow target lives in `page.shallow`. This page uses
+  plain gotos (`reset: false`); do not "optimize" back to shallow without
+  re-pointing the effect at `page.shallow?.url ?? page.url`.
+- **The 401→400 change is deliberate** — 401 on `PATCH /me` kills a healthy
+  session via the Phase 10 redirect machinery. API contract change pinned by
+  the updated test + phase22.
+- **Invalid `language`/`sort` in a shared URL self-heal** (coerced to
+  defaults via a replace navigation); the API stays strict (400) — the page
+  is the forgiving consumer. `tab`/`page` clamp for renderability.
+- **Nav handle label goes stale after a handle change** until the next
+  navigation (the layout re-fetches on `afterNavigate`) — the account page
+  re-fetches `me` and shows the new handle immediately; the e2e asserts the
+  nav after re-login.
+- **Optional `beforeNavigate` polish DEFERRED** (round-2 review): the
+  card-click cancel covers CARD links; non-card navigation (nav links,
+  brand) relies on `onDestroy` alone — pinned by the third browse-race
+  regression. A `beforeNavigate` hook could cancel the timer before ANY
+  navigation; deferred as theoretical polish — the hijack was unreproducible
+  under 6× CPU stress (5/5 clean) with the onDestroy cleanup in place.
+- **History-pollution edge** (round-2 review): superseded self-writes can
+  leave history entries behind (kit-standard history management — a
+  superseded goto had already written its entry). Back simply walks the
+  filter states, which IS the documented feature. No action.
+- **Phase 34 carry-over candidates** (round-2 review): (1) brute-force
+  throttling on the `PATCH /api/me` current-password proof (out of Phase 22
+  scope — the caller holds a valid session; a stolen-token attacker is
+  already privileged); (2) mirror the server's 72-char password CAP
+  (argon2 hard limit) in the account form client-side (today only the ≥8
+  floor is mirrored; the server 400s above 72).
+- **Source-view content is `from_utf8_lossy`** — sources are text uploads
+  (the extension map enforces the language); a mangled file stays readable
+  instead of 500-ing.
+- **Smoke on a dirty volume** — post-repair the title is unique per run, but
+  old "Smoke test" rows remain in long-lived local volumes (harmless now);
+  CI wipes anyway (`down -v`).
+- **New source files chmod 644** (the Phase 17/20 umask gotcha) — applied.

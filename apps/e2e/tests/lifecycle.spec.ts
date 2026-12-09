@@ -1,10 +1,11 @@
 // Statement lifecycle spec (Phase 18): the author's takedown lever and the
 // publish/unpublish visibility contract, through the REAL UI.
 //
-// Flow: register → author → publish → appears in browse → UNPUBLISH →
-// vanishes from browse → republish → appears again → still submittable
-// (a real upload is accepted and judged — an unpublished/closed statement
-// would have been refused at the API).
+// Flow: register → author → publish → appears in browse → browse search
+// narrows it (Phase 22, URL-shareable) → UNPUBLISH → vanishes from browse →
+// republish → appears again → still submittable (a real upload is accepted
+// and judged — an unpublished/closed statement would have been refused at
+// the API).
 //
 // Isolation: fresh user + unique slug/title/subtask payloads per run
 // (runSuffix); nothing shared is mutated. Browse pages are newest-first with
@@ -42,6 +43,21 @@ test('statement lifecycle: publish → unpublish → vanishes → republish → 
   // ---- 2. browse lists it (User-created tab) ------------------------------
   await page.goto('/statements');
   await page.getByRole('tab', { name: 'User-created' }).click();
+  await expect(
+    page.locator('a.card-link').filter({ hasText: identity.title })
+  ).toBeVisible();
+
+  // ---- 2b. Phase 22: browse search narrows the list + the URL state is
+  // shareable (the debounced search writes ?q= into the URL; clearing it
+  // restores the full list). Scoped to the run's unique title.
+  await page.getByLabel('Search').fill(identity.title);
+  // Debounced apply (300 ms) — the count assertion waits it out.
+  await expect(
+    page.locator('a.card-link').filter({ hasText: identity.title })
+  ).toHaveCount(1);
+  // URLSearchParams encodes spaces as '+' — the shared URL carries the query.
+  await expect(page).toHaveURL(new RegExp(`q=E2E\\+Lifecycle\\+${suffix}`));
+  await page.getByLabel('Search').fill('');
   await expect(
     page.locator('a.card-link').filter({ hasText: identity.title })
   ).toBeVisible();

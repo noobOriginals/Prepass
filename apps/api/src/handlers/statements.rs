@@ -288,34 +288,164 @@ pub struct ListQuery {
     pub per_page: Option<i64>,
 }
 
+/// Phase 22: query parameters of the PUBLIC browse list — the existing
+/// `category` + pagination plus the search/filter/sort trio. Distinct from
+/// [`ListQuery`] (the author list keeps its exact old surface).
+#[derive(Debug, Deserialize)]
+pub struct BrowseQuery {
+    #[serde(default)]
+    pub category: Option<StatementCategory>,
+    /// Title search (case-insensitive ILIKE, meta-characters escaped).
+    /// Absent, empty or whitespace-only = no filter. See [`MAX_Q_LEN`].
+    #[serde(default)]
+    pub q: Option<String>,
+    /// Language filter — validated against the language enum
+    /// (python|cpp|java|rust|c|go, case-insensitive). Absent = all.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Sort whitelist: `newest` (default) | `oldest` | `title`.
+    #[serde(default)]
+    pub sort: Option<String>,
+    #[serde(default)]
+    pub page: Option<i64>,
+    #[serde(default)]
+    pub per_page: Option<i64>,
+}
+
+/// Maximum length of the `q` search term (Phase 22, documented decision):
+/// longer terms are TRUNCATED to this many characters, never rejected —
+/// search is a best-effort UX affordance, a shared/bookmarked URL must not
+/// 400, and the cap bounds the ILIKE cost. (Truncation keeps the FIRST 200
+/// characters, so a pasted long query still matches on its prefix.)
+const MAX_Q_LEN: usize = 200;
+
+/// The browse sort whitelist (Phase 22). `newest` is the default and the
+/// historical order — the Phase 18 e2e + lifecycle specs assume newest-first
+/// page-1 placement, so the default must not drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowseSort {
+    Newest,
+    Oldest,
+    Title,
+}
+
+impl BrowseSort {
+    fn order_by(self) -> &'static str {
+        match self {
+            BrowseSort::Newest => "s.created_at DESC, s.id DESC",
+            BrowseSort::Oldest => "s.created_at ASC, s.id ASC",
+            // Case-insensitive title order; `id` keeps it deterministic for
+            // equal titles.
+            BrowseSort::Title => "lower(s.title) ASC, s.id ASC",
+        }
+    }
+}
+
+/// Trim + normalize the `q` term: whitespace-only (or absent) means "no
+/// filter"; longer terms are truncated to [`MAX_Q_LEN`] characters.
+fn parse_q(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_Q_LEN).collect())
+}
+
+/// Validate the `?language=` filter against the language enum. Case-
+/// insensitive (mirrors the admin `?status=` filter style); absent or
+/// whitespace-only = no filter; anything else is a clear 400.
+fn parse_language_filter(raw: Option<&str>) -> Result<Option<Language>, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let language = match raw.to_ascii_lowercase().as_str() {
+        "python" => Language::Python,
+        "cpp" => Language::Cpp,
+        "java" => Language::Java,
+        "rust" => Language::Rust,
+        "c" => Language::C,
+        "go" => Language::Go,
+        _ => {
+            return Err(ApiError::BadRequest(format!(
+                "invalid language filter: {raw} (expected python|cpp|java|rust|c|go)"
+            )))
+        }
+    };
+    Ok(Some(language))
+}
+
+/// Validate the `?sort=` whitelist. Absent or whitespace-only keeps the
+/// DEFAULT (`newest` — the historical order); anything else is a clear 400.
+fn parse_sort(raw: Option<&str>) -> Result<BrowseSort, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(BrowseSort::Newest);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "newest" => Ok(BrowseSort::Newest),
+        "oldest" => Ok(BrowseSort::Oldest),
+        "title" => Ok(BrowseSort::Title),
+        _ => Err(ApiError::BadRequest(format!(
+            "invalid sort: {raw} (expected newest|oldest|title)"
+        ))),
+    }
+}
+
 /// GET /api/statements — public browse list of published statements.
 ///
 /// Phase 18: closed statements are excluded — a takedown removes the
 /// statement from the public surface entirely (the owner still sees it in
 /// their author list, with the closed indication).
+///
+/// Phase 22: `?q=` (title ILIKE, escaped via [`crate::search`]), `?language=`
+/// (enum-validated) and `?sort=` (newest|oldest|title whitelist) combine
+/// with the tab (`category`) and pagination params. The response shape is
+/// unchanged (`Page<StatementSummary>` — browse stays file-free, the Phase
+/// 21 handoff) and the visibility rules are untouched: drafts, unpublished
+/// and closed statements never match, whatever the filters say.
 pub async fn list_statements(
     State(state): State<AppState>,
-    Query(query): Query<ListQuery>,
+    Query(query): Query<BrowseQuery>,
 ) -> Result<Json<Page<StatementSummary>>, ApiError> {
     let pagination = Pagination::new(query.page, query.per_page)?;
+    let q = parse_q(query.q.as_deref());
+    let language = parse_language_filter(query.language.as_deref())?;
+    let sort = parse_sort(query.sort.as_deref())?;
+
+    // The category/q/language predicates are ALWAYS present (nullable
+    // binds): an absent q compiles to `ILIKE '%%'`, which matches every
+    // (non-null) title — so the limit/offset placeholders stay fixed at
+    // $4/$5 (the same fixed-placeholder trick the admin list uses).
+    let pattern = q
+        .as_deref()
+        .map(crate::search::escape_ilike_pattern)
+        .unwrap_or_default();
+
+    let where_sql = " WHERE s.status = 'published' AND s.closed_at IS NULL \
+                     AND ($1::statement_category IS NULL OR s.category = $1) \
+                     AND s.title ILIKE '%' || $2 || '%' ESCAPE '\\' \
+                     AND ($3::language IS NULL OR s.language = $3)";
 
     let items = sqlx::query_as::<_, SummaryRow>(&format!(
-        "{SUMMARY_SELECT} WHERE s.status = 'published' AND s.closed_at IS NULL AND ($1::statement_category IS NULL OR s.category = $1) ORDER BY s.created_at DESC, s.id DESC LIMIT $2 OFFSET $3"
+        "{SUMMARY_SELECT}{where_sql} ORDER BY {} LIMIT $4 OFFSET $5",
+        sort.order_by()
     ))
     .bind(query.category)
+    .bind(&pattern)
+    .bind(language)
     .bind(pagination.limit())
     .bind(pagination.offset())
     .fetch_all(&state.pool)
     .await
     .map_err(ApiError::internal)?;
 
-    let total = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM statements s WHERE s.status = 'published' AND s.closed_at IS NULL AND ($1::statement_category IS NULL OR s.category = $1)",
-    )
-    .bind(query.category)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(ApiError::internal)?;
+    let total =
+        sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM statements s{where_sql}"))
+            .bind(query.category)
+            .bind(&pattern)
+            .bind(language)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(ApiError::internal)?;
 
     Ok(Json(Page {
         items: items.iter().map(summary_dto).collect(),

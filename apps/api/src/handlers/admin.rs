@@ -27,6 +27,9 @@ use crate::models::{
 };
 use crate::pagination::{Page, Pagination};
 use crate::queue;
+// Phase 22: the ILIKE escaping moved to the shared `search` module — the
+// public browse list (handlers/statements.rs) uses the exact same pattern.
+use crate::search::escape_ilike_pattern;
 use crate::state::AppState;
 
 /// Hard ceiling for a sane rate limit — beyond this the admin UI mistake
@@ -544,24 +547,6 @@ fn parse_status_filter(raw: Option<&str>) -> Result<Option<AdminStatusFilter>, A
             "invalid status filter: {raw} (expected draft|published|closed)"
         ))),
     }
-}
-
-/// Escape a user-supplied string for use inside an ILIKE pattern: the LIKE
-/// meta-characters (`%`, `_`) and the escape character itself (`\`) are
-/// backslash-escaped, and the query pins `ESCAPE '\'`. Without this a
-/// search for "100%" or "a_b" would silently match far more than intended.
-fn escape_ilike_pattern(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for c in input.chars() {
-        match c {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 #[derive(sqlx::FromRow)]

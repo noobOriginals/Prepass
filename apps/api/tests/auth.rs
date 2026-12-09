@@ -402,8 +402,12 @@ async fn update_me_requires_current_password() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body["error"]["code"], "unauthorized");
+    // Phase 22: a missing/incorrect current password is a 400 (bad_request),
+    // NOT a 401 — the caller is authenticated; a 401 would trip the
+    // frontend's session-expired machinery on a mere typo (the Phase 22
+    // account page must stay put when the proof-of-possession fails).
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "bad_request");
 
     db.cleanup().await;
 }

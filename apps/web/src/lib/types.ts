@@ -164,6 +164,18 @@ export interface AuthResponse {
   user: AuthUser;
 }
 
+/** Phase 22: PATCH /api/me body — change the handle and/or the password.
+ * The password change bumps `auth_version` (Phase 10): every outstanding
+ * session — including the caller's — is invalidated; the account page logs
+ * out and redirects to /login with a notice. `current_password` is required
+ * whenever `new_password` is set (a missing/incorrect current password is a
+ * 400 — the session itself stays healthy). */
+export interface UpdateMeRequest {
+  handle?: string;
+  current_password?: string;
+  new_password?: string;
+}
+
 export interface ApiErrorBody {
   error: {
     code: string;
@@ -250,6 +262,15 @@ export interface SubmissionCreated {
   statement_slug: string;
   status: SubmissionStatus;
   created_at: string;
+}
+
+/** Phase 22: the owner-only view of a submission's stored source code
+ * (GET /submissions/{id}/source). A missing stored file answers a clear
+ * 404 (storage loss) — the results page renders that as a notice, not an
+ * error crash. */
+export interface SubmissionSource {
+  language: Language;
+  content: string;
 }
 
 /** Explicit-prompt reference solution payload. Only ever requested on demand. */

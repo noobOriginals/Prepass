@@ -150,6 +150,16 @@
             href="/statements/new"
             onclick={closeMenu}
           >New statement</a>
+          <!-- Phase 22: account self-service (profile, handle, password).
+               The same nav-links block feeds the desktop bar AND the
+               collapsed mobile menu — one link covers both. -->
+          <a
+            class="nav-link"
+            class:active={active('/account')}
+            aria-current={active('/account') ? 'page' : undefined}
+            href="/account"
+            onclick={closeMenu}
+          >Account</a>
         {/if}
       </nav>
 

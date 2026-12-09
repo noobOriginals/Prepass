@@ -1,63 +1,279 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy } from 'svelte';
+  import { goto } from '$app/navigation';
+  import { page } from '$app/state';
   import { api } from '#lib/api';
-  import type { Page, StatementCategory, StatementSummary } from '#lib/types';
+  import {
+    BROWSE_LANGUAGES,
+    BROWSE_SORTS,
+    DEFAULT_SORT,
+    DEFAULT_TAB,
+    buildBrowseApiQuery,
+    buildBrowseSearch,
+    createBrowseUrlSync,
+    isDefaultView,
+    parseBrowseSearch,
+    type BrowseFilters
+  } from '#lib/browse-state';
+  import type { Page, StatementSummary } from '#lib/types';
   import {
     Alert,
     Badge,
     Button,
     Card,
     EmptyState,
+    Input,
     Pagination,
+    Select,
     Skeleton,
     Tabs,
+    type SelectOption,
     type TabItem
   } from '#lib/components/ui';
+
+  // Phase 22: shareable browse state. The URL query string is the SINGLE
+  // source of truth for the filters (?tab=&q=&language=&sort=&page=,
+  // defaults omitted — see #lib/browse-state.ts); every control writes to
+  // it and the fetch effect below reads from it, so back/forward navigation
+  // and shared/bookmarked links restore the exact view.
+  //
+  // History semantics (documented decision):
+  //   * Search typing is DEBOUNCED (300 ms) and applies on Enter too — and
+  //     search updates REPLACE the current history entry (`goto` with
+  //     `replace: true`): typing must not spam the back button. One history
+  //     entry per search "state", not per keystroke.
+  //   * Explicit choices — tab, language, sort, pagination — PUSH history
+  //     entries, so back/forward walks through filter states.
+  //   * Changing any filter resets to page 1.
+  //   * A crafted/shared URL with invalid values (tab/page clamped; an
+  //     invalid language/sort converges to the default) is coerced to the
+  //     canonical form via a replace navigation — the coercion is not a
+  //     user action, so it gets no history entry.
+  //   * URL writes are PLAIN gotos with `reset: false` (the pre-Phase-22
+  //     behavior: no scroll/focus jumps while typing or filtering). The
+  //     page has no load functions, so a client-side goto costs no data
+  //     fetch — the fetch effect below is the only data path — and it
+  //     updates `page.url` through the standard navigation path (the
+  //     `shallow` goto API would NOT: shallow targets live in
+  //     `page.shallow`, leaving `page.url` — and this effect — stale).
+  //   * Every URL write goes through the SELF-WRITE GUARD
+  //     (`createBrowseUrlSync`, #lib/browse-state.ts): while a write is in
+  //     flight `page.url` lags the controls, and the guard makes the LAST
+  //     selection supersede it instead of no-opping against the stale url
+  //     (Phase 22 review race — see the module docs). The search debounce
+  //     timer is cancelled on destroy AND on card clicks — an orphaned
+  //     timer would otherwise `goto(REPLACE)` the user off the page they
+  //     clicked (Phase 22 review hijack).
 
   const TABS: TabItem[] = [
     { id: 'curated', label: 'Curated' },
     { id: 'user_uploaded', label: 'User-created' }
   ];
 
-  // Tabs binds a plain string; `category` is the narrowed view the API call
-  // uses. Mount-time default selection does NOT fire onchange (Phase 13
-  // fix), so the initial load below stays the single fetch.
-  let tab = $state('curated');
-  const category = $derived(tab as StatementCategory);
+  // The "all" entry is an explicit option (repo convention — the admin
+  // status filter does the same): a DISABLED placeholder could never be
+  // re-selected after picking a language.
+  const LANGUAGE_OPTIONS: SelectOption[] = [
+    { value: '', label: 'All languages' },
+    ...BROWSE_LANGUAGES.map((value) => ({
+      value,
+      label: value === 'cpp' ? 'C++' : value.charAt(0).toUpperCase() + value.slice(1)
+    }))
+  ];
+
+  // Built from the shared whitelist (browse-state.ts) so the select can
+  // never drift from the API's accepted sort values.
+  const SORT_LABELS: Record<string, string> = {
+    newest: 'Newest first',
+    oldest: 'Oldest first',
+    title: 'Title (A–Z)'
+  };
+  const SORT_OPTIONS: SelectOption[] = BROWSE_SORTS.map((value) => ({
+    value,
+    label: SORT_LABELS[value]
+  }));
+
+  // Control state mirrors the URL (the effect below re-syncs it on every
+  // URL change — back/forward, shared links, canonicalization).
+  let tab = $state<string>(DEFAULT_TAB);
+  let qInput = $state('');
+  let language = $state('');
+  let sort = $state<string>(DEFAULT_SORT);
+  let pageNum = $state(1);
 
   let pageData = $state<Page<StatementSummary> | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
-  let pageNum = $state(1);
   const perPage = 20;
 
-  async function load() {
-    loading = true;
-    error = null;
-    try {
-      pageData = await api<Page<StatementSummary>>(
-        `/statements?category=${category}&page=${pageNum}&per_page=${perPage}`
-      );
-    } catch (e) {
-      error = e instanceof Error ? e.message : 'Failed to load statements';
-    } finally {
-      loading = false;
+  // Non-reactive fetch sequence: a stale response must never overwrite a
+  // newer one when navigations overlap (debounced typing + selects).
+  let loadSeq = 0;
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function currentHref(search: string): string {
+    return search ? `/statements?${search}` : '/statements';
+  }
+
+  // The URL-write guard (Phase 22 review — the tab/filter race): while a
+  // self-initiated goto is IN FLIGHT, `page.url` lags the controls, so a
+  // naive no-op guard would skip a real change made inside the navigation
+  // window — and the landing effect would then re-sync the controls FROM
+  // the stale url, reverting the latest selection permanently. The guard
+  // (browse-state.ts — pure + unit-tested, inherited by future browse
+  // filters like Phase 28 tags/difficulty) tracks the in-flight write and
+  // lets the LAST selection supersede it.
+  const urlSync = createBrowseUrlSync((search, replace) => {
+    // Plain gotos with `reset: false`: no scroll/focus jumps (the page has
+    // no load functions, so this costs no data fetch — the fetch effect
+    // below is the only data path).
+    void goto(currentHref(search), { replace, reset: false });
+  });
+
+  /** Write the control state into the URL through the guard. `replace` =
+   * replace the history entry (search typing); otherwise a push (an
+   * explicit choice gets a history entry). The guard skips the write only
+   * when the url already reflects the controls (or the in-flight write
+   * already targets it) — see createBrowseUrlSync. */
+  function syncUrl(replace: boolean): void {
+    urlSync.write(
+      { tab, q: qInput, language, sort, page: pageNum },
+      page.url.search.replace(/^\?/, ''),
+      replace
+    );
+  }
+
+  // ---- search input (debounced; Enter applies immediately) ----
+
+  function cancelPendingSearch(): void {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
     }
   }
 
+  function onSearchInput(): void {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      applySearch();
+    }, 300);
+  }
+
+  function onSearchKeydown(event: KeyboardEvent): void {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    cancelPendingSearch();
+    applySearch();
+  }
+
+  function applySearch(): void {
+    pageNum = 1;
+    syncUrl(true);
+  }
+
+  function clearFilters(): void {
+    qInput = '';
+    language = '';
+    sort = DEFAULT_SORT;
+    pageNum = 1;
+    syncUrl(false);
+  }
+
+  // Phase 22 review (orphaned-debounce hijack): the debounce timer must
+  // not outlive the component — type into the search box and click a
+  // statement card within the 300 ms window, and a timer firing AFTER
+  // unmount would `goto(REPLACE)` the user OFF the page they clicked
+  // (and the replace entry would make Back unable to return). onDestroy is
+  // the repo's cleanup pattern (the results page clears its poll timer the
+  // same way); the card links ALSO cancel the timer on click, closing the
+  // narrower window where the timer fires while the click's navigation is
+  // still in flight (the component has not unmounted yet).
+  onDestroy(() => {
+    cancelPendingSearch();
+  });
+
+  // ---- the fetch effect: URL → controls → API ----
+
+  async function load(filters: BrowseFilters, seq: number): Promise<void> {
+    loading = true;
+    error = null;
+    try {
+      const data = await api<Page<StatementSummary>>(
+        `/statements?${buildBrowseApiQuery(filters, perPage)}`
+      );
+      if (seq !== loadSeq) return;
+      pageData = data;
+    } catch (e) {
+      if (seq !== loadSeq) return;
+      error = e instanceof Error ? e.message : 'Failed to load statements';
+    } finally {
+      if (seq === loadSeq) loading = false;
+    }
+  }
+
+  $effect(() => {
+    const search = page.url.search;
+
+    // A navigation has landed: page.url is the truth again — clear the
+    // guard's in-flight marker (our write either landed or was superseded;
+    // either way it must not distort the next syncUrl comparison).
+    urlSync.landed();
+
+    const filters = parseBrowseSearch(search);
+
+    // Coerce invalid/crafted values to the canonical form (a replace
+    // navigation — not a user action, no history entry). forceWrite marks
+    // it in-flight EXACTLY like a control write, so a selection racing the
+    // coercion is guarded the same way. The re-run re-parses the canonical
+    // url and converges (the guard stops the loop).
+    const canonical = buildBrowseSearch(filters);
+    if (canonical !== search.replace(/^\?/, '')) {
+      urlSync.forceWrite(canonical, true);
+    }
+
+    // Sync the controls from the URL — this is what makes back/forward and
+    // shared links restore the view. A pending debounced search is dropped:
+    // the URL it would have written is already superseded.
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    tab = filters.tab;
+    qInput = filters.q;
+    language = filters.language;
+    sort = filters.sort;
+    pageNum = filters.page;
+
+    const seq = ++loadSeq;
+    void load(filters, seq);
+  });
+
+  // ---- control handlers (every one resets to page 1 except pagination) --
+
   function onTabChange(): void {
     pageNum = 1;
-    load();
+    syncUrl(false);
   }
 
-  onMount(load);
+  function onLanguageChange(): void {
+    pageNum = 1;
+    syncUrl(false);
+  }
 
-  function goToPage(n: number) {
+  function onSortChange(): void {
+    pageNum = 1;
+    syncUrl(false);
+  }
+
+  function goToPage(n: number): void {
     pageNum = n;
-    load();
+    syncUrl(false);
   }
 
-  const totalPages = $derived(pageData ? Math.max(1, Math.ceil(pageData.total / pageData.per_page)) : 1);
+  const totalPages = $derived(
+    pageData ? Math.max(1, Math.ceil(pageData.total / pageData.per_page)) : 1
+  );
 
   function formatDate(iso: string): string {
     return new Date(iso).toLocaleDateString();
@@ -70,6 +286,36 @@
 <p class="muted">Everything below is published and safe to read. The example subtask is visible; hidden subtasks never leave the server.</p>
 
 <Tabs tabs={TABS} bind:value={tab} onchange={onTabChange} ariaLabel="Statement categories" />
+
+<div class="filter-bar" role="search" aria-label="Filter statements">
+  <div class="filter-field filter-search">
+    <Input
+      bind:value={qInput}
+      label="Search"
+      type="search"
+      placeholder="Search by title…"
+      maxlength={200}
+      oninput={onSearchInput}
+      onkeydown={onSearchKeydown}
+    />
+  </div>
+  <div class="filter-field filter-select">
+    <Select
+      options={LANGUAGE_OPTIONS}
+      bind:value={language}
+      label="Language"
+      onchange={onLanguageChange}
+    />
+  </div>
+  <div class="filter-field filter-select">
+    <Select
+      options={SORT_OPTIONS}
+      bind:value={sort}
+      label="Sort"
+      onchange={onSortChange}
+    />
+  </div>
+</div>
 
 {#if loading}
   <p class="sr-only" role="status">Loading…</p>
@@ -85,18 +331,27 @@
 {:else if error}
   <Alert tone="danger">{error}</Alert>
 {:else if !pageData || pageData.items.length === 0}
-  <EmptyState
-    title="No statements in this tab yet"
-    message={category === 'curated'
-      ? 'Curated statements are reviewed by a curator before publishing.'
-      : 'No user-created statements have been published yet. Be the first — authors can create their own under the Statements page.'}
-  >
-    <Button href="/statements/new" variant="secondary">New statement</Button>
-  </EmptyState>
+  {#if !isDefaultView({ tab, q: qInput, language, sort, page: pageNum })}
+    <EmptyState
+      title="No statements match"
+      message="Try a different search term, language or sort — or clear the filters."
+    >
+      <Button variant="secondary" onclick={clearFilters}>Clear filters</Button>
+    </EmptyState>
+  {:else}
+    <EmptyState
+      title="No statements in this tab yet"
+      message={tab === 'curated'
+        ? 'Curated statements are reviewed by a curator before publishing.'
+        : 'No user-created statements have been published yet. Be the first — authors can create their own under the Statements page.'}
+    >
+      <Button href="/statements/new" variant="secondary">New statement</Button>
+    </EmptyState>
+  {/if}
 {:else}
   <div class="card-list">
     {#each pageData.items as stmt (stmt.slug)}
-      <a class="card-link" href={`/statements/${stmt.slug}`}>
+      <a class="card-link" href={`/statements/${stmt.slug}`} onclick={cancelPendingSearch}>
         <Card>
           <div class="stmt-head">
             <h3>{stmt.title}</h3>
@@ -120,6 +375,27 @@
 {/if}
 
 <style>
+  /* Phase 22 filter bar — token-driven, wraps on mobile (375px: the search
+     takes the full row, the selects wrap below). */
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+    align-items: flex-end;
+    margin: var(--space-3) 0 var(--space-4);
+  }
+  .filter-field {
+    min-width: 0;
+  }
+  .filter-search {
+    flex: 1 1 220px;
+  }
+  /* 160px basis: both selects still share one row at 375px (160+12+160 =
+     332 ≤ the 335px content width) — they wrap below only on narrower
+     screens; flex-wrap + min-width:0 keep the page scroll-free either way. */
+  .filter-select {
+    flex: 0 1 160px;
+  }
   .skel-card {
     background: var(--color-surface);
     border: 1px solid var(--color-border);

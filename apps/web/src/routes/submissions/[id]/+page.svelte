@@ -4,7 +4,12 @@
   import { api, ApiError, getToken } from '#lib/api';
   import { goto } from '$app/navigation';
   import FileBlock from '#lib/components/FileBlock.svelte';
-  import type { ReferenceSolutionResponse, SubmissionDetail, SubtaskVerdict } from '#lib/types';
+  import type {
+    ReferenceSolutionResponse,
+    SubmissionDetail,
+    SubmissionSource,
+    SubtaskVerdict
+  } from '#lib/types';
   import {
     Alert,
     Badge,
@@ -27,6 +32,15 @@
   let referenceSolution = $state<ReferenceSolutionResponse | null>(null);
   let referenceError = $state<string | null>(null);
   let referenceLoading = $state(false);
+
+  // Phase 22: "Your submitted code" — the owner-only source view. Collapsed
+  // by default; the source is fetched LAZILY on first expand (a disclosure
+  // that costs nothing until opened). A missing stored file (storage loss)
+  // answers a clear 404 → a notice, never a crash.
+  let sourceData = $state<SubmissionSource | null>(null);
+  let sourceLoading = $state(false);
+  let sourceError = $state<string | null>(null);
+  let sourceLoaded = $state(false);
 
   let pollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -134,6 +148,31 @@
     }
     loadReferenceSolution();
   }
+
+  // Phase 22: lazy-fetch the owner's source on first expand of the
+  // disclosure (ontoggle fires on every open/close; the guard fetches once).
+  async function onSourceToggle(event: Event): Promise<void> {
+    const open = (event.currentTarget as HTMLDetailsElement).open;
+    if (!open || sourceLoaded || sourceLoading) return;
+    sourceLoading = true;
+    sourceError = null;
+    try {
+      sourceData = await api<SubmissionSource>(`/submissions/${id}/source`);
+      sourceLoaded = true;
+    } catch (e) {
+      // 404 = the submission exists but its stored file is gone (storage
+      // loss) — render it as a notice; the owner can retry by collapsing
+      // and re-expanding (sourceLoaded stays false on failure).
+      sourceError =
+        e instanceof ApiError && e.status === 404
+          ? 'The stored source file is no longer available.'
+          : e instanceof Error
+            ? e.message
+            : 'Failed to load source';
+    } finally {
+      sourceLoading = false;
+    }
+  }
 </script>
 
 <svelte:head><title>Submission — {submission?.statement.title ?? 'Prepass'}</title></svelte:head>
@@ -237,6 +276,28 @@
       </Card>
     </div>
   {/if}
+
+  <!-- Phase 22: the owner-only source view — a native disclosure (collapsed
+       by default), lazy-fetched on first expand, rendered as escaped text in
+       the .pre surface (no HTML injection — Svelte interpolation). -->
+  <div class="stack-item">
+    <Card>
+      <details class="source-details" ontoggle={onSourceToggle}>
+        <summary class="source-summary">Your submitted code</summary>
+        <p class="muted source-note">
+          The exact program you uploaded — visible only to you.
+        </p>
+        {#if sourceLoading}
+          <p class="muted" role="status">Loading…</p>
+        {:else if sourceError}
+          <Alert tone="warning">{sourceError}</Alert>
+        {:else if sourceData}
+          <div class="example-input-label">{sourceData.language.toUpperCase()} source</div>
+          <div class="pre small">{sourceData.content}</div>
+        {/if}
+      </details>
+    </Card>
+  </div>
 
   <div class="stack-item">
     <Card>
@@ -384,6 +445,23 @@
   }
   .reference-note {
     margin: 0 0 var(--space-3);
+  }
+  /* Phase 22 source disclosure — the summary reads as a card heading; the
+     marker stays the native triangle (token-driven colors only). */
+  .source-summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: var(--text-lg);
+    color: var(--color-text);
+  }
+  .source-summary:focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-focus);
+    outline-offset: var(--focus-ring-offset);
+    border-radius: var(--radius-sm);
+  }
+  .source-note {
+    margin: var(--space-2) 0 var(--space-3);
+    font-size: 0.85rem;
   }
   .hide-actions {
     margin-top: var(--space-3);

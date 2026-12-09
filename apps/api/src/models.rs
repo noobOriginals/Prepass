@@ -596,6 +596,17 @@ pub struct SubmissionCreated {
     pub created_at: DateTime<Utc>,
 }
 
+/// Phase 22: the owner-only view of a submission's stored source code
+/// (`GET /api/submissions/{id}/source`). The source is the user's own
+/// upload, stored as text (Phase 5/16) — no hidden subtask data is ever
+/// involved. A missing stored file answers a clear 404 (storage loss),
+/// never a 500.
+#[derive(Debug, Clone, Serialize)]
+pub struct SubmissionSource {
+    pub language: Language,
+    pub content: String,
+}
+
 /// Explicit-prompt reference solution payload (docs/PLAN.md §6). Only ever
 /// returned when the user explicitly asks for it — never in public detail
 /// views.

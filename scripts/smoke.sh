@@ -51,10 +51,15 @@ TOKEN="$(echo "$REGISTER" | jq -r '.token')"
 echo "  registered + got token ✓"
 
 step "creating a statement (python, stdin → echo)"
+# The title carries a per-run timestamp: the Phase 20 quality lint BLOCKS
+# publishing a duplicate title, and the production volume persists between
+# runs (CI wipes it with `down -v`, local runs do not) — a fixed title made
+# every second smoke run on a dirty volume 400 at the publish gate. Same
+# per-run-identity philosophy as the e2e helpers.
 CREATE="$(curl -fsS -X POST "$BASE_URL/api/statements" \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{
-    "title": "Smoke test",
+    "title": "Smoke test '"$(date +%s)"'",
     "statement_md": "Read a line from stdin and echo it back.",
     "language": "python",
     "io_mode": "stdin",

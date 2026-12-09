@@ -197,14 +197,24 @@ pub async fn update_me(
 
     if let Some(new_password) = &payload.new_password {
         // Changing the password requires proving the current one.
-        let current = payload.current_password.as_deref().ok_or_else(|| {
-            ApiError::Unauthorized(
+        //
+        // Phase 22: both failure modes below are 400 (bad_request), NOT
+        // 401 — the caller IS authenticated (a valid session token); the
+        // request's proof-of-possession is what fails. A 401 here would
+        // trip the Phase 10 frontend session machinery (drop the token +
+        // "session expired" redirect) on a mere typo, killing a healthy
+        // session. The session-invalidating paths keep their own codes
+        // (stale tokens → session_expired; the change itself bumps the
+        // version — Phase 10 mechanism, unchanged).
+        let current = payload
+            .current_password
+            .as_deref()
+            .ok_or(ApiError::BadRequest(
                 "current password is required to change the password".to_string(),
-            )
-        })?;
+            ))?;
         let valid = password::verify_password(current, &user.password_hash).unwrap_or(false);
         if !valid {
-            return Err(ApiError::Unauthorized(
+            return Err(ApiError::BadRequest(
                 "current password is incorrect".to_string(),
             ));
         }
@@ -232,7 +242,13 @@ pub async fn update_me(
         .transpose()?
     {
         if handle != user.handle {
-            let taken: Option<(Uuid,)> =
+            // Phase 22 fix: `query_scalar` decodes the SINGLE column — the
+            // bare `Uuid` is the correct type here. The previous
+            // `query_scalar::<_, (Uuid,)>` never decoded (sqlx's tuple
+            // Decode impls start at 2-tuples), so the taken-handle 409 path
+            // 500'd instead — a latent bug this phase's account test was
+            // the first to exercise.
+            let taken: Option<Uuid> =
                 sqlx::query_scalar("SELECT id FROM users WHERE handle = $1 AND id != $2")
                     .bind(&handle)
                     .bind(user.id)
