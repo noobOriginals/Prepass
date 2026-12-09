@@ -59,7 +59,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 24 — Curation v2: editorial review & comments | ✅ Done | `55b6fcb` |
 | 25 — Profiles, contribution history & reputation | ✅ Done | `9b8a55d` |
 | 26 — Favourites & collections | ✅ Done | `7559f64` |
-| 27 — Discussions & community moderation | ✅ Done | _(this commit)_ |
+| 27 — Discussions & community moderation | ✅ Done | `a0e008d` |
 
 **Next up: Phase 28 — Tags & difficulty ratings**
 
