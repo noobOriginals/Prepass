@@ -7,11 +7,18 @@
   import Markdown from '#lib/components/Markdown.svelte';
   import FileBlock from '#lib/components/FileBlock.svelte';
   import RevisionDiffView from '#lib/components/RevisionDiffView.svelte';
+  import CommentThread from '#lib/components/CommentThread.svelte';
+  import QualityPanel from '#lib/components/QualityPanel.svelte';
+  import EditorialChecklist from '#lib/components/EditorialChecklist.svelte';
   import { Alert, Badge, Button, Card, Textarea } from '#lib/components/ui';
+  import { CHECKLIST_ITEMS } from '#lib/types';
   import type {
+    AuthUser,
     AuthorStatement,
+    CurationRequest,
     CurationRequestDetail,
     CurationDecision,
+    EditorialChecklist as EditorialChecklistValue,
     RevisionDetail
   } from '#lib/types';
 
@@ -23,10 +30,27 @@
   let unauthorized = $state(false);
   let error = $state<string | null>(null);
 
+  // The signed-in user (Phase 24): the comment thread needs the viewer id,
+  // and the checklist/quality panels are reviewer-gated (the review page is
+  // also reachable by the statement's OWNER — the API serves them the same
+  // payload — so the role decides what renders here).
+  let user = $state<AuthUser | null>(null);
+  const isReviewer = $derived(user?.role === 'curator' || user?.role === 'admin');
+
   // Decision form.
   let note = $state('');
   let formError = $state<string | null>(null);
   let busy = $state(false);
+
+  // Phase 24: the editorial checklist — the component live-saves it and
+  // reports every change here; the decision carries the current value as
+  // the authoritative snapshot (the spec's "saved with the decision AND
+  // live-savable").
+  let checklist = $state<EditorialChecklistValue | null>(null);
+  const failedChecklistCount = $derived.by(() => {
+    const c = checklist;
+    return c ? CHECKLIST_ITEMS.filter((item) => c[item.key].passed === false).length : 0;
+  });
 
   // Reference solutions — explicit, spoiler-guarded (same stance as the public pages).
   let showReference = $state(false);
@@ -46,7 +70,11 @@
 
   async function load() {
     try {
-      detail = await api<CurationRequestDetail>(`/curation/requests/${id}`);
+      const loaded = await api<CurationRequestDetail>(`/curation/requests/${id}`);
+      // Sync the checklist state BEFORE the detail lands — the
+      // EditorialChecklist initializes from it at mount.
+      checklist = loaded.request.checklist;
+      detail = loaded;
       error = null;
       if (request?.decision === 'pending') {
         note = '';
@@ -70,7 +98,7 @@
       return;
     }
     try {
-      await me();
+      user = await me();
       await load();
     } catch {
       // A 401 already started the /login redirect in the api client — do
@@ -83,16 +111,33 @@
     if (!request || busy) return;
     formError = null;
     const trimmed = note.trim();
-    if (kind === 'reject' && !trimmed) {
-      formError = 'A rejection note is required — it is the feedback the author sees.';
-      return;
+    if (kind === 'reject') {
+      // Phase 24: the free-text note is OPTIONAL — the structured feedback
+      // is the checklist's failed items. Mirror the server gate here for
+      // instant feedback (the API 400s the same case).
+      if (failedChecklistCount === 0) {
+        formError =
+          'Mark at least one checklist item as failed — rejections must be actionable.';
+        return;
+      }
     }
     busy = true;
     error = null;
+    const currentChecklist = checklist;
     try {
       detail = await api<CurationRequestDetail>(`/curation/requests/${id}/${kind}`, {
         method: 'POST',
-        body: { note: trimmed || null }
+        // The checklist rides the decision as the authoritative snapshot
+        // (the live-save PUT may have failed; the decision never loses the
+        // curator's work). null when untouched.
+        body: {
+          note: trimmed || null,
+          checklist:
+            currentChecklist &&
+            CHECKLIST_ITEMS.some((item) => currentChecklist[item.key].passed !== null)
+              ? currentChecklist
+              : null
+        }
       });
     } catch (e) {
       formError = e instanceof Error ? e.message : 'Failed to record the decision';
@@ -274,6 +319,15 @@
     </Card>
   </div>
 
+  {#if isReviewer}
+    <!-- Phase 24 quality panel: validation + lint + revision diff alongside
+         the auto-check. Reviewer-gated (the author's panel does NOT get it —
+         documented); the endpoints' authz was extended to the reviewer scope. -->
+    <div class="stack-item">
+      <QualityPanel slug={stmt.slug} request={detail.request} />
+    </div>
+  {/if}
+
   <div class="stack-item">
     <Card>
       <h2>Statement text</h2>
@@ -372,13 +426,64 @@
     </Card>
   </div>
 
+  {#if isReviewer}
+    {#snippet readOnlyChecklist(req: CurationRequest)}
+      {#if req.checklist}
+        <ul class="checklist-readonly">
+          {#each CHECKLIST_ITEMS as item (item.key)}
+            <li class="checklist-readonly-item">
+              <strong>{item.label}</strong>
+              {#if req.checklist[item.key].passed === true}
+                <Badge tone="success">passed</Badge>
+              {:else if req.checklist[item.key].passed === false}
+                <Badge tone="danger">failed</Badge>
+              {:else}
+                <Badge tone="neutral">not reviewed</Badge>
+              {/if}
+              {#if req.checklist[item.key].note}
+                <div class="muted checklist-note-text">
+                  {req.checklist[item.key].note}
+                </div>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <p class="muted">No checklist recorded.</p>
+      {/if}
+    {/snippet}
+
+    <div class="stack-item">
+      <Card>
+        {#if request?.decision === 'pending'}
+          <!-- Phase 24: the live-savable editorial checklist. Rejecting
+               requires at least one FAILED item — the failed items (+ notes)
+               are the structured author feedback. -->
+          <EditorialChecklist
+            requestId={id}
+            initial={checklist}
+            onchange={(value) => (checklist = value)}
+          />
+        {:else}
+          <h2>Editorial checklist</h2>
+          <p class="muted checklist-intro">
+            The checklist recorded with this decision{detail.request.reviewer_handle
+              ? ` by ${detail.request.reviewer_handle}`
+              : ''}.
+          </p>
+          {@render readOnlyChecklist(detail.request)}
+        {/if}
+      </Card>
+    </div>
+  {/if}
+
   <div class="stack-item">
     <Card>
       <h2>Decision</h2>
       {#if request?.decision === 'pending'}
         <Textarea
           bind:value={note}
-          label="Note to the author"
+          label="Note to the author (optional)"
           rows={3}
           placeholder="Optional note to the author…"
         />
@@ -386,7 +491,11 @@
           <Alert tone="danger">{formError}</Alert>
         {/if}
         <p class="muted decision-help">
-          Rejection requires a note — it is the feedback the author sees. Approval is blocked until the auto-check passes{approveBlocked
+          Phase 24: a rejection requires at least one <strong>failed</strong>
+          checklist item — the failed items (with their notes) are the
+          structured feedback the author sees; this note is an optional
+          addition. Approval does not require a checklist. Approval is blocked
+          until the auto-check passes{approveBlocked
             ? ' — and until the statement is published and open again'
             : ''}.
         </p>
@@ -415,6 +524,17 @@
       {/if}
     </Card>
   </div>
+
+  {#if user}
+    <div class="stack-item">
+      <Card>
+        <!-- Phase 24: the two-way conversation (curator/admin ↔ the request's
+             author). The thread lives on the request scope; the author sees
+             the same thread in their CurationPanel. -->
+        <CommentThread requestId={id} viewerId={user.id} canModerate={isReviewer} />
+      </Card>
+    </div>
+  {/if}
 {/if}
 
 <style>
@@ -488,6 +608,32 @@
   .decision-help {
     margin: var(--space-3) 0 var(--space-2);
     font-size: 0.8rem;
+  }
+  .checklist-intro {
+    margin: var(--space-2) 0 0;
+    font-size: 0.85rem;
+  }
+  .checklist-readonly {
+    list-style: none;
+    margin: var(--space-3) 0 0;
+    padding: 0;
+    display: grid;
+    gap: var(--space-2);
+  }
+  .checklist-readonly-item {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    background: var(--color-surface-sunken);
+    padding: var(--space-2) var(--space-3);
+    font-size: var(--text-sm);
+  }
+  .checklist-note-text {
+    flex-basis: 100%;
+    font-size: var(--text-xs);
   }
   .decision-actions {
     display: flex;

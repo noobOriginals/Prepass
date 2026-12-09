@@ -51,6 +51,17 @@ pub const DEFAULT_STATEMENT_VALIDATE: i32 = 10;
 pub const KEY_STATEMENT_GENERATE: &str = "statement_generate_per_user_hour";
 pub const DEFAULT_STATEMENT_GENERATE: i32 = 5;
 
+/// Config key + seeded default for the Phase 24 curation comment endpoint
+/// (`POST /api/curation/requests/{id}/comments`): every comment is a write
+/// on the request's conversation. Comments are CHEAP writes (no sandbox
+/// work — unlike curation-submit/validation), so the budget is looser than
+/// those, but finite (anti-spam on a two-party thread). Mark-seen and
+/// checklist saves are deliberately NOT rate-limited (idempotent
+/// UI/editor state, not content creation — documented). Seeded in migration
+/// 0011; admin-editable via the same surface.
+pub const KEY_CURATION_COMMENT: &str = "curation_comment_per_user_hour";
+pub const DEFAULT_CURATION_COMMENT: i32 = 20;
+
 /// Reject the caller with 429 when their hourly budget for `key` is
 /// exhausted. The limit is read from `rate_limit_configs` per check; a
 /// missing row (should not happen — migrations seed every key) falls back to
@@ -96,6 +107,7 @@ fn seeded_default(key: &str) -> i32 {
         KEY_CURATION_SUBMIT => DEFAULT_CURATION_SUBMIT,
         KEY_STATEMENT_VALIDATE => DEFAULT_STATEMENT_VALIDATE,
         KEY_STATEMENT_GENERATE => DEFAULT_STATEMENT_GENERATE,
+        KEY_CURATION_COMMENT => DEFAULT_CURATION_COMMENT,
         other => {
             tracing::error!(key = other, "no seeded default for rate-limit key");
             1

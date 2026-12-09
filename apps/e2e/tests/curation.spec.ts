@@ -147,3 +147,137 @@ test('curation path: submit → auto-check → admin promotes → approve → Cu
     page.locator('.pp-alert--success').filter({ hasText: 'Curator-verified' })
   ).toBeVisible();
 });
+
+// Curation v2 (Phase 24): the two-way comment thread (curator comments →
+// the author sees it in their panel → replies → the curator sees the reply)
+// + the structured rejection path (checklist with a failed item → reject →
+// the author sees WHICH items failed and why). Sanitization rides along:
+// the curator's comment carries a markdown feature AND an XSS vector — the
+// thread renders the markdown and the script never executes.
+//
+// Isolation: same contract as the approve spec above — fresh identities
+// (author + a SECOND user promoted to curator), unique slug/title per run,
+// assertions scoped to the run's request/statement.
+test('curation v2: comment exchange + structured rejection', async ({ page, browser }) => {
+  const suffix = runSuffix();
+  const identity = curationIdentity(suffix);
+  // A SEPARATOR user — the curator is NOT the author (the thread is a
+  // two-party conversation between distinct people).
+  const curator = {
+    email: `e2e.curator2.${suffix}@example.com`,
+    handle: `e2ecur2_${suffix}`,
+    password: `e2e-password-${suffix}`,
+    slug: `e2e-unused-${suffix}`,
+    title: `E2E Unused ${suffix}`
+  };
+
+  // ---- 1. the author registers + authors + publishes + submits -------------
+  await registerViaUi(page, identity);
+  await authorViaUi(page, { identity, withReferenceSolution: true });
+  await publishViaUi(page);
+  await expect(page.getByRole('heading', { name: 'Curation', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Submit for curation' }).click();
+  await expect(page.locator('.curation-panel .pp-alert--info')).toContainText(
+    /Auto-check running|Under curator review/
+  );
+
+  // ---- 2. the SEPARATOR user registers, and the admin promotes them -------
+  const curatorCtx = await browser.newContext();
+  try {
+    const curatorPage = await curatorCtx.newPage();
+    await registerViaUi(curatorPage, curator);
+
+    const adminCtx = await browser.newContext();
+    try {
+      const adminPage = await adminCtx.newPage();
+      const admin = adminCredentials();
+      await loginViaUi(adminPage, admin.email, admin.password);
+      await promoteToCuratorViaAdminUi(adminPage, curator.handle);
+    } finally {
+      await adminCtx.close();
+    }
+
+    // ---- 3. the curator opens the review page --------------------------------
+    await curatorPage.goto('/curation');
+    const requestCard = curatorPage
+      .locator('a.card-link')
+      .filter({ hasText: identity.title })
+      .first();
+    await expect(requestCard).toBeVisible();
+    await requestCard.click();
+    await expect(curatorPage).toHaveURL(/\/curation\/[0-9a-f-]+$/);
+
+    // The quality panel renders for the reviewer (validation + lint +
+    // revision-diff sections; this run never validated, so the validation
+    // section shows the "not yet run" state).
+    await expect(curatorPage.locator('.quality-panel')).toBeVisible();
+    await expect(curatorPage.locator('.quality-panel')).toContainText('Validation');
+    await expect(curatorPage.locator('.quality-panel')).toContainText('Quality lint');
+    await expect(curatorPage.locator('.quality-panel')).toContainText(
+      'Changes since the reviewed version'
+    );
+
+    // ---- 4. the curator posts a comment (markdown + an XSS vector) ---------
+    const thread = curatorPage.locator('.comment-thread');
+    await expect(thread).toBeVisible();
+    const malicious =
+      '**curation e2e comment** <script>window.__e2e_pwned = 1</script>';
+    await thread.getByLabel('Comment (markdown supported)').fill(malicious);
+    await thread.getByRole('button', { name: 'Post comment' }).click();
+    // The markdown renders through the sanitized renderer...
+    await expect(thread.locator('.markdown strong')).toContainText('curation e2e comment');
+    // ...and the script NEVER executes (the Phase 13 renderer is the XSS
+    // boundary — no raw-HTML path in the thread component).
+    await expect
+      .poll(async () =>
+        curatorPage.evaluate(() => (window as unknown as Record<string, unknown>).__e2e_pwned)
+      )
+      .toBeUndefined();
+    await expect(thread).toContainText('1 comment');
+
+    // ---- 5. the AUTHOR sees the comment in their panel + replies -----------
+    await page.goto(`/author/statements/${identity.slug}/edit`);
+    const panel = page.locator('.curation-panel');
+    const commentsButton = panel.getByRole('button', { name: /^Comments/ });
+    await expect(commentsButton).toContainText('1'); // the badge count
+    await commentsButton.click();
+    const authorThread = panel.locator('.comment-thread');
+    await expect(authorThread.locator('.markdown strong')).toContainText('curation e2e comment');
+    await authorThread.getByLabel('Comment (markdown supported)').fill('Thanks — noted!');
+    await authorThread.getByRole('button', { name: 'Post comment' }).click();
+    await expect(authorThread).toContainText('2 comments');
+
+    // ---- 6. the curator sees the reply (with the "new" badge) --------------
+    await curatorPage.reload();
+    await expect(curatorPage.locator('.comment-thread')).toContainText('Thanks — noted!');
+    await expect(curatorPage.locator('.comment-thread')).toContainText('1 new');
+
+    // ---- 7. the structured rejection ---------------------------------------
+    // Mark ONE checklist item as failed (the live-save PUT rides along; the
+    // decision also carries the checklist), leave the note EMPTY (Phase 24:
+    // the note is optional — the failed items are the structured core).
+    const exampleItem = curatorPage
+      .locator('.checklist-item')
+      .filter({ hasText: 'Example quality' })
+      .first();
+    await exampleItem.getByRole('button', { name: 'Fail' }).click();
+    await expect(exampleItem).toContainText('failed');
+    await curatorPage.getByRole('button', { name: 'Reject', exact: true }).click();
+    // The rejection succeeds WITHOUT a note (and would 400 with zero failed
+    // items — the API enforces "rejections must be actionable").
+    await expect(
+      curatorPage.locator('.pp-alert--danger').filter({ hasText: 'Rejected' })
+    ).toBeVisible();
+
+    // ---- 8. the author sees the structured feedback -------------------------
+    await page.goto(`/author/statements/${identity.slug}/edit`);
+    const rejectedPanel = page.locator('.curation-panel');
+    await expect(rejectedPanel).toContainText('Rejected');
+    await expect(rejectedPanel).toContainText(
+      'The curator marked these items as failed:'
+    );
+    await expect(rejectedPanel).toContainText('Example quality');
+  } finally {
+    await curatorCtx.close();
+  }
+});

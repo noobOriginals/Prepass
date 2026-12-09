@@ -141,7 +141,9 @@
     // Phase 20: on-demand statement validation (migration 0009).
     statement_validate_per_user_hour: 'Statement validations per user per hour',
     // Phase 23: test-generator runs + stress tests (migration 0010).
-    statement_generate_per_user_hour: 'Generator runs per user per hour'
+    statement_generate_per_user_hour: 'Generator runs per user per hour',
+    // Phase 24: curation comments (migration 0011).
+    curation_comment_per_user_hour: 'Curation comments per user per hour'
   };
 
   async function loadAll() {

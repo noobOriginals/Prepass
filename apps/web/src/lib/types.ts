@@ -324,6 +324,72 @@ export interface CurationRequest {
    * has revisions newer than the pinned one (post-decision edits — pending
    * edits are locked by the Phase 17 pending lock). */
   has_newer_revisions: boolean;
+  /** Phase 24: the editorial checklist recorded on the request — the
+    * curator's five-item review state (live-saved + saved with the decision).
+    * null until a curator records one. On a rejection the FAILED items (+
+    * their notes) are the structured feedback the author sees. */
+  checklist: EditorialChecklist | null;
+  /** Phase 24: the number of (non-deleted) comments on the request — the
+    * in-app comment badge's count. */
+  comment_count: number;
+}
+
+// ---------------------------------------------------------------- curation v2 (Phase 24)
+
+/** One editorial checklist item. `passed` is TRI-STATE: null = not reviewed
+ *  (deliberately distinct from false = failed — the reject gate counts
+ *  FAILED items; an untouched item must never read as a failure). `note` is
+ *  optional curator commentary (capped at 2000 chars server-side); on a
+ *  rejection the failed items' notes are part of the structured author
+ *  feedback. */
+export interface ChecklistItem {
+  passed: boolean | null;
+  note: string | null;
+}
+
+/** The editorial checklist stored on a curation request — five fixed items
+ *  (the spec's closed vocabulary). Keep in sync with
+ *  apps/api/src/models.rs `EditorialChecklist`. */
+export interface EditorialChecklist {
+  clarity: ChecklistItem;
+  example_quality: ChecklistItem;
+  scorer_correctness: ChecklistItem;
+  test_coverage: ChecklistItem;
+  difficulty_fit: ChecklistItem;
+}
+
+/** The five checklist item keys in their fixed display order. */
+export const CHECKLIST_ITEMS: { key: keyof EditorialChecklist; label: string }[] = [
+  { key: 'clarity', label: 'Clarity' },
+  { key: 'example_quality', label: 'Example quality' },
+  { key: 'scorer_correctness', label: 'Scorer correctness' },
+  { key: 'test_coverage', label: 'Test coverage' },
+  { key: 'difficulty_fit', label: 'Difficulty fit' }
+];
+
+/** One curation comment (Phase 24). `body` is markdown TEXT stored verbatim
+ *  — rendered by the Phase 13 sanitized Markdown component (the XSS
+ *  boundary). null when soft-deleted (the API retracts the content with the
+ *  deletion; the UI renders a "[deleted]" placeholder). Flat list per
+ *  request (Phase 24 decision — the `parent_id` threading column is
+ *  reserved, not exposed). */
+export interface CurationComment {
+  id: string;
+  request_id: string;
+  author_id: string;
+  author_handle: string;
+  body: string | null;
+  created_at: string;
+  deleted_at: string | null;
+  deleted_by_handle: string | null;
+}
+
+/** The comment-list payload: the flat thread (chronological) + the caller's
+ *  "new" state for the badge — comments created after the caller's last
+ *  thread view, excluding the caller's own and soft-deleted ones. */
+export interface CurationCommentList {
+  comments: CurationComment[];
+  new_comment_count: number;
 }
 
 /** The curator/author review view of a single request: the pending

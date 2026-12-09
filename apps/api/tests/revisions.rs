@@ -766,14 +766,25 @@ async fn curation_pins_the_current_revision_and_the_indicator_flips() {
     assert_eq!(body["current_revision_no"], 1);
     assert_eq!(body["has_newer_revisions"], false);
 
-    // The curator rejects (note required) — the author may now edit.
+    // The curator rejects (Phase 24: at least one FAILED checklist item —
+    // the structured feedback; the note is the optional extra) — the author
+    // may now edit.
     let curator = register_with_role(&db, "curator").await;
     let request_id = body["id"].as_str().unwrap().to_string();
     let (status, body) = request(
         app_no_redis(&db).router,
         Method::POST,
         &format!("/api/curation/requests/{request_id}/reject"),
-        Some(json!({ "note": "needs work" })),
+        Some(json!({
+            "note": "needs work",
+            "checklist": {
+                "clarity": { "passed": true, "note": null },
+                "example_quality": { "passed": false, "note": null },
+                "scorer_correctness": { "passed": null, "note": null },
+                "test_coverage": { "passed": null, "note": null },
+                "difficulty_fit": { "passed": null, "note": null }
+            }
+        })),
         Some(&curator),
     )
     .await;

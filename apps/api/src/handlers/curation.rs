@@ -1,18 +1,37 @@
-//! Curation workflow (Phase 6): submit-for-curation, auto-check recording,
-//! and curator review (approve / reject).
+//! Curation workflow (Phase 6) + curation v2 (Phase 24): submit-for-curation,
+//! auto-check recording, curator review (approve / reject), the comment
+//! thread, and the editorial checklist.
 //!
 //! Flow (docs/PLAN.md §6):
 //!   author submits (published, user_uploaded statement with reference
 //!   solutions) → auto-check enqueued → worker runs the reference solution(s)
 //!   against ALL subtasks → pending (awaiting curator) or rejected (with the
 //!   failure detail; author may fix and resubmit) → curator approves (the
-//!   statement moves to the Curated category) or rejects (with a note).
+//!   statement moves to the Curated category) or rejects (Phase 24: the
+//!   rejection REQUIRES at least one failed checklist item — the failed
+//!   items + notes are the structured author feedback; the free-text note
+//!   is optional).
+//!
+//! Phase 24 — the conversation + the checklist (migration 0011):
+//!   - Comments: a FLAT per-request thread (migration-0011 decision) between
+//!     the two parties of the request — the submitter and curators/admins
+//!     (the review payload's audience; strangers 404). Markdown bodies
+//!     (sanitized by the frontend renderer — the API stores text), capped,
+//!     soft-deleted, rate-limited via the Phase 10 limiter. The in-app badge
+//!     is the comment count + a per-user "new" state (comment_seen_by map).
+//!   - Checklist: the five editorial items stored on the request
+//!     (curation_requests.checklist) — live-savable (PUT) AND saved with the
+//!     decision; rejection requires failed items → structured feedback.
 //!
 //! Visibility:
 //!   - Submit + author request list: statement owner only.
-//!   - Curator list/detail/approve/reject: curators + admins only.
+//!   - Curator list/detail/approve/reject/checklist: curators + admins only.
 //!   - Curator detail additionally served to the statement owner (reviewer
 //!     sees hidden subtasks + reference solutions; owner already owns them).
+//!   - Comments + checklist + seen-marking: the request scope — curators/
+//!     admins + the request's submitter (same audience as the review
+//!     payload; the hidden-subtask rule keeps all of it out of every public
+//!     surface).
 //!
 //! The auto-check runs in the worker (never on the API host). Hidden subtask
 //! data and reference solutions never leave through the public API; the
@@ -31,8 +50,10 @@ use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::handlers::statements;
 use crate::models::{
-    CurationDecision, CurationDecisionRequest, CurationRequest, CurationRequestDetail,
-    CurationStatus, Language, ReferenceSolution, Role, StatementCategory, StatementStatus,
+    CurationComment, CurationCommentList, CurationCommentRequest, CurationDecision,
+    CurationDecisionRequest, CurationRequest, CurationRequestDetail, CurationStatus,
+    EditorialChecklist, Language, ReferenceSolution, Role, StatementCategory, StatementStatus,
+    MAX_CHECKLIST_NOTE_LEN, MAX_CURATION_COMMENT_LEN,
 };
 use crate::pagination::{Page, Pagination};
 use crate::queue;
@@ -96,6 +117,15 @@ struct RequestRow {
     /// Phase 19: the statement's current revision (correlated subquery —
     /// every statement has a revision baseline, so this is always >= 1).
     current_revision_no: i32,
+    /// Phase 24: the editorial checklist (jsonb — decoded to the typed DTO
+    /// in `request_row_to_dto`; NULL until a curator records one).
+    checklist: Option<serde_json::Value>,
+    /// Phase 24: non-deleted comment count (correlated subquery — the
+    /// in-app badge's count).
+    comment_count: i64,
+    /// Phase 24: the per-user last-view map for the comment badge's "new"
+    /// state (never served in a DTO — internal scope state).
+    comment_seen_by: Option<serde_json::Value>,
 }
 
 // ---------------------------------------------------------------- helpers
@@ -114,8 +144,19 @@ async fn load_statement_by_slug(
     .map_err(ApiError::internal)
 }
 
-fn request_row_to_dto(row: &RequestRow) -> CurationRequest {
-    CurationRequest {
+fn request_row_to_dto(row: &RequestRow) -> Result<CurationRequest, ApiError> {
+    // Typed read — a malformed checklist jsonb fails loudly (500) instead
+    // of silently degrading, the same stance as the validation/generation
+    // DTOs. The column is written only by these handlers (typed DTO →
+    // jsonb), so a decode failure means external tampering.
+    let checklist: Option<EditorialChecklist> = row
+        .checklist
+        .as_ref()
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| ApiError::internal(format!("curation checklist jsonb: {e}")))?;
+
+    Ok(CurationRequest {
         id: row.id,
         statement_id: row.statement_id,
         statement_slug: row.statement_slug.clone(),
@@ -138,7 +179,9 @@ fn request_row_to_dto(row: &RequestRow) -> CurationRequest {
         has_newer_revisions: row
             .revision_no
             .is_some_and(|pinned| row.current_revision_no > pinned),
-    }
+        checklist,
+        comment_count: row.comment_count,
+    })
 }
 
 const REQUEST_SELECT: &str = "
@@ -146,9 +189,11 @@ const REQUEST_SELECT: &str = "
            cr.submitter_id, u.handle AS submitter_handle,
            cr.reviewer_id, ru.handle AS reviewer_handle,
            cr.decision, cr.note, cr.decided_at, cr.reference_solution_passed,
-           cr.created_at, cr.updated_at, cr.revision_no,
+           cr.created_at, cr.updated_at, cr.revision_no, cr.checklist, cr.comment_seen_by,
            (SELECT COALESCE(MAX(sr.revision_no), 0)
-              FROM statement_revisions sr WHERE sr.statement_id = s.id) AS current_revision_no
+              FROM statement_revisions sr WHERE sr.statement_id = s.id) AS current_revision_no,
+           (SELECT COUNT(*) FROM curation_comments cc
+             WHERE cc.request_id = cr.id AND cc.deleted_at IS NULL) AS comment_count
     FROM curation_requests cr
     JOIN statements s ON s.id = cr.statement_id
     JOIN users u ON u.id = cr.submitter_id
@@ -174,7 +219,7 @@ async fn build_detail(
         .await?
         .ok_or_else(|| ApiError::NotFound("statement not found".to_string()))?;
     Ok(CurationRequestDetail {
-        request: request_row_to_dto(request),
+        request: request_row_to_dto(request)?,
         statement,
     })
 }
@@ -327,7 +372,7 @@ pub async fn submit_curation_request(
         .await?
         .ok_or_else(|| ApiError::Internal("curation request vanished after enqueue".to_string()))?;
 
-    Ok((StatusCode::CREATED, Json(request_row_to_dto(&request_row))))
+    Ok((StatusCode::CREATED, Json(request_row_to_dto(&request_row)?)))
 }
 
 /// GET /api/author/statements/{slug}/curation-requests — the owner's
@@ -356,7 +401,10 @@ pub async fn list_my_curation_requests(
     .await
     .map_err(ApiError::internal)?;
 
-    Ok(Json(rows.iter().map(request_row_to_dto).collect()))
+    rows.iter()
+        .map(request_row_to_dto)
+        .collect::<Result<Vec<_>, _>>()
+        .map(Json)
 }
 
 #[derive(Debug, Deserialize)]
@@ -443,8 +491,13 @@ pub async fn list_curation_requests(
         }
     };
 
+    let items = rows
+        .iter()
+        .map(request_row_to_dto)
+        .collect::<Result<Vec<_>, _>>()?;
+
     Ok(Json(Page {
-        items: rows.iter().map(request_row_to_dto).collect(),
+        items,
         page: pagination.page,
         per_page: pagination.per_page,
         total,
@@ -543,6 +596,21 @@ pub async fn approve_curation_request(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    // Phase 24: approval does NOT require a checklist (documented stance —
+    // the checklist is the structured core of a REJECTION's feedback; the
+    // approve path stays unblocked). When the payload carries one, it is
+    // validated (note cap) and saved with the decision.
+    let checklist = match &payload.checklist {
+        Some(checklist) => {
+            validate_checklist_notes(checklist)?;
+            Some(
+                serde_json::to_value(checklist)
+                    .map_err(|e| ApiError::internal(format!("checklist serialize: {e}")))?,
+            )
+        }
+        None => None,
+    };
+
     // Flip the statement to Curated and close the request in one transaction
     // — only if the statement is still a user-uploaded published, OPEN
     // statement awaiting review. The status/closed guards are the race
@@ -566,12 +634,17 @@ pub async fn approve_curation_request(
         ));
     }
 
+    // COALESCE keeps a checklist-less approval from clobbering a checklist
+    // the curator live-saved earlier (the payload checklist, when present,
+    // is the authoritative snapshot).
     sqlx::query(
-        "UPDATE curation_requests SET decision = 'approved', reviewer_id = $2, note = $3, decided_at = now() WHERE id = $1",
+        "UPDATE curation_requests SET decision = 'approved', reviewer_id = $2, note = $3, decided_at = now(), \
+         checklist = COALESCE($4::jsonb, checklist) WHERE id = $1",
     )
     .bind(id)
     .bind(caller.id())
     .bind(note)
+    .bind(checklist)
     .execute(&mut *tx)
     .await
     .map_err(ApiError::internal)?;
@@ -584,8 +657,15 @@ pub async fn approve_curation_request(
     build_detail(&state, &row).await.map(Json)
 }
 
-/// POST /api/curation/requests/{id}/reject — curator/admin. The note is
-/// required; it is the feedback the author will see.
+/// POST /api/curation/requests/{id}/reject — curator/admin.
+///
+/// Phase 24 — structured rejection: the free-text note is OPTIONAL; the
+/// rejection's structured feedback is the editorial checklist's FAILED items
+/// (+ their notes), and rejecting with ZERO failed items is a 400 —
+/// "rejections must be actionable". The effective checklist is the payload's
+/// (when present) or the one live-saved on the request; the effective
+/// checklist is persisted with the decision so the author sees exactly which
+/// items failed and why (via the request DTO — author list / review payload).
 ///
 /// Phase 18: rejection deliberately does NOT require the statement to be
 /// published (or open). The reachable case: the author unpublished the
@@ -601,17 +681,44 @@ pub async fn reject_curation_request(
     let caller = AuthUser::from_headers(&state, &headers).await?;
     let row = load_pending_request_for_review(&state, &caller, id).await?;
 
+    // Phase 24: the structured gate — at least one FAILED checklist item.
+    // The payload's checklist wins over the stored one (the review page
+    // live-saves, but the decision carries the authoritative snapshot — a
+    // note typed but not yet saved still counts).
+    let effective: Option<EditorialChecklist> = match &payload.checklist {
+        Some(checklist) => {
+            validate_checklist_notes(checklist)?;
+            Some(checklist.clone())
+        }
+        None => row
+            .checklist
+            .as_ref()
+            .map(|v| serde_json::from_value::<EditorialChecklist>(v.clone()))
+            .transpose()
+            .map_err(|e| ApiError::internal(format!("curation checklist jsonb: {e}")))?,
+    };
+    let effective = effective.ok_or_else(|| {
+        ApiError::BadRequest(
+            "mark at least one checklist item as failed — rejections must be actionable"
+                .to_string(),
+        )
+    })?;
+    if !effective.has_failures() {
+        return Err(ApiError::BadRequest(
+            "mark at least one checklist item as failed — rejections must be actionable"
+                .to_string(),
+        ));
+    }
+    let checklist_json = serde_json::to_value(&effective)
+        .map_err(|e| ApiError::internal(format!("checklist serialize: {e}")))?;
+
+    // The free-text note remains as an OPTIONAL additional field (Phase 24:
+    // the failed items are the structured core; the note supplements).
     let note = payload
         .note
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            ApiError::BadRequest(
-                "a rejection note is required — it is the feedback the author sees".to_string(),
-            )
-        })?
-        .to_string();
+        .filter(|s| !s.is_empty());
 
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
 
@@ -635,11 +742,13 @@ pub async fn reject_curation_request(
     }
 
     sqlx::query(
-        "UPDATE curation_requests SET decision = 'rejected', reviewer_id = $2, note = $3, decided_at = now() WHERE id = $1",
+        "UPDATE curation_requests SET decision = 'rejected', reviewer_id = $2, note = $3, decided_at = now(), \
+         checklist = $4::jsonb WHERE id = $1",
     )
     .bind(id)
     .bind(caller.id())
-    .bind(&note)
+    .bind(note)
+    .bind(checklist_json)
     .execute(&mut *tx)
     .await
     .map_err(ApiError::internal)?;
@@ -654,4 +763,387 @@ pub async fn reject_curation_request(
 
 fn require_reviewer(caller: &AuthUser) -> Result<(), ApiError> {
     caller.require_role(&[Role::Curator, Role::Admin])
+}
+
+// ---------------------------------------------------------------- Phase 24: comments + checklist
+
+/// Validate every checklist item's note against the cap (Phase 24). The
+/// item KEYS are the stable vocabulary the author feedback renders in order.
+fn validate_checklist_notes(checklist: &EditorialChecklist) -> Result<(), ApiError> {
+    let violations = checklist.note_violations();
+    if violations.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::BadRequest(format!(
+        "checklist note exceeds {MAX_CHECKLIST_NOTE_LEN} characters: {}",
+        violations.join(", ")
+    )))
+}
+
+/// Load the request for the comment/checklist/seen scope: curators/admins,
+/// or the request's SUBMITTER — the two parties of the conversation (the
+/// same audience as the review payload). Strangers get the same 404 as a
+/// missing request (existence is not leaked).
+async fn load_request_in_scope(
+    state: &AppState,
+    caller: &AuthUser,
+    id: Uuid,
+) -> Result<RequestRow, ApiError> {
+    let row = load_request_row(state, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("curation request not found".to_string()))?;
+
+    let is_reviewer = matches!(caller.0.role, Role::Curator | Role::Admin);
+    let is_submitting_party = row.submitter_id == caller.id();
+    if !is_reviewer && !is_submitting_party {
+        // Existence is not leaked to unrelated users.
+        return Err(ApiError::NotFound("curation request not found".to_string()));
+    }
+
+    Ok(row)
+}
+
+#[derive(sqlx::FromRow)]
+struct CommentRow {
+    id: Uuid,
+    request_id: Uuid,
+    author_id: Uuid,
+    author_handle: String,
+    /// NULL when soft-deleted — the API retracts the content with the
+    /// deletion (the row stays for the audit trail; the UI shows
+    /// "[deleted]").
+    body: Option<String>,
+    created_at: DateTime<Utc>,
+    deleted_at: Option<DateTime<Utc>>,
+    deleted_by_handle: Option<String>,
+}
+
+const COMMENT_SELECT: &str = "
+    SELECT cc.id, cc.request_id, cc.author_id, u.handle AS author_handle,
+           CASE WHEN cc.deleted_at IS NULL THEN cc.body ELSE NULL END AS body,
+           cc.created_at, cc.deleted_at, du.handle AS deleted_by_handle
+    FROM curation_comments cc
+    JOIN users u ON u.id = cc.author_id
+    LEFT JOIN users du ON du.id = cc.deleted_by
+";
+
+fn comment_dto(row: &CommentRow) -> CurationComment {
+    CurationComment {
+        id: row.id,
+        request_id: row.request_id,
+        author_id: row.author_id,
+        author_handle: row.author_handle.clone(),
+        body: row.body.clone(),
+        created_at: row.created_at,
+        deleted_at: row.deleted_at,
+        deleted_by_handle: row.deleted_by_handle.clone(),
+    }
+}
+
+/// The caller's last thread view from `curation_requests.comment_seen_by`
+/// (the `{user_id: rfc3339}` map — migration 0011). The map is written ONLY
+/// by the mark-seen endpoint (always well-formed); a decode failure degrades
+/// to "never seen" with a warning rather than 500ing a badge read.
+fn seen_at_for(seen: &Option<serde_json::Value>, user_id: Uuid) -> Option<DateTime<Utc>> {
+    let map: std::collections::HashMap<String, String> = match seen {
+        Some(v) => serde_json::from_value(v.clone()).unwrap_or_else(|e| {
+            tracing::warn!(err = %e, "malformed comment_seen_by map; treating as empty");
+            std::collections::HashMap::new()
+        }),
+        None => std::collections::HashMap::new(),
+    };
+    map.get(&user_id.to_string())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}
+
+/// GET /api/curation/requests/{id}/comments — the flat thread
+/// (chronological) and the caller's "new" state for the badge: comments
+/// created after the caller's last view, excluding the caller's own and
+/// soft-deleted ones. Scope: curators/admins and the request's submitter
+/// (strangers 404).
+pub async fn list_curation_comments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<CurationCommentList>, ApiError> {
+    let caller = AuthUser::from_headers(&state, &headers).await?;
+    let row = load_request_in_scope(&state, &caller, id).await?;
+
+    let comments = sqlx::query_as::<_, CommentRow>(&format!(
+        "{COMMENT_SELECT} WHERE cc.request_id = $1 ORDER BY cc.created_at ASC, cc.id ASC"
+    ))
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let last_seen = seen_at_for(&row.comment_seen_by, caller.id());
+    let new_comment_count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM curation_comments \
+         WHERE request_id = $1 AND deleted_at IS NULL AND author_id <> $2 \
+           AND ($3::timestamptz IS NULL OR created_at > $3)",
+    )
+    .bind(id)
+    .bind(caller.id())
+    .bind(last_seen)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(CurationCommentList {
+        comments: comments.iter().map(comment_dto).collect(),
+        new_comment_count,
+    }))
+}
+
+/// POST /api/curation/requests/{id}/comments — post a comment (both sides:
+/// the submitter and curators/admins). Body: markdown text, non-empty after
+/// trim, capped at `MAX_CURATION_COMMENT_LEN` (the Phase 13 sanitized
+/// renderer is the XSS boundary — the API stores text verbatim). Rate-
+/// limited via the Phase 10 limiter (every comment is a write).
+pub async fn post_curation_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<CurationCommentRequest>,
+) -> Result<(StatusCode, Json<CurationComment>), ApiError> {
+    let caller = AuthUser::from_headers(&state, &headers).await?;
+    // Scope check only — the request row itself is not needed here.
+    load_request_in_scope(&state, &caller, id).await?;
+
+    let body = payload.body.trim();
+    if body.is_empty() {
+        return Err(ApiError::BadRequest(
+            "a comment body is required".to_string(),
+        ));
+    }
+    if body.chars().count() > MAX_CURATION_COMMENT_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "comment body exceeds {MAX_CURATION_COMMENT_LEN} characters"
+        )));
+    }
+
+    // Per-user hourly budget (Phase 10 limiter) — checked AFTER the input
+    // validation (a 400 costs the caller nothing, the Phase 10 ordering) and
+    // BEFORE the row is created.
+    rate_limit::enforce(&state, caller.id(), rate_limit::KEY_CURATION_COMMENT).await?;
+
+    let body = body.to_string();
+    let comment_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO curation_comments (request_id, author_id, body) \
+         VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(id)
+    .bind(caller.id())
+    .bind(&body)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let comment = sqlx::query_as::<_, CommentRow>(&format!("{COMMENT_SELECT} WHERE cc.id = $1"))
+        .bind(comment_id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok((StatusCode::CREATED, Json(comment_dto(&comment))))
+}
+
+/// DELETE /api/curation/requests/{id}/comments/{comment_id} — SOFT delete.
+///
+/// Rule (documented): the comment's AUTHOR, or a curator/admin on the
+/// request's scope. The row is kept (deleted_at/deleted_by set); the API
+/// serves it with body = null from then on (deletion retracts the content);
+/// the UI renders "[deleted]". Out-of-scope callers and already-deleted
+/// comments answer the same 404 (existence not leaked); an IN-scope caller
+/// without the right (the submitter on someone else's comment) gets a clear
+/// 403 — the comment is visible in their thread. Not rate-limited: a delete
+/// is not content creation (and is idempotent-by-404 after the first).
+pub async fn delete_curation_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, comment_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<CurationComment>, ApiError> {
+    let caller = AuthUser::from_headers(&state, &headers).await?;
+    // Scope check only — the request row itself is not needed here (the
+    // comment's own request_id is validated below).
+    load_request_in_scope(&state, &caller, id).await?;
+
+    // The comment must belong to the request in the path (a mismatch is a
+    // 404, never a cross-request leak).
+    let existing: Option<(Uuid, Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT request_id, author_id, deleted_at FROM curation_comments WHERE id = $1",
+    )
+    .bind(comment_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let (request_id, author_id, deleted_at) =
+        existing.ok_or_else(|| ApiError::NotFound("comment not found".to_string()))?;
+    if request_id != id {
+        return Err(ApiError::NotFound("comment not found".to_string()));
+    }
+    if deleted_at.is_some() {
+        // Already soft-deleted — invisible from here on.
+        return Err(ApiError::NotFound("comment not found".to_string()));
+    }
+
+    let is_reviewer = matches!(caller.0.role, Role::Curator | Role::Admin);
+    let is_own_comment = author_id == caller.id();
+    if !is_reviewer && !is_own_comment {
+        // The caller reached here WITHIN the request scope (the scope gate
+        // above) — i.e. the submitter — but is neither the comment's author
+        // nor a reviewer. The comment is visible in their thread, so a clear
+        // 403 (not an existence-hiding 404).
+        return Err(ApiError::Forbidden(
+            "only the comment's author or a curator/admin can delete it".to_string(),
+        ));
+    }
+
+    sqlx::query("UPDATE curation_comments SET deleted_at = now(), deleted_by = $2 WHERE id = $1")
+        .bind(comment_id)
+        .bind(caller.id())
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+
+    let comment = sqlx::query_as::<_, CommentRow>(&format!("{COMMENT_SELECT} WHERE cc.id = $1"))
+        .bind(comment_id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(comment_dto(&comment)))
+}
+
+/// POST /api/curation/requests/{id}/comments/seen — mark the caller's thread
+/// view as "now" (the badge's "new" state: comments created after this
+/// timestamp, excluding the caller's own, stop counting). Scope: the request
+/// scope (curators/admins + submitter). NOT rate-limited — an idempotent
+/// UI-state update, not content creation (documented). The response is the
+/// refreshed list (new_comment_count is 0 right after marking).
+pub async fn mark_curation_comments_seen(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<CurationCommentList>, ApiError> {
+    let caller = AuthUser::from_headers(&state, &headers).await?;
+    // Scope check only — the request row itself is not needed here.
+    load_request_in_scope(&state, &caller, id).await?;
+
+    let now = Utc::now().to_rfc3339();
+    // Atomic jsonb merge — concurrent markers for different users never
+    // clobber each other's entries.
+    sqlx::query(
+        "UPDATE curation_requests \
+         SET comment_seen_by = COALESCE(comment_seen_by, '{}'::jsonb) || jsonb_build_object($2::text, $3::text) \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(caller.id().to_string())
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    // Refreshed list — same queries as the list endpoint (the seen map now
+    // carries the caller's fresh timestamp, so the new count recomputes to
+    // 0 for them).
+    let seen_row = sqlx::query_scalar::<_, Option<serde_json::Value>>(
+        "SELECT comment_seen_by FROM curation_requests WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let last_seen = seen_at_for(&seen_row, caller.id());
+
+    let comments = sqlx::query_as::<_, CommentRow>(&format!(
+        "{COMMENT_SELECT} WHERE cc.request_id = $1 ORDER BY cc.created_at ASC, cc.id ASC"
+    ))
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let new_comment_count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM curation_comments \
+         WHERE request_id = $1 AND deleted_at IS NULL AND author_id <> $2 \
+           AND ($3::timestamptz IS NULL OR created_at > $3)",
+    )
+    .bind(id)
+    .bind(caller.id())
+    .bind(last_seen)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(CurationCommentList {
+        comments: comments.iter().map(comment_dto).collect(),
+        new_comment_count,
+    }))
+}
+
+/// PUT /api/curation/requests/{id}/checklist — live-save the editorial
+/// checklist (Phase 24: "updated as the curator works"; the decision ALSO
+/// carries the checklist as the authoritative snapshot). Curators/admins
+/// ONLY (the checklist is the curator's editorial tool — the author sees the
+/// failed items on rejection, never the working state). Pending-only: a
+/// decided request is read-only (409). Not rate-limited — an editor state
+/// update, not content creation (documented).
+///
+/// Authz (existence-hiding): out-of-scope callers get the same 404 as a
+/// missing request (the module's convention for request-scoped endpoints —
+/// a stranger cannot tell an existing request from a missing one); the
+/// request's SUBMITTER is in scope but not a reviewer → a clear 403 (the
+/// approve/reject precedent for privileged actions on in-scope resources).
+pub async fn update_curation_checklist(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<EditorialChecklist>,
+) -> Result<Json<CurationRequest>, ApiError> {
+    let caller = AuthUser::from_headers(&state, &headers).await?;
+
+    let row = load_request_row(&state, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("curation request not found".to_string()))?;
+
+    // Scope BEFORE payload validation — an auth failure is never masked by
+    // a 400 (and a 400 here reveals nothing about the request either way).
+    let is_reviewer = matches!(caller.0.role, Role::Curator | Role::Admin);
+    if !is_reviewer {
+        if row.submitter_id != caller.id() {
+            // Out of scope — existence is not leaked (same 404 shape as a
+            // missing request).
+            return Err(ApiError::NotFound("curation request not found".to_string()));
+        }
+        // In scope (the submitter) but not a reviewer.
+        return Err(ApiError::Forbidden(
+            "only curators and admins can save the editorial checklist".to_string(),
+        ));
+    }
+    validate_checklist_notes(&payload)?;
+
+    if row.decision != CurationDecision::Pending {
+        return Err(ApiError::Conflict(
+            "this curation request has already been reviewed".to_string(),
+        ));
+    }
+
+    let checklist = serde_json::to_value(&payload)
+        .map_err(|e| ApiError::internal(format!("checklist serialize: {e}")))?;
+    sqlx::query("UPDATE curation_requests SET checklist = $2::jsonb WHERE id = $1")
+        .bind(id)
+        .bind(checklist)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+
+    let row = load_request_row(&state, id)
+        .await?
+        .ok_or_else(|| ApiError::Internal("curation request vanished".to_string()))?;
+    request_row_to_dto(&row).map(Json)
 }

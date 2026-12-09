@@ -1,11 +1,14 @@
-//! Curation workflow integration tests (Phase 6).
+//! Curation workflow integration tests (Phase 6; rejection feedback
+//! restructured in Phase 24).
 //!
 //! Exercises the submit-for-curation flow, the auto-check recording hooks,
 //! and the curator approve/reject pipeline end to end. The auto-check itself
 //! runs in the worker (Docker) and is covered by the worker's own tests;
 //! these tests cover the API contract: visibility rules, one-pending-per-
-//! statement, approve flips the statement to Curated, rejection requires a
-//! note, and the submit path rolls back when the queue is unavailable.
+//! statement, approve flips the statement to Curated, rejection requires at
+//! least one FAILED editorial-checklist item (Phase 24 — the free-text note
+//! is optional; the failed items are the structured author feedback), and
+//! the submit path rolls back when the queue is unavailable.
 
 use axum::{
     body::Body,
@@ -1014,8 +1017,12 @@ async fn approve_409_when_not_pending() {
 
 // ---------------------------------------------------------------- reject
 
+/// Phase 24: a rejection requires at least one FAILED checklist item —
+/// "rejections must be actionable". No checklist at all, or one with zero
+/// failed items (all passed / all untouched), is a 400. (The free-text note
+/// is optional since Phase 24 — the failed items are the structured core.)
 #[tokio::test]
-async fn reject_requires_note() {
+async fn reject_requires_failed_checklist_items() {
     let Some(db) = TestDb::new().await else {
         eprintln!("skipping: DATABASE_URL is not set or unreachable");
         return;
@@ -1027,18 +1034,79 @@ async fn reject_requires_note() {
     set_pending(&db, id).await;
 
     let (curator_token, _) = register_curator(&db).await;
-    let (status, _body) = request(
+    let uri = format!("/api/curation/requests/{request_id}/reject");
+
+    // No checklist anywhere (no payload, nothing stored) → 400.
+    let (status, body) = request(
         app_no_redis(&db).router,
         Method::POST,
-        &format!("/api/curation/requests/{request_id}/reject"),
-        Some(json!({ "note": "" })),
+        &uri,
+        Some(json!({ "note": "looks fine to me" })),
         Some(&curator_token),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "reject without any checklist must 400: {body}"
+    );
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("rejections must be actionable"));
+
+    // A checklist with zero FAILED items (all passed) → 400.
+    let all_passed = json!({
+        "clarity": { "passed": true, "note": null },
+        "example_quality": { "passed": true, "note": null },
+        "scorer_correctness": { "passed": true, "note": null },
+        "test_coverage": { "passed": true, "note": null },
+        "difficulty_fit": { "passed": true, "note": null }
+    });
+    let (status, body) = request(
+        app_no_redis(&db).router,
+        Method::POST,
+        &uri,
+        Some(json!({ "checklist": all_passed })),
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "reject with zero failed items must 400: {body}"
+    );
+
+    // An untouched checklist (all null) → also zero failed → 400 (an
+    // untouched item must never read as a failure — tri-state passed).
+    let untouched = json!({
+        "clarity": { "passed": null, "note": null },
+        "example_quality": { "passed": null, "note": null },
+        "scorer_correctness": { "passed": null, "note": null },
+        "test_coverage": { "passed": null, "note": null },
+        "difficulty_fit": { "passed": null, "note": null }
+    });
+    let (status, body) = request(
+        app_no_redis(&db).router,
+        Method::POST,
+        &uri,
+        Some(json!({ "checklist": untouched })),
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "reject with an untouched checklist must 400: {body}"
+    );
     db.cleanup().await;
 }
 
+/// Phase 24: the happy rejection path — the payload carries a checklist with
+/// a FAILED item (+ note); the rejection succeeds, the checklist is persisted
+/// with the decision, and the AUTHOR sees the structured feedback (the
+/// failed items + notes) via the request DTO. The free-text note remains as
+/// an optional additional field.
 #[tokio::test]
 async fn reject_happy_path_returns_to_author_with_feedback() {
     let Some(db) = TestDb::new().await else {
@@ -1056,7 +1124,16 @@ async fn reject_happy_path_returns_to_author_with_feedback() {
         app_no_redis(&db).router,
         Method::POST,
         &format!("/api/curation/requests/{request_id}/reject"),
-        Some(json!({ "note": "hidden subtask 3 is too easy — tighten it up" })),
+        Some(json!({
+            "note": "hidden subtask 3 is too easy — tighten it up",
+            "checklist": {
+                "clarity": { "passed": true, "note": null },
+                "example_quality": { "passed": false, "note": "the example does not show the negative case" },
+                "scorer_correctness": { "passed": false, "note": null },
+                "test_coverage": { "passed": null, "note": null },
+                "difficulty_fit": { "passed": true, "note": null }
+            }
+        })),
         Some(&curator_token),
     )
     .await;
@@ -1066,6 +1143,20 @@ async fn reject_happy_path_returns_to_author_with_feedback() {
         body["request"]["note"],
         "hidden subtask 3 is too easy — tighten it up"
     );
+    // The checklist is persisted with the decision (the structured core).
+    assert_eq!(
+        body["request"]["checklist"]["example_quality"]["passed"],
+        false
+    );
+    assert_eq!(
+        body["request"]["checklist"]["example_quality"]["note"],
+        "the example does not show the negative case"
+    );
+    assert_eq!(
+        body["request"]["checklist"]["scorer_correctness"]["passed"],
+        false
+    );
+    assert_eq!(body["request"]["checklist"]["clarity"]["passed"], true);
 
     let (category, curation_status): (String, String) = sqlx::query_as(
         "SELECT category::text, curation_status::text FROM statements WHERE id = $1",
@@ -1080,7 +1171,8 @@ async fn reject_happy_path_returns_to_author_with_feedback() {
     );
     assert_eq!(curation_status, "rejected");
 
-    // The author sees the rejection note via the author list.
+    // The author sees the structured feedback via the author list: the note
+    // AND the checklist (which items failed + why).
     let (status, body) = request(
         app_no_redis(&db).router,
         Method::GET,
@@ -1097,6 +1189,11 @@ async fn reject_happy_path_returns_to_author_with_feedback() {
     assert_eq!(
         body[0]["note"],
         "hidden subtask 3 is too easy — tighten it up"
+    );
+    assert_eq!(body[0]["checklist"]["example_quality"]["passed"], false);
+    assert_eq!(
+        body[0]["checklist"]["example_quality"]["note"],
+        "the example does not show the negative case"
     );
 
     db.cleanup().await;

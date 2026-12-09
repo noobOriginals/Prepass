@@ -1840,3 +1840,350 @@ async fn migration_0010_generation_jsonb_deserializes_into_the_rust_dto() {
         .await;
     }
 }
+
+#[tokio::test]
+async fn migration_0011_applies_on_a_database_with_data_and_enforces_its_rules() {
+    dotenvy::dotenv().ok();
+    let Some(base_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    let database = format!(
+        "prepass_schema_0011_test_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before UNIX epoch")
+            .as_nanos()
+    );
+    let admin = sqlx::PgPool::connect(&with_database(&base_url, "postgres"))
+        .await
+        .expect("connect to maintenance db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{database}""#))
+        .execute(&admin)
+        .await
+        .expect("create throwaway db");
+    drop(admin);
+
+    let url = with_database(&base_url, &database);
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to throwaway db");
+
+    // --- stage 1: apply migrations 0001–0010 only (the pre-Phase-24 schema).
+    let staged_dir = std::env::temp_dir().join(format!(
+        "prepass-schema-staged-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&staged_dir).expect("create staged migrations dir");
+    for name in [
+        "0001_init.sql",
+        "0002_judging.sql",
+        "0003_curation.sql",
+        "0004_submissions_failure_reason.sql",
+        "0005_sessions_audit_rate_limits.sql",
+        "0006_languages_rust_c_go.sql",
+        "0007_statement_integrity.sql",
+        "0008_revisions.sql",
+        "0009_statement_validations.sql",
+        "0010_test_generators.sql",
+    ] {
+        std::fs::copy(migrations_dir().join(name), staged_dir.join(name))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    sqlx::migrate::Migrator::new(staged_dir.clone())
+        .await
+        .expect("load staged migrations")
+        .run(&pool)
+        .await
+        .expect("apply migrations 0001-0010");
+
+    // --- stage 2: pre-Phase-24 data (a request that 0011 must not touch).
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v24@example.com', 'hash', 'v24', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert user");
+    let statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v24-target', 't24', '# t24', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v24@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert statement");
+    let request_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO curation_requests (statement_id, submitter_id, decision)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v24@example.com'), 'pending')
+         RETURNING id",
+    )
+    .bind(statement_id)
+    .fetch_one(&pool)
+    .await
+    .expect("insert curation request");
+
+    // --- stage 3: apply the full migration set — only 0011 runs.
+    sqlx::migrate::Migrator::new(migrations_dir())
+        .await
+        .expect("load migrations")
+        .run(&pool)
+        .await
+        .expect("apply migration 0011 on a database with data");
+
+    // The new request columns exist and are nullable (additive — the
+    // pre-existing request keeps NULLs).
+    let (checklist, seen): (Option<serde_json::Value>, Option<serde_json::Value>) =
+        sqlx::query_as("SELECT checklist, comment_seen_by FROM curation_requests WHERE id = $1")
+            .bind(request_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read new request columns");
+    assert!(checklist.is_none());
+    assert!(seen.is_none());
+
+    // The rate-limit key is seeded (the comment endpoints' budget).
+    let limit: Option<i32> = sqlx::query_scalar(
+        "SELECT value FROM rate_limit_configs WHERE key = 'curation_comment_per_user_hour'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read rate-limit key");
+    assert_eq!(limit, Some(20));
+
+    // A comment inserts fine...
+    sqlx::query(
+        "INSERT INTO curation_comments (request_id, author_id, body)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v24@example.com'), 'hello **world**')",
+    )
+    .bind(request_id)
+    .execute(&pool)
+    .await
+    .expect("insert comment");
+
+    // ...the body CHECK rejects an empty body and an over-cap body (the
+    // API's bounds as DB backstops).
+    for bad_body in ["", &"x".repeat(10_001)] {
+        let bad = sqlx::query(
+            "INSERT INTO curation_comments (request_id, author_id, body)
+             VALUES ($1, (SELECT id FROM users WHERE email = 'v24@example.com'), $2)",
+        )
+        .bind(request_id)
+        .bind(bad_body)
+        .execute(&pool)
+        .await;
+        assert!(
+            bad.is_err(),
+            "body of length {} must violate the 1..=10000 CHECK",
+            bad_body.len()
+        );
+    }
+    // Exactly at the cap passes.
+    sqlx::query(
+        "INSERT INTO curation_comments (request_id, author_id, body)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v24@example.com'), $2)",
+    )
+    .bind(request_id)
+    .bind("y".repeat(10_000))
+    .execute(&pool)
+    .await
+    .expect("cap-length body must insert");
+
+    // The reserved threading column accepts a parent (flat Phase 24 never
+    // sets it, but the FK must be live for a future threaded adoption).
+    let parent_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM curation_comments WHERE body = 'hello **world**'")
+            .fetch_one(&pool)
+            .await
+            .expect("read parent comment");
+    sqlx::query(
+        "INSERT INTO curation_comments (request_id, author_id, parent_id, body)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v24@example.com'), $2, 'a reply')",
+    )
+    .bind(request_id)
+    .bind(parent_id)
+    .execute(&pool)
+    .await
+    .expect("parent_id self-FK must accept a child");
+
+    // The thread index exists (the list query's ORDER BY is an index scan).
+    let idx: Option<String> = sqlx::query_scalar(
+        "SELECT indexname FROM pg_indexes \
+         WHERE tablename = 'curation_comments' AND indexname = 'curation_comments_request_created_idx'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    assert!(
+        idx.is_some(),
+        "the (request_id, created_at) index must exist"
+    );
+
+    // author_id RESTRICT: the author of a comment cannot be deleted while
+    // the row exists (the users-are-never-deleted stance). The commenting
+    // user is DIFFERENT from the submitter — the submitter's
+    // users→curation_requests CASCADE would otherwise remove the comment
+    // rows before the RESTRICT check ever saw them (a vacuous test).
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v24commenter@example.com', 'hash', 'v24commenter', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert commenter");
+    sqlx::query(
+        "INSERT INTO curation_comments (request_id, author_id, body)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v24commenter@example.com'), 'authored by user two')",
+    )
+    .bind(request_id)
+    .execute(&pool)
+    .await
+    .expect("insert commenter's comment");
+    let restrict = sqlx::query("DELETE FROM users WHERE email = 'v24commenter@example.com'")
+        .execute(&pool)
+        .await;
+    assert!(
+        restrict.is_err(),
+        "comment author_id must be ON DELETE RESTRICT"
+    );
+
+    // The request cascade removes the comments (no orphans).
+    sqlx::query("DELETE FROM curation_requests WHERE id = $1")
+        .bind(request_id)
+        .execute(&pool)
+        .await
+        .expect("delete request");
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM curation_comments")
+        .fetch_one(&pool)
+        .await
+        .expect("count comments");
+    assert_eq!(remaining, 0, "the request cascade must remove its comments");
+
+    let _ = std::fs::remove_dir_all(&staged_dir);
+    if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {
+        let _ = sqlx::query(&format!(
+            r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
+        ))
+        .execute(&admin)
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn migration_0011_checklist_jsonb_deserializes_into_the_rust_dto() {
+    use prepass_api::models::EditorialChecklist;
+
+    dotenvy::dotenv().ok();
+    let Some(base_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    let database = format!(
+        "prepass_schema_0011_dto_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before UNIX epoch")
+            .as_nanos()
+    );
+    let admin = sqlx::PgPool::connect(&with_database(&base_url, "postgres"))
+        .await
+        .expect("connect to maintenance db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{database}""#))
+        .execute(&admin)
+        .await
+        .expect("create throwaway db");
+    drop(admin);
+
+    let url = with_database(&base_url, &database);
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to throwaway db");
+
+    sqlx::migrate::Migrator::new(migrations_dir())
+        .await
+        .expect("load migrations")
+        .run(&pool)
+        .await
+        .expect("apply migrations");
+
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v24dto@example.com', 'hash', 'v24dto', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert user");
+    let statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v24dto-target', 't24-dto', '# t24', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v24dto@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert statement");
+
+    // The SQL-built checklist in the EXACT shape the API persists (the
+    // typed DTO → jsonb seam — protects every stored checklist from a key
+    // rename). Tri-state passed + optional notes, all five fixed keys.
+    sqlx::query(
+        r#"INSERT INTO curation_requests (statement_id, submitter_id, decision, checklist)
+           VALUES (
+             $1, (SELECT id FROM users WHERE email = 'v24dto@example.com'), 'pending',
+             '{
+               "clarity": { "passed": true, "note": null },
+               "example_quality": { "passed": false, "note": "the example does not show the negative case" },
+               "scorer_correctness": { "passed": false, "note": null },
+               "test_coverage": { "passed": null, "note": null },
+               "difficulty_fit": { "passed": true, "note": "fits the intended difficulty" }
+             }'::jsonb
+           )"#,
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert request with checklist");
+
+    let checklist_json: serde_json::Value =
+        sqlx::query_scalar("SELECT checklist FROM curation_requests WHERE statement_id = $1")
+            .bind(statement_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read checklist json");
+
+    let checklist: EditorialChecklist =
+        serde_json::from_value(checklist_json.clone()).unwrap_or_else(|e| {
+            panic!(
+                "the API-shaped checklist jsonb must deserialize into EditorialChecklist: {e}\n{checklist_json}"
+            )
+        });
+    assert_eq!(checklist.clarity.passed, Some(true));
+    assert_eq!(checklist.example_quality.passed, Some(false));
+    assert_eq!(
+        checklist.example_quality.note.as_deref(),
+        Some("the example does not show the negative case")
+    );
+    assert_eq!(checklist.scorer_correctness.passed, Some(false));
+    assert!(checklist.scorer_correctness.note.is_none());
+    assert_eq!(checklist.test_coverage.passed, None, "tri-state: untouched");
+    assert_eq!(checklist.difficulty_fit.passed, Some(true));
+
+    // The failed-items helper (the reject gate + the author feedback) agrees
+    // with the stored shape.
+    let failed = checklist.failed_items();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].0, "example_quality");
+    assert_eq!(failed[1].0, "scorer_correctness");
+    assert!(checklist.has_failures());
+
+    if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {
+        let _ = sqlx::query(&format!(
+            r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
+        ))
+        .execute(&admin)
+        .await;
+    }
+}

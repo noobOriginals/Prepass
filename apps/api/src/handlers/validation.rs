@@ -19,12 +19,21 @@
 //!     (error-severity findings 400 with structured findings; warnings
 //!     pass).
 //!
-//! Authorization: owner-only for all three (existence-hiding — non-owners
-//! get the same 404 as a missing statement). Hidden-data rule: the
-//! per-subtask reference timings/verdicts are data the author already owns
-//! (they authored the subtasks AND the reference solutions); no public
-//! endpoint reads `statement_validations`, so no new hidden-data surface
-//! exists for non-authors.
+//! Authorization: owner-only for the POST (the trigger is the author's
+//! action — rate-limited sandbox work). The two READ endpoints (latest
+//! validation + lint) are owner-OR-reviewer since Phase 24: the curation
+//! review page's quality panel shows the curator the latest validation +
+//! lint findings alongside the auto-check. Reviewer scope = curator/admin
+//! AND the statement carries ≥ 1 curation request — the SAME exposure class
+//! as the curation review payload and the revision endpoints (handlers/
+//! revisions.rs): a statement nobody ever submitted for review is not in
+//! any reviewer's scope, and moderators are deliberately excluded.
+//! Everyone else gets the same 404 as a missing statement (existence is
+//! never leaked). Hidden-data rule: the per-subtask reference timings/
+//! verdicts are data the author already owns (they authored the subtasks
+//! AND the reference solutions); no public endpoint reads
+//! `statement_validations`, so no new hidden-data surface exists for
+//! non-authors.
 
 use axum::{
     extract::{Path, State},
@@ -38,7 +47,7 @@ use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::lint;
 use crate::models::{
-    LintReport, ReferenceSolution, StatementValidation, ValidationDetail, ValidationStatus,
+    LintReport, ReferenceSolution, Role, StatementValidation, ValidationDetail, ValidationStatus,
     ValidationSubtaskResult,
 };
 use crate::queue;
@@ -66,6 +75,47 @@ struct StatementAccess {
     id: Uuid,
     author_id: Uuid,
     reference_solutions: serde_json::Value,
+}
+
+/// Owner-or-reviewer access for the READ endpoints (Phase 24 quality panel):
+/// the statement's owner, or a curator/admin when the statement carries at
+/// least one curation request (the reviewer's scope — the same exposure
+/// class as the curation review payload and the revision endpoints; the
+/// moderator is deliberately excluded). Returns the statement id or a 404
+/// (existence is not leaked — the same 404 shape everywhere else).
+async fn load_read_access(
+    state: &AppState,
+    caller: &AuthUser,
+    slug: &str,
+) -> Result<Uuid, ApiError> {
+    let row = sqlx::query_as::<_, StatementAccess>(
+        "SELECT id, author_id, reference_solutions FROM statements WHERE slug = $1",
+    )
+    .bind(slug)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| ApiError::NotFound("statement not found".to_string()))?;
+
+    if row.author_id == caller.id() {
+        return Ok(row.id);
+    }
+
+    let is_reviewer = matches!(caller.0.role, Role::Curator | Role::Admin);
+    if is_reviewer {
+        let has_request: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT cr.id FROM curation_requests cr WHERE cr.statement_id = $1 LIMIT 1",
+        )
+        .bind(row.id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+        if has_request.is_some() {
+            return Ok(row.id);
+        }
+    }
+
+    Err(ApiError::NotFound("statement not found".to_string()))
 }
 
 const VALIDATION_SELECT: &str = "
@@ -220,33 +270,23 @@ pub async fn validate_statement(
 }
 
 /// GET /api/author/statements/{slug}/validation — the LATEST validation
-/// row (the polling endpoint). 404 when the statement was never validated
-/// (and for non-owners — existence is not leaked).
+/// row (the polling endpoint; Phase 24: also served to the statement's
+/// reviewers — the quality panel). 404 when the statement was never
+/// validated (and for callers outside the owner/reviewer scope — existence
+/// is not leaked).
 pub async fn get_latest_validation(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
 ) -> Result<Json<StatementValidation>, ApiError> {
     let caller = AuthUser::from_headers(&state, &headers).await?;
-
-    let access = sqlx::query_as::<_, StatementAccess>(
-        "SELECT id, author_id, reference_solutions FROM statements WHERE slug = $1",
-    )
-    .bind(&slug)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(ApiError::internal)?
-    .ok_or_else(|| ApiError::NotFound("statement not found".to_string()))?;
-
-    if access.author_id != caller.id() {
-        return Err(ApiError::NotFound("statement not found".to_string()));
-    }
+    let statement_id = load_read_access(&state, &caller, &slug).await?;
 
     let row = sqlx::query_as::<_, ValidationRow>(&format!(
         "{VALIDATION_SELECT} WHERE statement_id = $1 \
          ORDER BY created_at DESC, id DESC LIMIT 1"
     ))
-    .bind(access.id)
+    .bind(statement_id)
     .fetch_optional(&state.pool)
     .await
     .map_err(ApiError::internal)?
@@ -258,7 +298,8 @@ pub async fn get_latest_validation(
 }
 
 /// GET /api/author/statements/{slug}/lint — the quality-lint report for
-/// the stored statement (owner only; both severities). The blocking
+/// the stored statement (both severities; Phase 24: also served to the
+/// statement's reviewers — the quality panel). The blocking
 /// publish/curation-submit gates run the same engine (crate::lint) and 400
 /// with the error-severity findings.
 pub async fn lint_statement(
@@ -267,20 +308,8 @@ pub async fn lint_statement(
     Path(slug): Path<String>,
 ) -> Result<Json<LintReport>, ApiError> {
     let caller = AuthUser::from_headers(&state, &headers).await?;
+    let statement_id = load_read_access(&state, &caller, &slug).await?;
 
-    let access = sqlx::query_as::<_, StatementAccess>(
-        "SELECT id, author_id, reference_solutions FROM statements WHERE slug = $1",
-    )
-    .bind(&slug)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(ApiError::internal)?
-    .ok_or_else(|| ApiError::NotFound("statement not found".to_string()))?;
-
-    if access.author_id != caller.id() {
-        return Err(ApiError::NotFound("statement not found".to_string()));
-    }
-
-    let findings = lint::lint_stored_statement(&state, access.id).await?;
+    let findings = lint::lint_stored_statement(&state, statement_id).await?;
     Ok(Json(LintReport { findings }))
 }

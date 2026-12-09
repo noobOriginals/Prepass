@@ -56,8 +56,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 21 — File-mode authoring & display | ✅ Done | `7318807` |
 | 22 — Browse search, filter & account UX | ✅ Done | `eb961ba` |
 | 23 — Test generators, stress testing & special-judge polish | ✅ Done | `b6b6796` |
+| 24 — Curation v2: editorial review & comments | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 24 — Curation v2: editorial review & comments**
+**Next up: Phase 25 — Profiles, contribution history & reputation**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -2568,3 +2569,160 @@ make smoke                      # register → publish → upload → 100%
   should cover the three new endpoints (owner-only 404s pinned here) + the
   hidden-data scan pattern (the generator-field leak scan is pinned in
   generation.rs tests).
+
+### Phase 24 — Curation v2: editorial review & comments — ✅ Done
+
+**Scope**: structured, communicative curation (roadmap 3) — the per-request
+comment thread (both sides, in-app badge, no email) + the editorial checklist
+with structured rejection + the review page's quality panel (validation + lint
++ revision diff alongside the auto-check).
+
+**Done**
+- **Migration 0011 (additive)** — `curation_comments` (request_id FK CASCADE
+  indexed, author_id FK RESTRICT, parent_id self-FK **reserved** — Phase 24 is
+  a flat list by decision; body markdown 1..=10 000-char CHECK; soft-delete
+  deleted_at/deleted_by); `curation_requests.checklist` jsonb (five fixed-key
+  items, tri-state passed + optional note ≤2000); `curation_requests.
+  comment_seen_by` jsonb (the per-user last-view map for the badge's "new"
+  state); `curation_comment_per_user_hour = 20` seed. Staged-on-data proof
+  (0001–0010 → rows → 0011) + the checklist jsonb↔Rust contract pin
+  (schema.rs ×2).
+- **Comments API** — `GET/POST /api/curation/requests/{id}/comments`,
+  `DELETE .../comments/{comment_id}`, `POST .../comments/seen`. Scope = the
+  review payload's audience (curators/admins + the request's submitter);
+  strangers 404 everywhere (existence hidden), anonymous 401. Post: markdown
+  text, trim + 10k cap, **rate-limited via the Phase 10 limiter** (validation
+  before the budget — a 400 costs nothing, the Phase 10 ordering). Soft-
+  delete: the row stays, the API retracts the content (`body: null` +
+  `deleted_at`/`deleted_by_handle`); the UI renders a "[deleted]" placeholder.
+  Mark-seen advances the caller's view (atomic jsonb merge); not rate-limited
+  (idempotent state, not content). The Phase 13 sanitized renderer is the XSS
+  boundary — the API stores text, and no new component has a raw-HTML path
+  (grep-pinned + the vitest mount tests).
+- **In-app badge** — the comment COUNT rides the request DTO (correlated
+  subquery — every request endpoint); the "new" state = comments created after
+  the viewer's last view (`comment_seen_by` map), excluding the viewer's own
+  and soft-deleted ones, returned as `new_comment_count`; opening the thread
+  marks it seen. No email, no per-comment receipts — the smallest server-side
+  state that gives both sides an honest "N new since your last visit".
+- **Threaded UI both sides** — `CommentThread` (kit + tokens, both themes,
+  mobile-responsive): the review page gets the thread (list + post box +
+  soft-delete affordance); the author's CurationPanel gets the same thread
+  behind a "Comments (N)" toggle — the two-way conversation.
+- **Editorial checklist + structured rejection** — `EditorialChecklist` on the
+  review page (Pass/Fail toggle + optional note per item; tri-state `passed` —
+  an untouched item never reads as a failure). **Save timing: live-save AND
+  with the decision** — every change fires the live-save PUT (toggle immediate,
+  note on blur) and the decision payload carries the checklist as the
+  authoritative snapshot (payload wins over stored). **Rejecting with ZERO
+  failed items → 400** "mark at least one checklist item as failed —
+  rejections must be actionable"; the failed items (+ notes) are the
+  structured author feedback (rendered in the CurationPanel + carried on the
+  request DTO). The free-text rejection note became **optional**. **Approve
+  does NOT require a checklist** (documented stance; `COALESCE` keeps a
+  live-saved checklist on checklist-less approvals).
+- **Quality panel** (review page, reviewer-gated) — the latest validation
+  (status + per-subtask reference timings — the Phase 20 DTOs + the
+  ValidationPanel's rendering patterns), the lint findings (the Phase 20
+  endpoint — errors/warnings), and the cumulative pinned→current revision diff
+  (the Phase 19 `?from=` via RevisionDiffView — deepening the "changed since
+  last review" indicator). The validation + lint READ endpoints' authz was
+  extended to the reviewer scope (curator/admin + the statement carries ≥ 1
+  curation request — the Phase 19 revisions pattern; moderators excluded);
+  POST validate stays owner-only. The Phase 23 transient-error window is
+  handled: a validation row's `error` renders with a "may be provisional"
+  caveat (a recovery/requeued job can overwrite it). The author's panel does
+  NOT get the quality panel (the author has their own ValidationPanel + lint
+  on the edit page — documented).
+- **Tests** — API `curation_v2.rs` **13** (thread both sides + scope/authz
+  matrix; body validation + the 10k cap boundary; rate-limit 429 + the
+  validation-before-budget ordering; soft-delete rules — author/curator/
+  in-scope-403/stranger-404/already-deleted-404/cross-request-404 + the row
+  stays; seen-mark + new-count mechanics (own-comments excluded, strangers
+  can't mark); checklist PUT rules (curator-only, submitter 403, stranger 404,
+  decided 409, note cap); reject payload-over-stored precedence; approve
+  checklist-free; quality-panel reachability (validation + lint + `?from=`
+  diff in the reviewer scope; moderator/stranger 404; owner unchanged); the
+  request DTO carries checklist + comment_count on every endpoint) — INCLUDING
+  the reviewer's 3 coverage-gap additions kept in-tree
+  (`comment_delete_cross_request_is_404`,
+  `comment_seen_by_malformed_map_degrades_gracefully`,
+  `approve_keeps_live_saved_checklist`); schema 0011 ×2; Phase 6 curation.rs
+  reject tests **rewritten** for the structured rule (20); admin.rs seeded
+  keys 5→6; moderation.rs + revisions.rs reject payloads updated (the Phase
+  18/19 semantics they pin are unchanged). Vitest +4 (157): the CommentThread
+  mount tests — no script in the DOM (or executed), onerror/javascript:
+  stripped, safe markdown renders, "[deleted]" placeholder, badge + seen-mark
+  contract. **Workspace suite 426, 0 failed.**
+- **E2E** — the curation spec extended (+1, **14/14**, fresh-volume proven by
+  the reviewer): a SEPARATOR curator (not the author) comments on the review
+  page (markdown + an XSS vector — the script never executes,
+  `window.__e2e_pwned` stays undefined) → the author sees the comment in their
+  panel's thread + replies → the curator sees the reply with the "1 new"
+  badge → the structured rejection (one failed checklist item, **no note** —
+  the note is optional) → the author sees WHICH items failed; the quality
+  panel's sections render for the reviewer.
+
+**Key files**: `migrations/0011_curation_v2.sql`,
+`apps/api/src/handlers/{curation,validation}.rs`,
+`apps/api/src/{models,rate_limit,lib}.rs`,
+`apps/api/tests/{curation_v2,curation,schema,admin,moderation,revisions}.rs`,
+`apps/web/src/lib/components/{CommentThread,EditorialChecklist,QualityPanel,CurationPanel}.svelte`,
+`apps/web/src/lib/types.ts`,
+`apps/web/src/routes/curation/[id]/+page.svelte`,
+`apps/web/src/routes/admin/+page.svelte`,
+`apps/e2e/tests/curation.spec.ts`
+
+**Verify by**:
+```sh
+make lint && make test          # 426 cargo tests (curation_v2 13, schema 16, curation 20)
+make web-check && make web-test # svelte-check 0/0 + build; 157 vitest
+make e2e                        # 14/14 incl. the curation v2 comment + structured-rejection spec
+make smoke                      # register → publish → upload → 100%
+```
+
+**Notes / gotchas**
+- **Flat threading is a decision, not an omission** (reviewer finding 5):
+  `parent_id` is in the schema (CASCADE self-FK) for a future threaded
+  adoption; the API/DTO/UI intentionally do not expose it — curation
+  conversations are short two-party exchanges. Phase 27's statement
+  discussions get the two-level threading in their own table.
+- **The submitter sees the checklist** (reviewer finding 4): the request DTO
+  carries the full checklist (incl. the working state) to everyone in the
+  request scope — the submitter included. No new exposure class: the submitter
+  authored everything being assessed AND already sees the full review payload
+  (hidden subtasks + reference solutions). The author's UI renders only the
+  FAILED items on a rejection — the working state is not surfaced to them.
+- **Tri-state `passed`** (null ≠ false) is load-bearing: the reject gate
+  counts `Some(false)` only; an untouched item never reads as a failure.
+- **Reject precedence**: the payload checklist wins over the stored one — a
+  payload with zero failed items 400s even if the stored checklist has a
+  failure (pinned by `reject_uses_payload_checklist_over_stored`).
+- **Auto-check system rejections** (the worker path) keep the note-only shape
+  — the structured gate is on the curator API path.
+- **Rate-limit ordering** follows Phase 10: input validation before the
+  budget (400s cost nothing); mark-seen/checklist saves are not rate-limited
+  (idempotent state updates, not content creation).
+- **Soft-delete retracts content** (body → null in the API) — a deletion is a
+  retraction, not just a hide; the row stays for the audit trail.
+- **Migration checksums**: editing an APPLIED migration file trips the sqlx
+  checksum gate on existing volumes — 0011's comment text was edited
+  mid-phase; the throwaway deploy-stack volume was wiped and re-migrated
+  cleanly. The dev base DB is one migration behind (harmless —
+  `make db-migrate` brings it current; the test suite migrates throwaway DBs
+  from scratch every run).
+- **chrono advisory**: `make audit`'s cargo side carries the pre-existing
+  allowed chrono-unmaintained warning (RUSTSEC-2026-0543) — the gate stays
+  green; track for Phase 25+ (bump or ignore-list decision).
+- **Corrupted `comment_seen_by` map** (tamper-only): a malformed map degrades
+  to "never seen" + a warning — the badge over-counts until the entry is
+  rewritten (mark-seen heals it). Cosmetic, not self-healing otherwise;
+  pinned by the reviewer's `comment_seen_by_malformed_map_degrades_gracefully`.
+- **Phase 25 handoff** — the reputation awards hook into the APPROVE
+  transaction (+10 curator-accepted) and the PUBLISH path (+1 first publish
+  of a user-created statement, dedup per statement); the reviewer-scope authz
+  pattern (this phase's validation/lint extension) is the template for any
+  profile-scoped reads. **Phase 34 handoff** — the authz matrix should cover
+  the five new endpoints (the scope 404s are pinned in curation_v2.rs) + the
+  validation/lint reviewer-scope extension + the submitter-checklist line
+  above (full-checklist visibility is deliberate — keep the test).

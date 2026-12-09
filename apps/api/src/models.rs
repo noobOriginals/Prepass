@@ -666,13 +666,22 @@ impl std::fmt::Display for CurationDecision {
     }
 }
 
-/// Body for approve/reject requests. The `note` is required for rejects
-/// (it is the curator's feedback to the author) and optional for approves.
+/// Body for approve/reject requests.
+///
+/// Phase 24: the free-text `note` is OPTIONAL for both decisions — a
+/// rejection's structured feedback is the editorial checklist's FAILED items
+/// (+ their notes), which the reject handler requires (at least one failed
+/// item; see handlers/curation.rs). `checklist` optionally carries the
+/// curator's current checklist — it is saved with the decision (the review
+/// page also live-saves via `PUT .../checklist`; the decision payload is the
+/// authoritative snapshot).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CurationDecisionRequest {
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
+    pub checklist: Option<EditorialChecklist>,
 }
 
 /// A curation request as returned by the API — never embedded in the public
@@ -713,6 +722,16 @@ pub struct CurationRequest {
     /// Phase 17 pending lock) and before/without resubmitting. Always false
     /// for legacy (NULL-pinned) requests.
     pub has_newer_revisions: bool,
+    /// Phase 24: the editorial checklist recorded on the request — the
+    /// curator's five-item review state (live-saved via `PUT .../checklist`
+    /// and/or saved with the decision). NULL until a curator records one.
+    /// On a rejection the FAILED items (+ notes) are the structured feedback
+    /// the author sees. Reviewer-scope data — served only within the
+    /// curation request scope (curators/admins + the submitter).
+    pub checklist: Option<EditorialChecklist>,
+    /// Phase 24: the number of (non-deleted) comments on the request — the
+    /// in-app comment badge's count. Soft-deleted comments do not count.
+    pub comment_count: i64,
 }
 
 /// The reviewer's full view of a request: the pending statement (text,
@@ -722,6 +741,138 @@ pub struct CurationRequest {
 pub struct CurationRequestDetail {
     pub request: CurationRequest,
     pub statement: AuthorStatement,
+}
+
+// ---------------------------------------------------------------- curation v2 (Phase 24)
+
+/// One editorial checklist item. `passed` is TRI-STATE: `None` = not
+/// reviewed (deliberately distinct from `Some(false)` = failed — the
+/// reject gate counts FAILED items, and an untouched item must never read
+/// as a failure). `note` is optional curator commentary (capped at
+/// `MAX_CHECKLIST_NOTE_LEN` by the API; on a rejection the failed items'
+/// notes are part of the structured author feedback).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ChecklistItem {
+    pub passed: Option<bool>,
+    pub note: Option<String>,
+}
+
+/// The editorial checklist stored on a curation request (migration 0011:
+/// `curation_requests.checklist`, jsonb). FIXED-KEY object — the five items
+/// are the spec's closed vocabulary; fixed keys keep the DTO typed and make
+/// partial saves impossible (a missing key is a 400, not a silent drop).
+///
+/// Rejection rule (Phase 24): a rejection requires at least one item with
+/// `passed == Some(false)` — "rejections must be actionable". Approval does
+/// NOT require a completed checklist (documented stance: the checklist is
+/// the structured core of a REJECTION's feedback; approving is the happy
+/// path and stays unblocked).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EditorialChecklist {
+    pub clarity: ChecklistItem,
+    pub example_quality: ChecklistItem,
+    pub scorer_correctness: ChecklistItem,
+    pub test_coverage: ChecklistItem,
+    pub difficulty_fit: ChecklistItem,
+}
+
+/// The per-item note cap (Phase 24). The checklist notes are feedback
+/// fragments, not essays — the cap keeps the jsonb column + the author
+/// feedback surface bounded. (The comment body cap lives with the comment
+/// DTOs below.)
+pub const MAX_CHECKLIST_NOTE_LEN: usize = 2_000;
+
+/// The comment body cap (Phase 24) — mirrors Phase 27's eventual discussion
+/// body cap (one vocabulary for "comment body" across the product). The DB
+/// CHECK in migration 0011 pins the same bound as a backstop.
+pub const MAX_CURATION_COMMENT_LEN: usize = 10_000;
+
+impl EditorialChecklist {
+    /// The items marked FAILED (`passed == Some(false)`) — the structured
+    /// core of a rejection's author feedback. Returns the stable item keys
+    /// in the fixed order so the feedback renders deterministically.
+    pub fn failed_items(&self) -> Vec<(&'static str, &ChecklistItem)> {
+        [
+            ("clarity", &self.clarity),
+            ("example_quality", &self.example_quality),
+            ("scorer_correctness", &self.scorer_correctness),
+            ("test_coverage", &self.test_coverage),
+            ("difficulty_fit", &self.difficulty_fit),
+        ]
+        .into_iter()
+        .filter(|(_, item)| item.passed == Some(false))
+        .collect()
+    }
+
+    /// True when at least one item is marked failed — the reject gate.
+    pub fn has_failures(&self) -> bool {
+        !self.failed_items().is_empty()
+    }
+
+    /// Validate every item's note against the cap. Returns the offending
+    /// item keys (empty = valid).
+    pub fn note_violations(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for (key, item) in [
+            ("clarity", &self.clarity),
+            ("example_quality", &self.example_quality),
+            ("scorer_correctness", &self.scorer_correctness),
+            ("test_coverage", &self.test_coverage),
+            ("difficulty_fit", &self.difficulty_fit),
+        ] {
+            if let Some(note) = &item.note {
+                if note.chars().count() > MAX_CHECKLIST_NOTE_LEN {
+                    out.push(key);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// One curation comment (Phase 24). `body` is MARKDOWN TEXT stored verbatim
+/// (the Phase 13 sanitized renderer is the XSS boundary — the API never
+/// renders or rewrites it). SOFT DELETE: a deleted comment is served with
+/// `body = null` + `deleted_at`/`deleted_by_handle` set — the row stays
+/// (audit trail + conversation shape), the content is retracted; the UI
+/// renders a "[deleted]" placeholder. Threading: the table carries a
+/// `parent_id` (reserved), but Phase 24 is a FLAT list per request — the
+/// DTO intentionally does not expose it (no reply structure in this phase;
+/// documented migration-0011 decision).
+#[derive(Debug, Clone, Serialize)]
+pub struct CurationComment {
+    pub id: Uuid,
+    pub request_id: Uuid,
+    pub author_id: Uuid,
+    pub author_handle: String,
+    /// NULL when soft-deleted (the content is retracted with the deletion).
+    pub body: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub deleted_at: Option<DateTime<Utc>>,
+    /// Who soft-deleted it (null for live comments) — the UI may show
+    /// "deleted by X" for the moderator case.
+    pub deleted_by_handle: Option<String>,
+}
+
+/// The comment-list payload: the flat thread (chronological) + the caller's
+/// "new" state for the badge — comments created after the caller's last
+/// thread view (`comment_seen_by`), EXCLUDING the caller's own and
+/// soft-deleted ones. The mark-seen endpoint
+/// (`POST .../comments/seen`) advances the caller's view.
+#[derive(Debug, Clone, Serialize)]
+pub struct CurationCommentList {
+    pub comments: Vec<CurationComment>,
+    pub new_comment_count: i64,
+}
+
+/// Body for `POST .../comments` — the markdown text (non-empty after trim,
+/// capped at `MAX_CURATION_COMMENT_LEN`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurationCommentRequest {
+    pub body: String,
 }
 
 // ---------------------------------------------------------------- revisions (Phase 19)

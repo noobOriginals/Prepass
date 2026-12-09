@@ -30,7 +30,7 @@ use axum::extract::Request;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, patch, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use state::AppState;
 use tower_http::services::{ServeDir, ServeFile};
@@ -125,6 +125,28 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/curation/requests/{id}/reject",
             post(handlers::curation::reject_curation_request),
+        )
+        // Curation v2 (Phase 24): the request-scoped conversation + the
+        // editorial checklist. Scope = the review payload's audience
+        // (curators/admins + the request's submitter); strangers 404.
+        // Comments are rate-limited (Phase 10 limiter); mark-seen and
+        // checklist saves are not (idempotent state updates — documented).
+        .route(
+            "/api/curation/requests/{id}/comments",
+            get(handlers::curation::list_curation_comments)
+                .post(handlers::curation::post_curation_comment),
+        )
+        .route(
+            "/api/curation/requests/{id}/comments/seen",
+            post(handlers::curation::mark_curation_comments_seen),
+        )
+        .route(
+            "/api/curation/requests/{id}/comments/{comment_id}",
+            delete(handlers::curation::delete_curation_comment),
+        )
+        .route(
+            "/api/curation/requests/{id}/checklist",
+            put(handlers::curation::update_curation_checklist),
         )
         // Statements — public browse + authoring.
         .route(

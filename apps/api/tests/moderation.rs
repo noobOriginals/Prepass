@@ -1320,11 +1320,24 @@ async fn reject_still_works_on_unpublished_statements() {
     let (status, _) = unpublish_statement(&db, &author_token, &slug).await;
     assert_eq!(status, StatusCode::OK);
 
+    // Phase 24: a rejection carries at least one FAILED checklist item (the
+    // structured author feedback — "rejections must be actionable"); the
+    // free-text note is the optional extra. The Phase 18 behavior under test
+    // here (rejection works on an UNPUBLISHED statement) is unchanged.
     let (status, body) = request(
         app(&db),
         Method::POST,
         &format!("/api/curation/requests/{request_id}/reject"),
-        Some(json!({ "note": "needs a clearer example" })),
+        Some(json!({
+            "note": "needs a clearer example",
+            "checklist": {
+                "clarity": { "passed": true, "note": null },
+                "example_quality": { "passed": false, "note": "needs a clearer example" },
+                "scorer_correctness": { "passed": null, "note": null },
+                "test_coverage": { "passed": null, "note": null },
+                "difficulty_fit": { "passed": null, "note": null }
+            }
+        })),
         Some(&curator_token),
     )
     .await;

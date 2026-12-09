@@ -1,10 +1,19 @@
 <script lang="ts">
-  // Curation status panel (Phase 14 migration): kit Card/Alert/Button;
-  // state flow and API calls unchanged.
+  // Curation status panel (Phase 14 migration; Phase 24: the two-way comment
+  // thread + the structured rejection feedback). Kit Card/Alert/Button;
+  // state flow and API calls unchanged otherwise.
   import { onMount } from 'svelte';
   import { api, ApiError } from '#lib/api';
-  import { Alert, Button, Card } from '#lib/components/ui';
-  import type { AuthorStatement, CurationRequest, LintFinding } from '#lib/types';
+  import { me } from '#lib/auth';
+  import { Alert, Badge, Button, Card } from '#lib/components/ui';
+  import CommentThread from '#lib/components/CommentThread.svelte';
+  import { CHECKLIST_ITEMS } from '#lib/types';
+  import type {
+    AuthUser,
+    AuthorStatement,
+    CurationRequest,
+    LintFinding
+  } from '#lib/types';
 
   let { statement }: { statement: AuthorStatement } = $props();
 
@@ -16,6 +25,13 @@
   let busy = $state(false);
   let loading = $state(true);
 
+  // Phase 24: the signed-in user (the comment thread needs the viewer id;
+  // an author who is ALSO a curator/admin keeps the moderation affordance
+  // in their own thread — the API enforces the rule either way) and the
+  // thread's collapsed state (the badge count rides the request DTO).
+  let viewer = $state<AuthUser | null>(null);
+  let showThread = $state(false);
+
   const isPublished = $derived(statement.status === 'published');
   // Phase 18: closed is carried by closed_at, not the status value — a
   // closed statement keeps status = 'published' but cannot enter curation
@@ -24,6 +40,23 @@
   const isCurated = $derived(statement.category === 'curated');
   const latest = $derived(requests && requests.length > 0 ? requests[0] : null);
   const noSolutions = $derived(statement.reference_solutions.length === 0);
+  const canModerate = $derived(viewer?.role === 'curator' || viewer?.role === 'admin');
+
+  // Phase 24: the FAILED checklist items — the structured feedback the
+  // author sees on a rejection (the free-text note is the optional extra).
+  function failedChecklistItems(
+    request: CurationRequest
+  ): { key: string; label: string; note: string | null }[] {
+    if (!request.checklist) return [];
+    const checklist = request.checklist;
+    return CHECKLIST_ITEMS.filter((item) => checklist[item.key].passed === false).map(
+      (item) => ({
+        key: item.key,
+        label: item.label,
+        note: checklist[item.key].note
+      })
+    );
+  }
 
   async function loadRequests() {
     try {
@@ -35,7 +68,15 @@
     }
   }
 
-  onMount(loadRequests);
+  onMount(async () => {
+    void loadRequests();
+    try {
+      viewer = await me();
+    } catch {
+      // The thread renders without moderation affordances until the user
+      // resolves — a 401 redirects via the api client anyway.
+    }
+  });
 
   async function submitForCuration() {
     busy = true;
@@ -93,11 +134,30 @@
           Submitted {formatDate(latest.created_at)} · {latest.reference_solution_passed === null ? 'auto-check in progress' : 'auto-check passed'}
         </p>
       {:else if latest.decision === 'rejected'}
+        {@const failed = failedChecklistItems(latest)}
         <Alert tone="danger">
           <strong>Rejected</strong>
           {#if latest.note}
             <div class="reject-note">{latest.note}</div>
-          {:else}
+          {/if}
+          {#if failed.length > 0}
+            <!-- Phase 24: the structured feedback — WHICH checklist items
+                 failed and why (the notes). The free-text note above is the
+                 optional extra. -->
+            <div class="reject-checklist">
+              <strong>The curator marked these items as failed:</strong>
+              <ul>
+                {#each failed as item (item.key)}
+                  <li>
+                    {item.label}
+                    {#if item.note}
+                      <span class="reject-item-note"> — {item.note}</span>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            </div>
+          {:else if !latest.note}
             <div class="reject-note-small">No feedback was provided.</div>
           {/if}
         </Alert>
@@ -114,6 +174,34 @@
           Note: the statement has newer revisions than this request (Phase 19 revision
           history) — resubmit so the reviewer sees the current version.
         </p>
+      {/if}
+
+      {#if viewer}
+        <!-- Phase 24: the two-way conversation with the reviewer. The badge
+             is the comment count (comment_count on the request DTO); the
+             "new" state surfaces when the thread opens (the list endpoint
+             computes it against this viewer's last-seen mark). -->
+        <div class="panel-comments">
+          <Button
+            variant="secondary"
+            size="sm"
+            aria-expanded={showThread}
+            onclick={() => (showThread = !showThread)}
+          >
+            {showThread ? 'Hide comments' : 'Comments'}
+            {#if (latest.comment_count ?? 0) > 0}
+              <Badge tone="info">{latest.comment_count}</Badge>
+            {/if}
+          </Button>
+          {#if showThread}
+            <CommentThread
+              requestId={latest.id}
+              viewerId={viewer.id}
+              {canModerate}
+              onPosted={loadRequests}
+            />
+          {/if}
+        </div>
       {/if}
     {:else}
       <p class="muted panel-note">
@@ -174,6 +262,25 @@
   }
   .reject-note-small {
     margin-top: 4px;
+  }
+  .reject-checklist {
+    margin-top: var(--space-2);
+    font-size: 0.85rem;
+  }
+  .reject-checklist ul {
+    margin: 4px 0 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 2px;
+  }
+  .reject-item-note {
+    font-style: italic;
+  }
+  .panel-comments {
+    margin-top: var(--space-3);
+  }
+  .panel-comments :global(.comment-thread) {
+    margin-top: var(--space-2);
   }
   .lint-list {
     margin: 6px 0 0;
