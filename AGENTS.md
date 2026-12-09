@@ -208,7 +208,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: public profiles `/u/{handle}` (handle, role badge, joined date, contribution history — statements authored w/ curation states, submission activity); lean reputation — `users.reputation` + `reputation_events` log; awards: curator-accepted statement +10, first publish of a user-created statement +1 (dedup per statement — no farming); displayed on profiles + author links.
   - Acceptance: profiles render publicly (no private data); awards fire on curation/publish with audit log; tests green.
 
-- [ ] **Phase 26 — Favourites & collections**
+- [x] **Phase 26 — Favourites & collections**
   - Goal: problem organisation (roadmap 4).
   - Deliverables: `favorites` (user, statement) + toggle API + heart on statement pages + "Favourites" browse filter; `collections` (owner, title, description, visibility public/private) + `collection_items` (ordered) + CRUD API + `/collections` + `/collections/{slug}` pages + "Add to collection" on statement pages; admin/creator official collections.
   - Acceptance: favourite round-trip + filter works; collections CRUD + visibility enforced; tests green.

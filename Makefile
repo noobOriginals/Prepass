@@ -44,16 +44,38 @@ logs: ## Tail dev service logs
 
 # --- production deploy (Phase 8) ------------------------------------------------
 
+# Phase 26 buildx hygiene (the Phase 25 handoff): sandboxed agent sessions can
+# deny writes to ~/.docker — buildx then dies on its "builder last activity"
+# bookkeeping and any `docker compose ... --build` fails. Mirrors
+# scripts/e2e.sh's guard: when the activity directory isn't writable, fall back
+# to the classic builder (DOCKER_BUILDKIT=0 — daemon-side, writes nothing
+# client-side). Normal machines keep the default buildx path untouched.
+#
+# SHELL-SCOPE NOTE: the export only lives for the shell it runs in, so the
+# guard is a VARIABLE concatenated into the SAME recipe line as the build (a
+# separate recipe line would be a separate shell — the export would not reach
+# docker compose). Wired into every target that builds/runs a compose image
+# (deploy-up, deploy-migrate, deploy-seed — the paths `make smoke` / `make
+# e2e` go through; e2e.sh carries the same guard for its own invocations).
+BUILDX_GUARD := activity_dir="$${DOCKER_CONFIG:-$$HOME/.docker}/buildx/activity"; \
+	if ! mkdir -p "$$activity_dir" 2>/dev/null || [ ! -w "$$activity_dir" ]; then \
+		export DOCKER_BUILDKIT=0; \
+		echo "note: $${DOCKER_CONFIG:-$$HOME/.docker} is not writable — using the classic docker builder for image builds"; \
+	fi;
+
 deploy-up: ## Build + start the production stack (requires deploy/.env — see docs/DEPLOY.md)
+	@$(BUILDX_GUARD) \
 	$(DC) -f deploy/docker-compose.yml up -d --build
 
 deploy-down: ## Stop the production stack (data persists in the named volumes)
 	$(DC) -f deploy/docker-compose.yml down
 
 deploy-migrate: ## One-shot: apply SQL migrations (runs automatically on deploy-up)
+	@$(BUILDX_GUARD) \
 	$(DC) -f deploy/docker-compose.yml run --rm migrate
 
 deploy-seed: ## Seed the first admin (SEED_ADMIN_PASSWORD required in the environment; SEED_ADMIN_EMAIL optional)
+	@$(BUILDX_GUARD) \
 	$(DC) --profile tools -f deploy/docker-compose.yml run --rm -T -e SEED_ADMIN_PASSWORD -e SEED_ADMIN_EMAIL seed
 
 deploy-logs: ## Tail production logs

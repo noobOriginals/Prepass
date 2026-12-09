@@ -40,6 +40,12 @@ export interface BrowseFilters {
   sort: BrowseSort;
   /** 1-based page — always >= 1. */
   page: number;
+  /** Phase 26: restrict to the caller's favourites. Only ever written as
+   *  `?favourited=true` (anything else parses to false — the URL converges
+   *  like every other filter). Meaningful for authenticated users; the API
+   *  answers an EMPTY page for anonymous callers (documented decision — the
+   *  page shows a sign-in hint instead of an error). */
+  favourited: boolean;
 }
 
 /** The builder accepts the plain-string shape of the filters (the page's
@@ -51,6 +57,7 @@ export interface BrowseFiltersInput {
   language: string;
   sort: string;
   page: number;
+  favourited: boolean;
 }
 
 /** True when no filter differs from the default view (drives the
@@ -58,7 +65,12 @@ export interface BrowseFiltersInput {
  * string shape — the page's control state is strings until parsed. */
 export function isDefaultView(f: BrowseFiltersInput): boolean {
   return (
-    f.tab === DEFAULT_TAB && f.q === '' && f.language === '' && f.sort === DEFAULT_SORT && f.page === 1
+    f.tab === DEFAULT_TAB &&
+    f.q === '' &&
+    f.language === '' &&
+    f.sort === DEFAULT_SORT &&
+    f.page === 1 &&
+    !f.favourited
   );
 }
 
@@ -94,7 +106,12 @@ export function parseBrowseSearch(search: string): BrowseFilters {
     ? Math.min(Math.max(1, Number.parseInt(rawPage, 10)), 1_000_000)
     : 1;
 
-  return { tab, q, language, sort, page };
+  // Phase 26: the favourites filter — the exact string `true` (the only
+  // value the UI + the API's filter accept); anything else converges to
+  // false, like every other crafted value.
+  const favourited = params.get('favourited') === 'true';
+
+  return { tab, q, language, sort, page, favourited };
 }
 
 /** Serialize filters to a `location.search` string WITHOUT the leading '?'.
@@ -107,6 +124,7 @@ export function buildBrowseSearch(f: BrowseFiltersInput): string {
   if (f.q !== '') params.set('q', f.q);
   if (f.language !== '') params.set('language', f.language);
   if (f.sort !== DEFAULT_SORT) params.set('sort', f.sort);
+  if (f.favourited) params.set('favourited', 'true');
   if (f.page !== 1) params.set('page', String(f.page));
   return params.toString();
 }
@@ -123,6 +141,9 @@ export function buildBrowseApiQuery(f: BrowseFiltersInput, perPage: number): str
   if (f.q !== '') params.set('q', f.q);
   if (f.language !== '') params.set('language', f.language);
   if (f.sort !== DEFAULT_SORT) params.set('sort', f.sort);
+  // Phase 26: the favourites filter rides the API query too (only the
+  // `true` value — the API's whitelist is true|false; false = no filter).
+  if (f.favourited) params.set('favourited', 'true');
   return params.toString();
 }
 

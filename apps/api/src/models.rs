@@ -395,6 +395,11 @@ pub struct PublicExampleSubtask {
 /// the owner's statement page). For every other caller the fields are null.
 #[derive(Debug, Clone, Serialize)]
 pub struct StatementDetail {
+    /// The statement's UUID. Phase 26: the public detail DTO carries it so
+    /// owner flows can drive the UUID-keyed collection-items endpoints (the
+    /// statement UUID is not a secret — it grants no access beyond the
+    /// slug-keyed endpoints; the slug remains the public identifier).
+    pub id: Uuid,
     pub slug: String,
     pub title: String,
     pub statement_md: String,
@@ -409,6 +414,11 @@ pub struct StatementDetail {
     pub example: PublicExampleSubtask,
     pub closed_at: Option<DateTime<Utc>>,
     pub closed_reason: Option<String>,
+    /// Phase 26: whether the CALLER has favourited this statement. The
+    /// detail endpoint authenticates best-effort (Phase 18 pattern), so an
+    /// anonymous caller simply gets `false` — one less round-trip than a
+    /// separate state endpoint (documented Phase 26 decision).
+    pub is_favourited: bool,
 }
 
 // ---------------------------------------------------------------- author responses
@@ -1601,4 +1611,156 @@ pub struct UserProfile {
     /// Published + open statements authored, newest first.
     pub statements: Vec<UserProfileStatement>,
     pub submissions: UserProfileSubmissions,
+}
+
+// ---------------------------------------------------------------- favourites & collections (Phase 26)
+
+/// Collection visibility (migration 0013). DECISION: an enum (the repo's
+/// status-column convention) rather than a boolean — it leaves room for a
+/// future visibility tier without a destructive change. `public` collections
+/// list for everyone; `private` ones only for their owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "collection_visibility", rename_all = "lowercase")]
+pub enum CollectionVisibility {
+    Public,
+    Private,
+}
+
+impl CollectionVisibility {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CollectionVisibility::Public => "public",
+            CollectionVisibility::Private => "private",
+        }
+    }
+}
+
+/// One row of `GET /api/me/favourites`: the statement's PUBLIC DTO (the
+/// hidden-subtask rule — only [`StatementSummary`] surfaces) + the favourite
+/// state. `is_favourited` is always `true` here (every row IS a favourite);
+/// it rides the contract so a UI heart can bind uniformly. `favourited_at`
+/// is when the favourite was added (the list orders by it, newest first).
+#[derive(Debug, Clone, Serialize)]
+pub struct FavouriteStatement {
+    #[serde(flatten)]
+    pub statement: StatementSummary,
+    pub is_favourited: bool,
+    pub favourited_at: DateTime<Utc>,
+}
+
+/// The response of the favourite toggle (`POST
+/// /api/statements/{slug}/favourite`) — the NEW state.
+#[derive(Debug, Clone, Serialize)]
+pub struct FavouriteToggleResponse {
+    pub is_favourited: bool,
+}
+
+/// Request body of `POST /api/collections/{slug}/items`. `position` is
+/// OPTIONAL: absent appends (max position + 1); present inserts at that
+/// position (gaps allowed — the documented ordering shape).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddCollectionItemRequest {
+    pub statement_id: Uuid,
+    #[serde(default)]
+    pub position: Option<i32>,
+}
+
+/// Request body of `PUT /api/collections/{slug}/items/order` — the FULL
+/// ordered list of the collection's currently-visible statement ids. The
+/// set must match the collection's visible items exactly (a 400 otherwise);
+/// the handler renumbers them to 0..n-1.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReorderCollectionItemsRequest {
+    pub statement_ids: Vec<Uuid>,
+}
+
+/// A collection in list/detail form. PUBLIC fields only — the owner handle
+/// is public (profiles link it), the item count is public; no private data.
+/// `is_owner` tells the caller whether THEY own it (drives the owner
+/// controls on the collection pages; `false` for anonymous callers).
+#[derive(Debug, Clone, Serialize)]
+pub struct CollectionSummary {
+    pub id: Uuid,
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    pub visibility: CollectionVisibility,
+    /// The spec's "admin/creator official collections" — settable only by
+    /// curator/admin (documented role gate). Official collections are
+    /// public by definition (migration 0013 CHECK + the API's force-public
+    /// rule), so they surface for everyone regardless of the owner.
+    pub is_official: bool,
+    pub owner_handle: String,
+    /// The number of items whose statements are currently VISIBLE
+    /// (published + open — the same rule as the items list itself, so the
+    /// count never disagrees with what the detail page renders).
+    pub item_count: i64,
+    pub is_owner: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One item of a collection — the statement's PUBLIC DTO at its position.
+/// The hidden-subtask rule stands: favourites/collections reference
+/// statements, but only the public [`StatementSummary`] surfaces (no hidden
+/// subtasks, no reference solutions, no generator sources).
+#[derive(Debug, Clone, Serialize)]
+pub struct CollectionItem {
+    /// The statement's UUID — Phase 26: the items endpoints are
+    /// statement_id-keyed (the spec's shape), so the owner's UI needs it
+    /// from the collection detail (the public summary is slug-keyed). Not
+    /// a secret (see `StatementDetail.id`).
+    pub statement_id: Uuid,
+    pub position: i32,
+    pub statement: StatementSummary,
+}
+
+/// `GET /api/collections/{slug}` — the collection + its ordered items.
+/// Visibility-enforced: private collections 404 for non-owners (the
+/// documented 404-vs-403 choice — existence is hidden, matching the
+/// statement-endpoint convention). Items whose statements are no longer
+/// published+open are filtered out of the list (a takedown must not
+/// resurrect through a collection; an unpublished draft must not leak).
+#[derive(Debug, Clone, Serialize)]
+pub struct CollectionDetail {
+    #[serde(flatten)]
+    pub summary: CollectionSummary,
+    pub items: Vec<CollectionItem>,
+}
+
+/// `POST /api/collections` body. `slug` is OPTIONAL (user-chosen or
+/// auto-generated from the title — the documented decision); `visibility`
+/// defaults to `public`; `is_official` is honoured for curator/admin
+/// callers ONLY (a non-staff caller setting it to true is a 400 — no
+/// silent downgrade).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCollectionRequest {
+    pub title: String,
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<CollectionVisibility>,
+    #[serde(default)]
+    pub is_official: Option<bool>,
+}
+
+/// `PATCH /api/collections/{slug}` body — every field optional.
+/// `is_official` is staff-only (curator/admin); the rest are owner-only.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCollectionRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<CollectionVisibility>,
+    #[serde(default)]
+    pub is_official: Option<bool>,
 }

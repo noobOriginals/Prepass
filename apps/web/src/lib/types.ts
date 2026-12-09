@@ -93,6 +93,11 @@ export interface PublicExampleSubtask {
 }
 
 export interface StatementDetail {
+  /** The statement's UUID — Phase 26: the public detail carries it so the
+   * owner's collection flows can drive the UUID-keyed items endpoints (the
+   * slug remains the public identifier; the UUID grants no access beyond
+   * it). Keep in sync with apps/api/src/models.rs `StatementDetail`. */
+  id: string;
   slug: string;
   title: string;
   statement_md: string;
@@ -109,6 +114,11 @@ export interface StatementDetail {
    * else gets 404) — these fields carry the closed indication. */
   closed_at: string | null;
   closed_reason: string | null;
+  /** Phase 26: whether the CALLER has favourited this statement. The detail
+   * endpoint authenticates best-effort, so an anonymous visitor gets
+   * `false` — the heart needs no second request (the documented fold-in;
+   * keep in sync with apps/api/src/models.rs `StatementDetail`). */
+  is_favourited: boolean;
 }
 
 export interface SubtaskAuthor {
@@ -826,4 +836,105 @@ export interface UserProfile {
   /** Published + open statements authored, newest first. */
   statements: UserProfileStatement[];
   submissions: UserProfileSubmissions;
+}
+
+// ---------------------------------------------------------------- favourites & collections (Phase 26)
+
+/** Collection visibility — keep in sync with apps/api/src/models.rs
+ *  `CollectionVisibility` (migration 0013's `collection_visibility` enum). */
+export type CollectionVisibility = 'public' | 'private';
+
+/** One row of GET /api/me/favourites: the statement's PUBLIC DTO (the
+ *  hidden-subtask rule — the browse card shape, nothing more) + the
+ *  favourite state. `is_favourited` is always true here (every row IS a
+ *  favourite); it rides the contract so a heart binds uniformly. Keep in
+ *  sync with apps/api/src/models.rs `FavouriteStatement`. */
+export interface FavouriteStatement extends StatementSummary {
+  is_favourited: boolean;
+  favourited_at: string;
+}
+
+/** The response of the favourite toggle (POST
+ *  /api/statements/{slug}/favourite) — the NEW state. Keep in sync with
+ *  apps/api/src/models.rs `FavouriteToggleResponse`. */
+export interface FavouriteToggleResponse {
+  is_favourited: boolean;
+}
+
+/** A collection in list/detail form — PUBLIC fields only. `is_owner` tells
+ *  the caller whether THEY own it (drives the owner controls; false for
+ *  anonymous visitors). `item_count` counts only the items whose statements
+ *  are currently visible (published + open). Keep in sync with
+ *  apps/api/src/models.rs `CollectionSummary`. */
+export interface CollectionSummary {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+  visibility: CollectionVisibility;
+  /** The spec's "admin/creator official collections" — settable only by
+   *  curator/admin; official collections are public by definition. */
+  is_official: boolean;
+  owner_handle: string;
+  item_count: number;
+  is_owner: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** One item of a collection — the statement's PUBLIC DTO at its position
+ *  (the hidden-subtask rule: collections reference statements, they never
+ *  extend them). Keep in sync with
+ *  apps/api/src/models.rs `CollectionItem`. */
+export interface CollectionItem {
+  /** The statement's UUID — the items endpoints are statement_id-keyed
+   * (the spec's shape); the owner's UI drives them from this. */
+  statement_id: string;
+  position: number;
+  statement: StatementSummary;
+}
+
+/** GET /api/collections/{slug} — the collection + its ordered items.
+ *  Private collections 404 for non-owners (the documented 404-vs-403
+ *  choice). Items whose statements left the public surface (unpublished /
+ *  closed) are filtered out. Keep in sync with
+ *  apps/api/src/models.rs `CollectionDetail`. */
+export interface CollectionDetail extends CollectionSummary {
+  items: CollectionItem[];
+}
+
+/** POST /api/collections body. Keep in sync with
+ *  apps/api/src/models.rs `CreateCollectionRequest`. */
+export interface CreateCollectionRequest {
+  title: string;
+  slug?: string;
+  description?: string;
+  visibility?: CollectionVisibility;
+  /** Honoured for curator/admin callers only (the API 400s a non-staff
+   *  caller setting it). */
+  is_official?: boolean;
+}
+
+/** PATCH /api/collections/{slug} body — owner-only title/description/
+ *  visibility; staff-only is_official. Keep in sync with
+ *  apps/api/src/models.rs `UpdateCollectionRequest`. */
+export interface UpdateCollectionRequest {
+  title?: string;
+  description?: string;
+  visibility?: CollectionVisibility;
+  is_official?: boolean;
+}
+
+/** POST /api/collections/{slug}/items body — `position` absent appends.
+ *  Keep in sync with apps/api/src/models.rs `AddCollectionItemRequest`. */
+export interface AddCollectionItemRequest {
+  statement_id: string;
+  position?: number;
+}
+
+/** PUT /api/collections/{slug}/items/order body — the FULL ordered list of
+ *  the collection's currently-visible statement ids. Keep in sync with
+ *  apps/api/src/models.rs `ReorderCollectionItemsRequest`. */
+export interface ReorderCollectionItemsRequest {
+  statement_ids: string[];
 }

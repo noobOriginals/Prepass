@@ -2,7 +2,13 @@
 
 pub mod admin;
 pub mod auth;
+/// Phase 26: collections — user-owned ordered statement lists (CRUD +
+/// items + the official-collection role gate).
+pub mod collections;
 pub mod curation;
+/// Phase 26: favourites — the (user, statement) heart + the
+/// `?favourited=true` browse filter's data surface.
+pub mod favourites;
 /// Phase 23: test-generator + stress-test endpoints (generate → review →
 /// save flow + the per-case stress report).
 pub mod generation;

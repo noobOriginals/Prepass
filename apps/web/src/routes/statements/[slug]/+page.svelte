@@ -5,8 +5,10 @@
   import { me } from '#lib/auth';
   import Markdown from '#lib/components/Markdown.svelte';
   import FileBlock from '#lib/components/FileBlock.svelte';
+  import FavouriteToggle from '#lib/components/FavouriteToggle.svelte';
+  import AddToCollectionModal from '#lib/components/AddToCollectionModal.svelte';
   import { Alert, Badge, Button, Card } from '#lib/components/ui';
-  import type { AuthUser, Page, ReferenceSolutionResponse, StatementDetail, SubmissionSummary } from '#lib/types';
+  import type { AuthUser, FavouriteToggleResponse, Page, ReferenceSolutionResponse, StatementDetail, SubmissionSummary } from '#lib/types';
 
   let slug = $derived(page.params.slug as string);
   let stmt = $state<StatementDetail | null>(null);
@@ -24,10 +26,26 @@
   // The viewer's own submissions for this statement (counts only).
   let mySubmissionCount = $state<number | null>(null);
 
+  // Phase 26: the favourite state — seeded from the detail DTO (the
+  // documented fold-in: `is_favourited` rides the statement detail for
+  // authenticated callers, so the heart needs no second request). The
+  // toggle is SERVER-AUTHORITATIVE (documented): the button awaits the
+  // toggle response and renders the state it returned (no optimistic flip —
+  // a failed toggle reverts for free); `favPending` disables the button
+  // while in flight.
+  let isFavourited = $state(false);
+  let favPending = $state(false);
+  let favError = $state<string | null>(null);
+
+  // Phase 26: the "Add to collection" modal (authenticated users only —
+  // collection items are owner-only).
+  let collectionModalOpen = $state(false);
+
   onMount(async () => {
     loading = true;
     try {
       stmt = await api<StatementDetail>(`/statements/${slug}`);
+      isFavourited = stmt.is_favourited;
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {
         notFound = true;
@@ -47,6 +65,24 @@
     }
     loading = false;
   });
+
+  /** Toggle the favourite — server-authoritative: the response IS the new
+   * state (a failed toggle keeps the old state + surfaces the error). */
+  async function toggleFavourite() {
+    if (!stmt || favPending) return;
+    favPending = true;
+    favError = null;
+    try {
+      const res = await api<FavouriteToggleResponse>(`/statements/${stmt.slug}/favourite`, {
+        method: 'POST'
+      });
+      isFavourited = res.is_favourited;
+    } catch (e) {
+      favError = e instanceof Error ? e.message : 'Failed to update your favourites';
+    } finally {
+      favPending = false;
+    }
+  }
 
   async function confirmAndLoadReference() {
     if (
@@ -206,10 +242,27 @@
   {:else if currentUser}
     <div class="stmt-actions">
       <Button href={`/statements/${stmt.slug}/submit`}>Submit code</Button>
+      <!-- Phase 26: the heart (server-authoritative toggle; the state rides
+           the detail DTO) + "Add to collection" (owner-only items — the
+           modal lists the caller's collections). Both authenticated-only:
+           the anonymous view keeps the sign-in CTA below. -->
+      <FavouriteToggle favourited={isFavourited} pending={favPending} onclick={toggleFavourite} />
+      <Button variant="secondary" onclick={() => { collectionModalOpen = true; }}>
+        Add to collection
+      </Button>
       {#if mySubmissionCount !== null}
         <a class="muted" href="/submissions?statement_slug={stmt.slug}">Your submissions: {mySubmissionCount}</a>
       {/if}
     </div>
+    {#if favError}
+      <Alert tone="danger">{favError}</Alert>
+    {/if}
+    <AddToCollectionModal
+      bind:open={collectionModalOpen}
+      statementId={stmt.id}
+      slug={stmt.slug}
+      title={stmt.title}
+    />
   {:else}
     <div class="stmt-actions">
       <Button href="/login?mode=login">Sign in to submit code</Button>

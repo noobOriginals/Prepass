@@ -68,18 +68,18 @@ struct StatementRow {
 }
 
 #[derive(sqlx::FromRow)]
-struct SummaryRow {
-    slug: String,
-    title: String,
-    language: Language,
-    io_mode: IoMode,
-    category: StatementCategory,
-    curation_status: CurationStatus,
-    status: StatementStatus,
-    author_handle: String,
-    created_at: DateTime<Utc>,
-    hidden_subtask_count: i64,
-    closed_at: Option<DateTime<Utc>>,
+pub(crate) struct SummaryRow {
+    pub slug: String,
+    pub title: String,
+    pub language: Language,
+    pub io_mode: IoMode,
+    pub category: StatementCategory,
+    pub curation_status: CurationStatus,
+    pub status: StatementStatus,
+    pub author_handle: String,
+    pub created_at: DateTime<Utc>,
+    pub hidden_subtask_count: i64,
+    pub closed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -104,13 +104,28 @@ struct SubtaskRow {
 
 // ---------------------------------------------------------------- queries
 
-const SUMMARY_SELECT: &str = "
+/// The public summary column list (the SELECT clause only — no FROM). The
+/// browse, favourites and collection-items surfaces ALL build on this
+/// (Phase 26), so a statement's public card never drifts between them —
+/// one column list, every public surface.
+pub(crate) const SUMMARY_COLUMNS: &str = "
     SELECT s.slug, s.title, s.language, s.io_mode, s.category, s.curation_status, s.status,
            u.handle AS author_handle, s.created_at, s.closed_at,
            (SELECT COUNT(*)::bigint FROM subtasks st WHERE st.statement_id = s.id AND st.hidden AND st.is_current) AS hidden_subtask_count
+";
+
+/// The browse summary query: [`SUMMARY_COLUMNS`] + the statements/users
+/// join. A runtime helper (not a `concat!` const) because the column list
+/// is shared with the favourites/collection surfaces, which append their
+/// own FROM/JOIN clauses to [`SUMMARY_COLUMNS`] directly.
+pub(crate) fn summary_select() -> String {
+    format!(
+        "{SUMMARY_COLUMNS}
     FROM statements s
     JOIN users u ON u.id = s.author_id
-";
+"
+    )
+}
 
 const DETAIL_SELECT: &str = "
     SELECT s.id, s.slug, s.title, s.statement_md, s.language, s.io_mode, s.category,
@@ -169,7 +184,7 @@ fn reference_solutions_of(row: &StatementRow) -> Result<Vec<ReferenceSolution>, 
         .map_err(ApiError::internal)
 }
 
-fn summary_dto(row: &SummaryRow) -> StatementSummary {
+pub(crate) fn summary_dto(row: &SummaryRow) -> StatementSummary {
     StatementSummary {
         slug: row.slug.clone(),
         title: row.title.clone(),
@@ -313,6 +328,14 @@ pub struct BrowseQuery {
     /// Sort whitelist: `newest` (default) | `oldest` | `title`.
     #[serde(default)]
     pub sort: Option<String>,
+    /// Phase 26: restrict to the CALLER's favourites (`true` only —
+    /// `false`/absent = no filter). Meaningful for authenticated users;
+    /// for ANONYMOUS callers the filter yields an EMPTY page (documented
+    /// decision — a shared URL must never 500/400-loop the public browse
+    /// page; the UI hints at sign-in instead). Invalid values are a 400
+    /// (the same strictness as `language`/`sort`).
+    #[serde(default)]
+    pub favourited: Option<String>,
     #[serde(default)]
     pub page: Option<i64>,
     #[serde(default)]
@@ -397,6 +420,25 @@ fn parse_sort(raw: Option<&str>) -> Result<BrowseSort, ApiError> {
     }
 }
 
+/// Validate the `?favourited=` filter (Phase 26). Absent, empty or
+/// `false` = no filter; `true` = restrict to the caller's favourites;
+/// anything else is a clear 400 (the same strictness as language/sort —
+/// the browse page is the forgiving consumer: its UI only ever writes
+/// `true`, and an anonymous visitor with a crafted URL gets the documented
+/// empty page instead of an error).
+fn parse_favourited_filter(raw: Option<&str>) -> Result<bool, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(ApiError::BadRequest(
+            "invalid favourited filter (expected true|false)".to_string(),
+        )),
+    }
+}
+
 /// GET /api/statements — public browse list of published statements.
 ///
 /// Phase 18: closed statements are excluded — a takedown removes the
@@ -409,19 +451,53 @@ fn parse_sort(raw: Option<&str>) -> Result<BrowseSort, ApiError> {
 /// unchanged (`Page<StatementSummary>` — browse stays file-free, the Phase
 /// 21 handoff) and the visibility rules are untouched: drafts, unpublished
 /// and closed statements never match, whatever the filters say.
+///
+/// Phase 26: `?favourited=true` restricts the list to the CALLER's
+/// favourites. The endpoint authenticates BEST-EFFORT for this filter only
+/// (the Phase 18 `optional_from_headers` pattern): an anonymous caller with
+/// the filter gets an EMPTY page (documented decision — a shared/crafted URL
+/// must not error the public browse page; the UI shows a sign-in hint
+/// instead), while an authenticated caller's favourites combine with every
+/// other filter. `favourited=false`/absent = no filter; invalid values 400.
 pub async fn list_statements(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<BrowseQuery>,
 ) -> Result<Json<Page<StatementSummary>>, ApiError> {
     let pagination = Pagination::new(query.page, query.per_page)?;
     let q = parse_q(query.q.as_deref());
     let language = parse_language_filter(query.language.as_deref())?;
     let sort = parse_sort(query.sort.as_deref())?;
+    let favourited = parse_favourited_filter(query.favourited.as_deref())?;
 
-    // The category/q/language predicates are ALWAYS present (nullable
-    // binds): an absent q compiles to `ILIKE '%%'`, which matches every
-    // (non-null) title — so the limit/offset placeholders stay fixed at
-    // $4/$5 (the same fixed-placeholder trick the admin list uses).
+    // The favourites filter binds the caller's id (NULL = no filter). An
+    // anonymous caller with the filter ON gets the empty page up front —
+    // the EXISTS predicate alone would either match nothing useful or need
+    // a second "filter on, no user" state; the early return keeps the SQL
+    // single-shaped.
+    let favourite_user = if favourited {
+        match crate::auth::AuthUser::optional_from_headers(&state, &headers).await {
+            Some(caller) => Some(caller.id()),
+            None => {
+                return Ok(Json(Page {
+                    items: Vec::new(),
+                    page: pagination.page,
+                    per_page: pagination.per_page,
+                    total: 0,
+                }))
+            }
+        }
+    } else {
+        None
+    };
+
+    // The category/q/language/favourites predicates are ALWAYS present
+    // (nullable binds): an absent q compiles to `ILIKE '%%'`, which matches
+    // every (non-null) title — so the limit/offset placeholders stay fixed
+    // ($5/$6 — the same fixed-placeholder trick the admin list uses). The
+    // favourites bind ($4) comes BEFORE them so both the items query and
+    // the COUNT query bind in placeholder order (sqlx binds positionally —
+    // the count binds $1..$4 only).
     let pattern = q
         .as_deref()
         .map(crate::search::escape_ilike_pattern)
@@ -430,15 +506,19 @@ pub async fn list_statements(
     let where_sql = " WHERE s.status = 'published' AND s.closed_at IS NULL \
                      AND ($1::statement_category IS NULL OR s.category = $1) \
                      AND s.title ILIKE '%' || $2 || '%' ESCAPE '\\' \
-                     AND ($3::language IS NULL OR s.language = $3)";
+                     AND ($3::language IS NULL OR s.language = $3) \
+                     AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM favorites f \
+                          WHERE f.statement_id = s.id AND f.user_id = $4))";
 
     let items = sqlx::query_as::<_, SummaryRow>(&format!(
-        "{SUMMARY_SELECT}{where_sql} ORDER BY {} LIMIT $4 OFFSET $5",
+        "{}{where_sql} ORDER BY {} LIMIT $5 OFFSET $6",
+        summary_select(),
         sort.order_by()
     ))
     .bind(query.category)
     .bind(&pattern)
     .bind(language)
+    .bind(favourite_user)
     .bind(pagination.limit())
     .bind(pagination.offset())
     .fetch_all(&state.pool)
@@ -450,6 +530,7 @@ pub async fn list_statements(
             .bind(query.category)
             .bind(&pattern)
             .bind(language)
+            .bind(favourite_user)
             .fetch_one(&state.pool)
             .await
             .map_err(ApiError::internal)?;
@@ -473,6 +554,10 @@ pub async fn list_statements(
 /// the detail with `closed_at`/`closed_reason` set (the closed indication on
 /// their statement page); any other caller gets the same 404 as a missing
 /// statement (existence is not leaked). Drafts stay hidden as before.
+///
+/// Phase 26: the same best-effort caller computes `is_favourited` (the
+/// caller's favourite state rides the DTO — the documented fold-in;
+/// anonymous callers get `false`).
 pub async fn get_statement(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -489,9 +574,16 @@ pub async fn get_statement(
         return Err(ApiError::NotFound("statement not found".to_string()));
     }
 
+    // Best-effort auth, loaded ONCE and used twice: the Phase 18 closed
+    // owner-check below, and the Phase 26 favourite state (`is_favourited`
+    // on the DTO — the documented "fold into the detail" decision, one
+    // less round-trip than a separate state endpoint). Anonymous callers
+    // are simply `None` → the favourite state is false (never an error).
+    let caller = crate::auth::AuthUser::optional_from_headers(&state, &headers).await;
+
     if row.closed_at.is_some() {
-        let is_owner = crate::auth::AuthUser::optional_from_headers(&state, &headers)
-            .await
+        let is_owner = caller
+            .as_ref()
             .is_some_and(|caller| caller.id() == row.author_id);
         if !is_owner {
             return Err(ApiError::NotFound("statement not found".to_string()));
@@ -509,6 +601,21 @@ pub async fn get_statement(
 
     let eff_io_mode = example_row.io_mode.unwrap_or(row.io_mode);
 
+    // Phase 26: the caller's favourite state (false when anonymous — the
+    // DTO field rides the contract so the statement page's heart needs no
+    // second request).
+    let is_favourited = match &caller {
+        Some(caller) => sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM favorites WHERE user_id = $1 AND statement_id = $2)",
+        )
+        .bind(caller.id())
+        .bind(row.id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(ApiError::internal)?,
+        None => false,
+    };
+
     let example = PublicExampleSubtask {
         io_mode: eff_io_mode,
         input_text: example_row.input_text,
@@ -523,6 +630,7 @@ pub async fn get_statement(
     };
 
     Ok(Json(StatementDetail {
+        id: row.id,
         slug: row.slug,
         title: row.title,
         statement_md: row.statement_md,
@@ -537,6 +645,7 @@ pub async fn get_statement(
         example,
         closed_at: row.closed_at,
         closed_reason: row.closed_reason,
+        is_favourited,
     }))
 }
 
@@ -671,7 +780,8 @@ pub async fn list_my_statements(
     let pagination = Pagination::new(query.page, query.per_page)?;
 
     let items = sqlx::query_as::<_, SummaryRow>(&format!(
-        "{SUMMARY_SELECT} WHERE s.author_id = $1 ORDER BY s.created_at DESC, s.id DESC LIMIT $2 OFFSET $3"
+        "{} WHERE s.author_id = $1 ORDER BY s.created_at DESC, s.id DESC LIMIT $2 OFFSET $3",
+        summary_select()
     ))
     .bind(caller.id())
     .bind(pagination.limit())

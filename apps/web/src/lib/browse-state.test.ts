@@ -17,7 +17,7 @@ import {
   type BrowseFilters
 } from './browse-state';
 
-const BASE: BrowseFilters = { tab: DEFAULT_TAB, q: '', language: '', sort: DEFAULT_SORT, page: 1 };
+const BASE: BrowseFilters = { tab: DEFAULT_TAB, q: '', language: '', sort: DEFAULT_SORT, page: 1, favourited: false };
 
 describe('parseBrowseSearch', () => {
   it('defaults every filter when the search is empty', () => {
@@ -28,7 +28,7 @@ describe('parseBrowseSearch', () => {
   it('parses the full param set', () => {
     expect(
       parseBrowseSearch('?tab=user_uploaded&q=two+sums&language=cpp&sort=title&page=3')
-    ).toEqual({ tab: 'user_uploaded', q: 'two sums', language: 'cpp', sort: 'title', page: 3 });
+    ).toEqual({ tab: 'user_uploaded', q: 'two sums', language: 'cpp', sort: 'title', page: 3, favourited: false });
   });
 
   it('accepts a leading question mark or not', () => {
@@ -68,6 +68,17 @@ describe('parseBrowseSearch', () => {
     const encoded = new URLSearchParams({ q: '100% & more?/=' }).toString();
     expect(parseBrowseSearch(`?${encoded}`).q).toBe('100% & more?/=');
   });
+
+  // Phase 26: the favourites filter — the exact string `true` or the
+  // converged default; a crafted/shared value never errors the page.
+  it('parses the favourites filter (only the exact string "true" is on)', () => {
+    expect(parseBrowseSearch('?favourited=true').favourited).toBe(true);
+    expect(parseBrowseSearch('?favourited=false').favourited).toBe(false);
+    expect(parseBrowseSearch('?favourited=TRUE').favourited).toBe(false);
+    expect(parseBrowseSearch('?favourited=1').favourited).toBe(false);
+    expect(parseBrowseSearch('?favourited=').favourited).toBe(false);
+    expect(parseBrowseSearch('').favourited).toBe(false);
+  });
 });
 
 describe('buildBrowseSearch', () => {
@@ -77,9 +88,13 @@ describe('buildBrowseSearch', () => {
 
   it('serializes only the non-defaults', () => {
     expect(
-      buildBrowseSearch({ tab: 'user_uploaded', q: '', language: 'rust', sort: 'newest', page: 1 })
+      buildBrowseSearch({ tab: 'user_uploaded', q: '', language: 'rust', sort: 'newest', page: 1, favourited: false })
     ).toBe('tab=user_uploaded&language=rust');
     expect(buildBrowseSearch({ ...BASE, q: 'two sums', page: 2 })).toBe('q=two+sums&page=2');
+    // Phase 26: the favourites filter serializes as `favourited=true`
+    // (the only value the API's whitelist accepts as "on").
+    expect(buildBrowseSearch({ ...BASE, favourited: true })).toBe('favourited=true');
+    expect(buildBrowseSearch({ ...BASE, favourited: true, page: 2 })).toBe('favourited=true&page=2');
   });
 
   it('round-trips through parse for every non-default combination', () => {
@@ -91,7 +106,8 @@ describe('buildBrowseSearch', () => {
       { ...BASE, sort: 'oldest' },
       { ...BASE, sort: 'title' },
       { ...BASE, page: 42 },
-      { tab: 'user_uploaded', q: 'sum', language: 'c', sort: 'title', page: 3 }
+      { tab: 'user_uploaded', q: 'sum', language: 'c', sort: 'title', page: 3, favourited: false },
+      { ...BASE, favourited: true }
     ];
     for (const f of filters) {
       expect(parseBrowseSearch(buildBrowseSearch(f)), JSON.stringify(f)).toEqual(f);
@@ -104,6 +120,10 @@ describe('buildBrowseApiQuery', () => {
     expect(buildBrowseApiQuery(BASE, 20)).toBe('category=curated&page=1&per_page=20');
     expect(buildBrowseApiQuery({ ...BASE, q: 'a b', language: 'cpp', sort: 'title', page: 2 }, 50)).toBe(
       'category=curated&page=2&per_page=50&q=a+b&language=cpp&sort=title'
+    );
+    // Phase 26: the favourites filter rides the API query (only when on).
+    expect(buildBrowseApiQuery({ ...BASE, favourited: true }, 20)).toBe(
+      'category=curated&page=1&per_page=20&favourited=true'
     );
   });
 
@@ -123,6 +143,7 @@ describe('isDefaultView', () => {
     expect(isDefaultView({ ...BASE, language: 'python' })).toBe(false);
     expect(isDefaultView({ ...BASE, sort: 'oldest' })).toBe(false);
     expect(isDefaultView({ ...BASE, page: 2 })).toBe(false);
+    expect(isDefaultView({ ...BASE, favourited: true })).toBe(false);
   });
 });
 

@@ -228,6 +228,45 @@ pub fn router(state: AppState) -> Router {
             "/api/author/statements/{slug}/generations/latest",
             get(handlers::generation::get_latest_generation),
         )
+        // Favourites (Phase 26): the toggle + the caller's favourites list.
+        // The per-statement STATE rides the public detail DTO
+        // (`is_favourited`, best-effort auth) — no separate state route
+        // (the documented fold-in).
+        .route(
+            "/api/me/favourites",
+            get(handlers::favourites::list_my_favourites),
+        )
+        .route(
+            "/api/statements/{slug}/favourite",
+            post(handlers::favourites::toggle_favourite),
+        )
+        // Collections (Phase 26): the visibility-filtered list + CRUD +
+        // items + reorder. Visibility/authz rules live in
+        // handlers/collections.rs (private → 404 for non-owners; the
+        // official flag is curator/admin-only).
+        .route(
+            "/api/collections",
+            get(handlers::collections::list_collections)
+                .post(handlers::collections::create_collection),
+        )
+        .route(
+            "/api/collections/{slug}",
+            get(handlers::collections::get_collection)
+                .patch(handlers::collections::update_collection)
+                .delete(handlers::collections::delete_collection),
+        )
+        .route(
+            "/api/collections/{slug}/items",
+            post(handlers::collections::add_collection_item),
+        )
+        .route(
+            "/api/collections/{slug}/items/order",
+            put(handlers::collections::reorder_collection_items),
+        )
+        .route(
+            "/api/collections/{slug}/items/{statement_id}",
+            delete(handlers::collections::remove_collection_item),
+        )
         // Every unknown /api path still answers with a JSON error.
         .route("/api/{*rest}", any(api_not_found));
 

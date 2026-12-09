@@ -58,8 +58,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 23 — Test generators, stress testing & special-judge polish | ✅ Done | `b6b6796` |
 | 24 — Curation v2: editorial review & comments | ✅ Done | `55b6fcb` |
 | 25 — Profiles, contribution history & reputation | ✅ Done | `9b8a55d` |
+| 26 — Favourites & collections | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 26 — Favourites & collections**
+**Next up: Phase 27 — Discussions & community moderation**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -2881,3 +2882,187 @@ make smoke                      # register → publish → upload → 100%
 - **Phase 34 handoff** — the authz matrix should cover
   `GET /api/users/{handle}/profile` (public — no auth; the 404 shape is pinned)
   + the two award paths (atomicity/idempotency pins live in phase25.rs).
+
+### Phase 26 — Favourites & collections — ✅ Done
+
+**Scope**: problem organisation (roadmap 4) — favourites (heart + toggle
+API + `?favourited=true` browse filter + `GET /api/me/favourites`) and
+collections (owner-ordered statement lists: CRUD + items + reorder +
+`/collections` + `/collections/{slug}` pages + "Add to collection" on
+statement pages + official collections).
+
+**Done**
+- **Migration 0013 (additive)** — `favorites` (UNIQUE (user_id,
+  statement_id) + `favorites_statement_idx` for the filter), `collections`
+  (owner CASCADE; `collection_visibility` enum public/private — the repo's
+  enum convention; `is_official` + the `NOT is_official OR visibility =
+  'public'` CHECK; `updated_at` trigger), `collection_items` (GAP-ALLOWING
+  `position` — a sort key, UNIQUE only on (collection_id, statement_id);
+  `(collection_id, position)` index). Statement deletion CASCADEs
+  favourites/items (collections survive with empty lists — the Phase 17
+  delete rule makes a favourited statement deletable only rarely; CASCADE
+  is the simple correct shape); owner deletion CASCADEs collections/
+  favourites (the documented user-CASCADE stance). Staged-on-data proof +
+  contract pins (`schema.rs`, 18 tests).
+- **Favourites** — `POST /api/statements/{slug}/favourite` (toggle; auth;
+  idempotent; returns the NEW state; EXISTS + ON CONFLICT race-safe — a
+  lost insert race answers `true`, the UNIQUE constraint is the invariant,
+  never a 500), `GET /api/me/favourites` (paginated; published+open only —
+  a takedown never resurrects; public DTOs + `favourited_at`), the state
+  FOLDED INTO the statement detail DTO (`is_favourited`, best-effort auth,
+  anonymous = false — no separate endpoint, the spec's recommendation).
+  Browse `?favourited=true` (combines with every filter; **anonymous →
+  EMPTY page (200)** + a UI sign-in hint — a shared/crafted URL must never
+  error the public browse page; invalid values → 400, the strict-API /
+  forgiving-page split). Heart on statement pages (server-authoritative
+  toggle — the response IS the new state; inline SVG; both themes; mobile)
+  + "Favourites only" browse control — **through the `createBrowseUrlSync`
+  guard** (the Phase 22 inheritance rule: the filter rides the same URL
+  state, never a direct `page.url` comparison; browse-state.ts
+  parse/build/API-query/isDefaultView extended + unit-tested).
+- **Collections** — `GET /api/collections` (visibility-filtered: public +
+  official for everyone, own incl. private when authed; official-first
+  then newest), `POST` (slug user-chosen or auto — the statement shape;
+  `is_official` **curator/admin-only**, 400 otherwise — no silent
+  downgrade), `GET /{slug}` (private → **404 for non-owners** — existence
+  hidden, the documented 404-vs-403 choice, pinned shape-identical to the
+  missing-collection error), owner `PATCH` (title/description/visibility)
+  + staff-only `is_official` (forces public; staff can't flag others'
+  PRIVATE collections — 404, they can't see what they can't flag), owner
+  `DELETE` (items cascade), items `POST` (append or explicit position;
+  duplicate → 409; published+open statements only — never create invisible
+  items), item `DELETE`, `PUT …/items/order` (the FULL visible list →
+  renumbered 0..n-1 in one transaction; wrong-set/duplicate → 400; hidden
+  items keep their positions). Non-owner mutations: **403 public / 404
+  private** (the existence-hiding split). Item visibility: the items list
+  + `item_count` show published+open only — a takedown never resurrects
+  through a collection, a draft never leaks through a public one; hidden
+  rows survive (only statement DELETION cascades) and reappear in place on
+  republish. Bounds: title ≤120, description ≤2000, slug 3–64 (the
+  statement rules).
+- **Collection pages** — `/collections` (kit cards; Official/Private/Yours
+  badges; EmptyState; create modal) + `/collections/{slug}` (ordered items
+  linking to statement pages; owner controls: add-by-slug / up-down
+  reorder / edit modal / delete-confirm; the `is_owner` flag rides the DTO
+  — no me() needed) + "Add to collection" modal on statement pages (the
+  caller's collections with membership toggles + create-new-and-add). Nav
+  "Collections" link (public surface — outside the isAuthed block, like
+  Browse). **Profile UNCHANGED** (the spec's recommendation — collections
+  have their own pages; the Phase 25 handoff said favourites could surface
+  on the profile LATER — deliberately not taken this phase).
+- **Buildx hygiene (the Phase 25 handoff)** — the `DOCKER_BUILDKIT=0`
+  fallback mirrored into the Makefile (`BUILDX_GUARD`, the SAME recipe line
+  as the build — the export only lives for its shell) on deploy-up /
+  deploy-migrate / deploy-seed; `make deploy-up` + `make smoke` verified in
+  a sandboxed session (`~/.docker` not writable → the note fires → both
+  pass). CONDITIONAL by design — CI (writable `~/.docker`) keeps the
+  default buildx path.
+- **Tests** — `phase26.rs` (**25**: 18 in-phase + 5 reviewer round-1 pins +
+  2 fix pins): toggle round-trip + detail/list state + per-caller views;
+  auth 401s; draft/unknown 404s; browse filter (combinatorics, anonymous
+  empty, invalid 400); favourites scope (unpublished/closed leave the list,
+  republish/reopen restores — rows survive); collection CRUD + slug/text
+  rules; visibility (private 404 = the missing shape; list filtering);
+  owner-only mutations (403/404 split); items (append/gap/duplicate 409/
+  draft 404/negative 400/remove 404/reorder + wrong-set & duplicate 400s);
+  item visibility (unpublish hides, row survives, republish restores);
+  official (staff-only create/patch, contradiction 400, forces public,
+  staff can't flag others' private, anonymous visibility); statement-
+  deletion CASCADE; leak scan (no hidden data through favourites/
+  collections). **Reviewer round-1 pins (5)**: stranger×official-flag
+  leak-safe authz ORDER, closed statements leave the favourites list AND
+  the browse filter, owner-can-favourite-own-closed, reorder-preserves-
+  hidden-positions, concurrent-toggle race (no 500, no duplicates,
+  response/state agreement). `schema.rs` 0013 staged test. Vitest **158**
+  (+favourites filter parse/build/API-query/default-view). E2E **15/15**
+  (NEW `collections.spec.ts` — heart → browse filter → create → add →
+  visit → remove → delete; ~10s; API setup after the UI register).
+- **Review fixes (round 1, findings 1 + 2)** — (1) the favourite-toggle
+  **existence oracle** CLOSED: `toggle_favourite`'s published-only lookup
+  would let any authenticated user probe closed-statement existence (200 vs
+  404) while the detail endpoint hides closed existence from non-owners
+  (Phase 18) — the toggle now applies the same rule: closed + non-owner →
+  the shape-identical 404 (owner path + open statements unaffected);
+  pinned by `favourite_toggle_closed_statement_404s_for_non_owners`
+  (the reviewer's owner pin stays green). (2) the auto-generated
+  collection **slug truncation**: the `-2`..`-500` collision suffix can
+  exceed the 64-char cap — the candidate is truncated to the cap BEFORE the
+  uniqueness check (the check runs on exactly what gets inserted; the n >
+  500 guard is the exhaustion backstop); pinned by
+  `auto_generated_collection_slug_stays_within_the_cap`.
+
+**Key files**: `migrations/0013_favourites_collections.sql`,
+`apps/api/src/handlers/{favourites,collections,statements,mod}.rs`,
+`apps/api/src/{models,lib}.rs`, `apps/api/tests/{phase26,schema}.rs`,
+`apps/web/src/lib/{browse-state,browse-state.test,types}.ts`,
+`apps/web/src/lib/components/{FavouriteToggle,AddToCollectionModal}.svelte`,
+`apps/web/src/routes/{+layout,statements/+page,statements/[slug]/+page}.svelte`,
+`apps/web/src/routes/collections/{+page,[slug]/+page}.svelte`,
+`apps/e2e/tests/collections.spec.ts`, `Makefile`, `AGENTS.md`
+
+**Verify by**:
+```sh
+make lint && make test          # 464 cargo tests (phase26 25, schema 18)
+make web-check && make web-test # svelte-check 0/0 + build; 158 vitest
+make e2e                        # 15/15 incl. the collections spec
+make smoke                      # register → publish → upload → 100% (buildx guard)
+# manual: /statements → heart a statement → "Favourites only" (URL
+#   ?favourited=true — shareable; back/forward walks it) → /collections →
+#   New collection → statement page "Add to collection" → collection page
+#   (reorder arrows, remove, edit, delete) vs the anonymous read-only view
+```
+
+**Notes / gotchas**
+- **`StatementDetail.id` + `CollectionItem.statement_id` are new public
+  fields** (UUIDs — not secret; the slug stays the public identifier and
+  grants the same access). The items endpoints are statement_id-keyed (the
+  spec's shape), so the owner's UI needs them; the leak-scan test pins that
+  nothing hidden rides along.
+- **The browse filter's placeholder order**: the favourites bind is `$4`
+  and LIMIT/OFFSET moved to `$5/$6` — sqlx binds POSITIONALLY, so the COUNT
+  query (binds $1..$4 only) and the items query must agree (a `$6`
+  favourites predicate 500'd the count during development; the phase tests
+  pin it now).
+- **Favourites scope vs toggle asymmetry (documented, review-signed)**: the
+  toggle accepts any `status='published'` statement — closed keeps that
+  status, so the OWNER can still toggle from the owner-only detail (the
+  reviewer's pin), and closed + NON-OWNER is the Phase 18 404 (the review
+  fix above); the favourites LIST shows published+open only (the row
+  survives; it reappears on reopen).
+- **Reorder validates against the VISIBLE set** — hidden items (unpublished/
+  closed) keep their positions untouched (gaps allowed; they reappear in
+  place on republish — the reviewer's pin); the UI can only ever send the
+  list it renders (the full-list PUT is the documented shape).
+- **`is_owner` decodes via `COALESCE(c.owner_id = $1::uuid, FALSE)`** — the
+  caller id is ALWAYS bound ($1; NULL anonymous → FALSE); a plain `=` would
+  decode NULL into a non-Option bool.
+- **The buildx guard is a VARIABLE, not a recipe line** — the export only
+  lives for its shell, so guard + build share ONE recipe line (a `define`
+  on a separate line silently wouldn't reach docker compose). e2e.sh keeps
+  its own guard (harmless double). CONDITIONAL: CI keeps buildx (writable
+  `~/.docker`).
+- **The AddToCollection modal's membership is an N+1 on open** (list →
+  per-collection details) — acceptable for personal collection counts; a
+  membership-by-statement endpoint is a future optimisation (documented).
+- **Collection creation is not rate-limited this phase** (owner-gated,
+  cheap — the Phase 10 limiter is available if abuse shows).
+- **The e2e collections spec sets the statement up via the API** (login
+  after the UI register — the `request` FIXTURE is itself an
+  APIRequestContext; the top-level `request.newContext()` factory is for
+  non-test code) and uses ONE `page.once('dialog')` handler (two would
+  double-accept the delete confirm).
+- **New source files chmod 644** (the Phase 17/20 umask gotcha recurred via
+  the write tool — applied; the runtime image only carries generated
+  artifacts + 644 migrations, so the pre-existing 600-mode test files never
+  reach the image).
+- **chrono advisory (RUSTSEC-2026-0543)**: unchanged — no fixed version
+  exists; `make audit` stays green (allowed unmaintained warning). No
+  dependency changes this phase (`make audit` not re-run).
+- **Phase 27 handoff** — the rate-limiter keys (`rate_limit_configs`) are
+  the pattern for the discussion cooldown/daily cap; the soft-delete +
+  report/flag shapes parallel `curation_comments` (Phase 24) and the
+  phase-18 admin queue; `discussion_comments` rides the same sanitized
+  markdown renderer.
+- **Phase 33 handoff** — the official "Starter pack" collection seeds via
+  the admin identity (`is_official` is already staff-settable); the
+  seed-content binary should upsert by slug like the admin seed.

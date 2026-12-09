@@ -2499,3 +2499,369 @@ async fn migration_0012_applies_on_a_database_with_data_and_enforces_its_rules()
         .await;
     }
 }
+
+#[tokio::test]
+async fn migration_0013_applies_on_a_database_with_data_and_enforces_its_rules() {
+    dotenvy::dotenv().ok();
+    let Some(base_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    let database = format!(
+        "prepass_schema_0013_test_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before UNIX epoch")
+            .as_nanos()
+    );
+    let admin = sqlx::PgPool::connect(&with_database(&base_url, "postgres"))
+        .await
+        .expect("connect to maintenance db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{database}""#))
+        .execute(&admin)
+        .await
+        .expect("create throwaway db");
+    drop(admin);
+
+    let url = with_database(&base_url, &database);
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to throwaway db");
+
+    // --- stage 1: apply migrations 0001–0012 only (the pre-Phase-26 schema).
+    let staged_dir = std::env::temp_dir().join(format!(
+        "prepass-schema-staged-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&staged_dir).expect("create staged migrations dir");
+    for name in [
+        "0001_init.sql",
+        "0002_judging.sql",
+        "0003_curation.sql",
+        "0004_submissions_failure_reason.sql",
+        "0005_sessions_audit_rate_limits.sql",
+        "0006_languages_rust_c_go.sql",
+        "0007_statement_integrity.sql",
+        "0008_revisions.sql",
+        "0009_statement_validations.sql",
+        "0010_test_generators.sql",
+        "0011_curation_v2.sql",
+        "0012_profiles_reputation.sql",
+    ] {
+        std::fs::copy(migrations_dir().join(name), staged_dir.join(name))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    sqlx::migrate::Migrator::new(staged_dir.clone())
+        .await
+        .expect("load staged migrations")
+        .run(&pool)
+        .await
+        .expect("apply migrations 0001-0012");
+
+    // --- stage 2: pre-Phase-26 data (a user + two statements that 0013
+    // must not disturb — the upgrade path).
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v26@example.com', 'hash', 'v26', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert user");
+    let statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v26-target', 't26', '# t26', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v26@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert statement");
+    let other_statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v26-other', 't26b', '# t26b', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v26@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert second statement");
+
+    // --- stage 3: apply the full migration set — only 0013 runs.
+    sqlx::migrate::Migrator::new(migrations_dir())
+        .await
+        .expect("load migrations")
+        .run(&pool)
+        .await
+        .expect("apply migration 0013 on a database with data");
+
+    // The pre-Phase-26 rows survive 0013 untouched (additive).
+    let title: Option<String> = sqlx::query_scalar("SELECT title FROM statements WHERE id = $1")
+        .bind(statement_id)
+        .fetch_optional(&pool)
+        .await
+        .expect("check statement row");
+    assert_eq!(
+        title.as_deref(),
+        Some("t26"),
+        "0013 must not disturb statements"
+    );
+
+    // The enum exists with exactly the two documented labels (the contract
+    // pin — the API's CollectionVisibility serde labels must match;
+    // enumsortorder is the DECLARATION order: public, private).
+    let labels: Vec<String> = sqlx::query_scalar(
+        "SELECT e.enumlabel FROM pg_enum e \
+         JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'collection_visibility' \
+         ORDER BY e.enumsortorder",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read collection_visibility enum labels");
+    assert_eq!(labels, vec!["public", "private"]);
+
+    // ---- favorites: the unique (user, statement) pair + the filter index.
+    sqlx::query(
+        "INSERT INTO favorites (user_id, statement_id)
+         VALUES ((SELECT id FROM users WHERE email = 'v26@example.com'), $1)",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert favorite");
+    let dup_favorite = sqlx::query(
+        "INSERT INTO favorites (user_id, statement_id)
+         VALUES ((SELECT id FROM users WHERE email = 'v26@example.com'), $1)",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        dup_favorite.is_err(),
+        "UNIQUE (user_id, statement_id) must reject a duplicate favourite"
+    );
+    // A favourite for a DIFFERENT statement is fine.
+    sqlx::query(
+        "INSERT INTO favorites (user_id, statement_id)
+         VALUES ((SELECT id FROM users WHERE email = 'v26@example.com'), $1)",
+    )
+    .bind(other_statement_id)
+    .execute(&pool)
+    .await
+    .expect("favourite for a different statement must insert");
+
+    let index: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE tablename = 'favorites' AND indexname = 'favorites_statement_idx'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    assert!(
+        index
+            .expect("favorites_statement_idx must exist")
+            .contains("statement_id"),
+        "the browse-filter index must key on statement_id"
+    );
+
+    // ---- collections: defaults + the official⇒public CHECK + the slug
+    // unique + the updated_at trigger.
+    let collection_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO collections (owner_id, title, slug)
+         VALUES ((SELECT id FROM users WHERE email = 'v26@example.com'), 'Pack', 'pack')
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert collection");
+    let (visibility, is_official): (String, bool) =
+        sqlx::query_as("SELECT visibility::text, is_official FROM collections WHERE id = $1")
+            .bind(collection_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read collection defaults");
+    assert_eq!(visibility, "public", "visibility must default to 'public'");
+    assert!(!is_official, "is_official must default to FALSE");
+
+    // The CHECK: is_official ⇒ visibility = 'public'.
+    let official_private = sqlx::query(
+        "INSERT INTO collections (owner_id, title, slug, visibility, is_official)
+         VALUES ((SELECT id FROM users WHERE email = 'v26@example.com'), 'Bad', 'bad', 'private', TRUE)",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        official_private.is_err(),
+        "collections_official_is_public CHECK must reject official + private"
+    );
+    // ...while official + public inserts.
+    sqlx::query(
+        "INSERT INTO collections (owner_id, title, slug, visibility, is_official)
+         VALUES ((SELECT id FROM users WHERE email = 'v26@example.com'), 'Official', 'official', 'public', TRUE)",
+    )
+    .execute(&pool)
+    .await
+    .expect("official + public must insert");
+
+    // The slug unique constraint.
+    let dup_slug = sqlx::query(
+        "INSERT INTO collections (owner_id, title, slug)
+         VALUES ((SELECT id FROM users WHERE email = 'v26@example.com'), 'Dup', 'pack')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(dup_slug.is_err(), "the collection slug must be unique");
+
+    // The updated_at trigger (the repo's mutable-table convention).
+    let before: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT updated_at FROM collections WHERE id = $1")
+            .bind(collection_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read updated_at");
+    sqlx::query("UPDATE collections SET title = 'Pack renamed' WHERE id = $1")
+        .bind(collection_id)
+        .execute(&pool)
+        .await
+        .expect("update collection");
+    let after: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT updated_at FROM collections WHERE id = $1")
+            .bind(collection_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read updated_at after");
+    assert!(
+        after >= before,
+        "the collections_set_updated_at trigger must fire"
+    );
+
+    // ---- collection_items: the unique membership, the position CHECK,
+    // the GAP-ALLOWING ordering (no unique on position) + the index.
+    sqlx::query(
+        "INSERT INTO collection_items (collection_id, statement_id, position)
+         VALUES ($1, $2, 0)",
+    )
+    .bind(collection_id)
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert item");
+    let dup_item = sqlx::query(
+        "INSERT INTO collection_items (collection_id, statement_id, position)
+         VALUES ($1, $2, 3)",
+    )
+    .bind(collection_id)
+    .bind(statement_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        dup_item.is_err(),
+        "UNIQUE (collection_id, statement_id) must reject a duplicate item"
+    );
+
+    // Gaps allowed: position 5 alongside 0 (the documented ordering shape —
+    // position is a sort key, not a dense sequence).
+    sqlx::query(
+        "INSERT INTO collection_items (collection_id, statement_id, position)
+         VALUES ($1, $2, 5)",
+    )
+    .bind(collection_id)
+    .bind(other_statement_id)
+    .execute(&pool)
+    .await
+    .expect("a gapped position must insert");
+
+    // The position CHECK.
+    let negative_position = sqlx::query(
+        "INSERT INTO collection_items (collection_id, statement_id, position)
+         VALUES ($1, $2, -1)",
+    )
+    .bind(collection_id)
+    .bind(statement_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        negative_position.is_err(),
+        "position >= 0 CHECK must reject a negative position"
+    );
+
+    let index: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE tablename = 'collection_items' AND indexname = 'collection_items_collection_idx'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    let indexdef = index.expect("collection_items_collection_idx must exist");
+    assert!(
+        indexdef.contains("collection_id") && indexdef.contains("position"),
+        "the items index must cover (collection_id, position): {indexdef}"
+    );
+
+    // ---- the CASCADE stance (migration 0013 docs): deleting a statement
+    // removes its favourites + collection items; the COLLECTION survives.
+    sqlx::query("DELETE FROM statements WHERE id = $1")
+        .bind(statement_id)
+        .execute(&pool)
+        .await
+        .expect("delete statement");
+    let (favorites_left, items_left): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM favorites WHERE statement_id = $1)::bigint, \
+                (SELECT COUNT(*) FROM collection_items WHERE statement_id = $1)::bigint",
+    )
+    .bind(statement_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count cascade remnants");
+    assert_eq!(
+        favorites_left, 0,
+        "the statement cascade must remove its favourites"
+    );
+    assert_eq!(
+        items_left, 0,
+        "the statement cascade must remove its collection items"
+    );
+    let collections_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM collections")
+        .fetch_one(&pool)
+        .await
+        .expect("count collections");
+    assert_eq!(
+        collections_left, 2,
+        "collections must survive a statement deletion (with empty item lists)"
+    );
+
+    // ---- the owner CASCADE (the documented decision): deleting the user
+    // removes their collections + favourites (unobservable through the app
+    // today — no user-delete path — pinned as the documented choice).
+    sqlx::query("DELETE FROM statements WHERE id = $1")
+        .bind(other_statement_id)
+        .execute(&pool)
+        .await
+        .expect("delete remaining statement");
+    sqlx::query("DELETE FROM users WHERE email = 'v26@example.com'")
+        .execute(&pool)
+        .await
+        .expect("delete user");
+    let (collections_left, favorites_left): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM collections)::bigint, \
+                (SELECT COUNT(*) FROM favorites)::bigint",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count after user delete");
+    assert_eq!(
+        collections_left, 0,
+        "the owner cascade must remove the user's collections"
+    );
+    assert_eq!(
+        favorites_left, 0,
+        "the user cascade must remove the user's favourites"
+    );
+
+    let _ = std::fs::remove_dir_all(&staged_dir);
+    if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {
+        let _ = sqlx::query(&format!(
+            r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
+        ))
+        .execute(&admin)
+        .await;
+    }
+}

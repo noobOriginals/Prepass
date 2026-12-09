@@ -110,6 +110,18 @@
           href="/statements"
           onclick={closeMenu}
         >Browse</a>
+        <!-- Phase 26: collections — a PUBLIC surface (public + official
+             collections list for everyone; the caller's own join in when
+             authenticated), so the link sits outside the isAuthed block
+             like Browse. The same nav-links block feeds the desktop bar
+             AND the collapsed mobile menu. -->
+        <a
+          class="nav-link"
+          class:active={active('/collections')}
+          aria-current={active('/collections') ? 'page' : undefined}
+          href="/collections"
+          onclick={closeMenu}
+        >Collections</a>
         {#if isAuthed}
           <a
             class="nav-link"

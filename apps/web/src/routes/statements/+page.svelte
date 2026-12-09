@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { api } from '#lib/api';
+  import { api, getToken } from '#lib/api';
+  import { me } from '#lib/auth';
   import {
     BROWSE_LANGUAGES,
     BROWSE_SORTS,
@@ -15,7 +16,7 @@
     parseBrowseSearch,
     type BrowseFilters
   } from '#lib/browse-state';
-  import type { Page, StatementSummary } from '#lib/types';
+  import type { AuthUser, Page, StatementSummary } from '#lib/types';
   import {
     Alert,
     Badge,
@@ -100,6 +101,25 @@
   let language = $state('');
   let sort = $state<string>(DEFAULT_SORT);
   let pageNum = $state(1);
+  // Phase 26: the favourites filter — the URL is the source of truth like
+  // every other filter (it rides the SAME self-write guard; the Phase 22
+  // inheritance rule: never compare against page.url directly). Only
+  // meaningful for authenticated users — the control renders for them; an
+  // anonymous visitor with the param in a shared URL gets the API's empty
+  // page + a sign-in hint (the documented decision).
+  let favourited = $state(false);
+  let authed = $state(false);
+
+  onMount(async () => {
+    if (getToken()) {
+      try {
+        const user: AuthUser = await me();
+        authed = !!user;
+      } catch {
+        authed = false;
+      }
+    }
+  });
 
   let pageData = $state<Page<StatementSummary> | null>(null);
   let loading = $state(true);
@@ -137,7 +157,7 @@
    * already targets it) — see createBrowseUrlSync. */
   function syncUrl(replace: boolean): void {
     urlSync.write(
-      { tab, q: qInput, language, sort, page: pageNum },
+      { tab, q: qInput, language, sort, page: pageNum, favourited },
       page.url.search.replace(/^\?/, ''),
       replace
     );
@@ -176,6 +196,7 @@
     qInput = '';
     language = '';
     sort = DEFAULT_SORT;
+    favourited = false;
     pageNum = 1;
     syncUrl(false);
   }
@@ -244,6 +265,7 @@
     language = filters.language;
     sort = filters.sort;
     pageNum = filters.page;
+    favourited = filters.favourited;
 
     const seq = ++loadSeq;
     void load(filters, seq);
@@ -262,6 +284,14 @@
   }
 
   function onSortChange(): void {
+    pageNum = 1;
+    syncUrl(false);
+  }
+
+  /** Phase 26: toggle the favourites filter — an explicit choice, so it
+   * PUSHes a history entry like tab/language/sort (through the guard). */
+  function onFavouritedChange(): void {
+    favourited = !favourited;
     pageNum = 1;
     syncUrl(false);
   }
@@ -315,7 +345,32 @@
       onchange={onSortChange}
     />
   </div>
+  {#if authed}
+    <!-- Phase 26: the favourites filter — a pressed-state toggle (the URL
+         is the source of truth; the write rides the self-write guard like
+         every other filter). Authenticated-only: the filter is meaningless
+         without an account (the API answers anonymous callers an empty
+         page — the hint below covers a shared URL). -->
+    <div class="filter-field filter-favourite">
+      <Button
+        variant={favourited ? 'primary' : 'secondary'}
+        aria-pressed={favourited}
+        title="Show only the statements you have favourited"
+        onclick={onFavouritedChange}
+      >
+        <span aria-hidden="true">♥</span> Favourites only
+      </Button>
+    </div>
+  {/if}
 </div>
+
+{#if favourited && !authed}
+  <Alert tone="info" title="Favourites need an account">
+    You're browsing with the favourites filter on, but you're not signed in —
+    <a href="/login">sign in</a> to see your favourited statements (or
+    <button type="button" class="link-button" onclick={clearFilters}>clear the filter</button>).
+  </Alert>
+{/if}
 
 {#if loading}
   <p class="sr-only" role="status">Loading…</p>
@@ -331,7 +386,7 @@
 {:else if error}
   <Alert tone="danger">{error}</Alert>
 {:else if !pageData || pageData.items.length === 0}
-  {#if !isDefaultView({ tab, q: qInput, language, sort, page: pageNum })}
+  {#if !isDefaultView({ tab, q: qInput, language, sort, page: pageNum, favourited })}
     <EmptyState
       title="No statements match"
       message="Try a different search term, language or sort — or clear the filters."
@@ -414,6 +469,20 @@
      screens; flex-wrap + min-width:0 keep the page scroll-free either way. */
   .filter-select {
     flex: 0 1 160px;
+  }
+  /* Phase 26: the favourites toggle rides the same wrapping filter bar. */
+  .filter-favourite {
+    display: flex;
+    align-items: flex-end;
+  }
+  .link-button {
+    background: none;
+    border: none;
+    padding: 0;
+    font: inherit;
+    color: inherit;
+    text-decoration: underline;
+    cursor: pointer;
   }
   .skel-card {
     background: var(--color-surface);
