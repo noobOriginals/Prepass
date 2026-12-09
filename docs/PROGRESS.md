@@ -45,7 +45,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 10 — Sessions, throttles & admin security tooling | ✅ Done | `664df8c` |
 | 11 — Reliable queue, retries, worker scale & accurate timing | ✅ Done | `49a8010` |
 | 12 — Languages: Rust, C, Go | ✅ Done | `8fe9873` |
-| 13 — Design system, dark mode & rich-text foundations | ✅ Done | _(this commit)_ |
+| 13 — Design system, dark mode & rich-text foundations | ✅ Done | `0f2b903` |
 
 **Next up: Phase 14 — Route migration & SPA polish**
 
