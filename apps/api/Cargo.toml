@@ -48,7 +48,7 @@ prepass-storage = { path = "../../packages/prepass-storage" }
 similar = "3.2.1"
 
 [dev-dependencies]
-tower = { version = "0.4", features = ["util"] }
+tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 
 [[bin]]
