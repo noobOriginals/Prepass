@@ -50,7 +50,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 15 — E2E harness & CI | ✅ Done | `44aa0d4` |
 | 16 — Operational readiness | ✅ Done | `6ebd70b` |
 | 17 — Statement integrity & edit policy | ✅ Done | `38f4cec` |
-| 18 — Moderation & statement lifecycle | ✅ Done | _(this commit)_ |
+| 18 — Moderation & statement lifecycle | ✅ Done | `e51b6eb` |
 
 **Next up: Phase 19 — Revision history & diffs**
 
