@@ -2865,3 +2865,421 @@ async fn migration_0013_applies_on_a_database_with_data_and_enforces_its_rules()
         .await;
     }
 }
+
+#[tokio::test]
+async fn migration_0014_applies_on_a_database_with_data_and_enforces_its_rules() {
+    dotenvy::dotenv().ok();
+    let Some(base_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    let database = format!(
+        "prepass_schema_0014_test_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before UNIX epoch")
+            .as_nanos()
+    );
+    let admin = sqlx::PgPool::connect(&with_database(&base_url, "postgres"))
+        .await
+        .expect("connect to maintenance db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{database}""#))
+        .execute(&admin)
+        .await
+        .expect("create throwaway db");
+    drop(admin);
+
+    let url = with_database(&base_url, &database);
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to throwaway db");
+
+    // --- stage 1: apply migrations 0001–0013 only (the pre-Phase-27 schema).
+    let staged_dir = std::env::temp_dir().join(format!(
+        "prepass-schema-staged-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&staged_dir).expect("create staged migrations dir");
+    for name in [
+        "0001_init.sql",
+        "0002_judging.sql",
+        "0003_curation.sql",
+        "0004_submissions_failure_reason.sql",
+        "0005_sessions_audit_rate_limits.sql",
+        "0006_languages_rust_c_go.sql",
+        "0007_statement_integrity.sql",
+        "0008_revisions.sql",
+        "0009_statement_validations.sql",
+        "0010_test_generators.sql",
+        "0011_curation_v2.sql",
+        "0012_profiles_reputation.sql",
+        "0013_favourites_collections.sql",
+    ] {
+        std::fs::copy(migrations_dir().join(name), staged_dir.join(name))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    sqlx::migrate::Migrator::new(staged_dir.clone())
+        .await
+        .expect("load staged migrations")
+        .run(&pool)
+        .await
+        .expect("apply migrations 0001-0013");
+
+    // --- stage 2: pre-Phase-27 data (users + a statement + a favourite that
+    // 0014 must not disturb — the upgrade path).
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v27@example.com', 'hash', 'v27', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert author");
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v27b@example.com', 'hash', 'v27b', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert commenter");
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v27c@example.com', 'hash', 'v27c', 'moderator')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert moderator");
+    let statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v27-target', 't27', '# t27', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v27@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert statement");
+    // A pre-Phase-27 favourite — 0014 must leave it untouched.
+    sqlx::query(
+        "INSERT INTO favorites (user_id, statement_id)
+         VALUES ((SELECT id FROM users WHERE email = 'v27@example.com'), $1)",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert favourite");
+
+    // --- stage 3: apply the full migration set — only 0014 runs.
+    sqlx::migrate::Migrator::new(migrations_dir())
+        .await
+        .expect("load migrations")
+        .run(&pool)
+        .await
+        .expect("apply migration 0014 on a database with data");
+
+    // The pre-Phase-27 rows survive 0014 untouched (additive).
+    let title: Option<String> = sqlx::query_scalar("SELECT title FROM statements WHERE id = $1")
+        .bind(statement_id)
+        .fetch_optional(&pool)
+        .await
+        .expect("check statement row");
+    assert_eq!(
+        title.as_deref(),
+        Some("t27"),
+        "0014 must not disturb statements"
+    );
+    let favorites_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM favorites")
+        .fetch_one(&pool)
+        .await
+        .expect("count favorites");
+    assert_eq!(favorites_left, 1, "0014 must not disturb favorites");
+
+    // The enum exists with exactly the three documented labels (the contract
+    // pin — the API's CommentReportStatus serde labels must match;
+    // enumsortorder is the DECLARATION order: pending, resolved, dismissed).
+    let labels: Vec<String> = sqlx::query_scalar(
+        "SELECT e.enumlabel FROM pg_enum e \
+         JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'comment_report_status' \
+         ORDER BY e.enumsortorder",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read comment_report_status enum labels");
+    assert_eq!(labels, vec!["pending", "resolved", "dismissed"]);
+
+    // ---- discussion_comments: a top-level comment + a reply; the body CHECK;
+    // the thread + parent indexes.
+    let top_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO discussion_comments (statement_id, user_id, body)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v27@example.com'), 'top')
+         RETURNING id",
+    )
+    .bind(statement_id)
+    .fetch_one(&pool)
+    .await
+    .expect("insert top-level comment");
+    let reply_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO discussion_comments (statement_id, user_id, parent_id, body)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v27b@example.com'), $2, 'reply')
+         RETURNING id",
+    )
+    .bind(statement_id)
+    .bind(top_id)
+    .fetch_one(&pool)
+    .await
+    .expect("insert reply");
+
+    // The body CHECK: empty and over-cap are rejected at the DB level.
+    let empty_body = sqlx::query(
+        "INSERT INTO discussion_comments (statement_id, user_id, body)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v27@example.com'), '')",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        empty_body.is_err(),
+        "the body CHECK must reject an empty body"
+    );
+    let over_body = sqlx::query(
+        "INSERT INTO discussion_comments (statement_id, user_id, body)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v27@example.com'), $2)",
+    )
+    .bind(statement_id)
+    .bind("x".repeat(10_001))
+    .execute(&pool)
+    .await;
+    assert!(
+        over_body.is_err(),
+        "the body CHECK must reject a body over 10 000 chars"
+    );
+
+    // The thread index keys on (statement_id, created_at); the replies index
+    // on parent_id.
+    let thread_idx: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE tablename = 'discussion_comments' \
+         AND indexname = 'discussion_comments_statement_created_idx'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    let thread_idx = thread_idx.expect("discussion_comments_statement_created_idx must exist");
+    assert!(
+        thread_idx.contains("statement_id") && thread_idx.contains("created_at"),
+        "the thread index must cover (statement_id, created_at): {thread_idx}"
+    );
+    let parent_idx: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE tablename = 'discussion_comments' \
+         AND indexname = 'discussion_comments_parent_idx'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    assert!(
+        parent_idx
+            .expect("discussion_comments_parent_idx must exist")
+            .contains("parent_id"),
+        "the replies index must key on parent_id"
+    );
+
+    // ---- comment_reports: the default status, the reason CHECK, the UNIQUE
+    // (comment, reporter) pair, and the queue index.
+    let report_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO comment_reports (comment_id, reporter_id, reason)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v27b@example.com'), 'spam')
+         RETURNING id",
+    )
+    .bind(top_id)
+    .fetch_one(&pool)
+    .await
+    .expect("insert report");
+    let status: String =
+        sqlx::query_scalar("SELECT status::text FROM comment_reports WHERE id = $1")
+            .bind(report_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read report status");
+    assert_eq!(status, "pending", "status must default to 'pending'");
+
+    // UNIQUE (comment_id, reporter_id): a duplicate report is rejected.
+    let dup_report = sqlx::query(
+        "INSERT INTO comment_reports (comment_id, reporter_id, reason)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v27b@example.com'), 'again')",
+    )
+    .bind(top_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        dup_report.is_err(),
+        "UNIQUE (comment_id, reporter_id) must reject a duplicate report"
+    );
+    // A report by a DIFFERENT reporter on the same comment is fine.
+    sqlx::query(
+        "INSERT INTO comment_reports (comment_id, reporter_id, reason)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v27c@example.com'), 'me too')",
+    )
+    .bind(top_id)
+    .execute(&pool)
+    .await
+    .expect("a different reporter must insert");
+
+    // The reason CHECK: empty and over-cap are rejected.
+    let empty_reason = sqlx::query(
+        "INSERT INTO comment_reports (comment_id, reporter_id, reason)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v27@example.com'), '')",
+    )
+    .bind(reply_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        empty_reason.is_err(),
+        "the reason CHECK must reject an empty reason"
+    );
+    let over_reason = sqlx::query(
+        "INSERT INTO comment_reports (comment_id, reporter_id, reason)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v27@example.com'), $2)",
+    )
+    .bind(reply_id)
+    .bind("x".repeat(2001))
+    .execute(&pool)
+    .await;
+    assert!(
+        over_reason.is_err(),
+        "the reason CHECK must reject a reason over 2000 chars"
+    );
+
+    let status_idx: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE tablename = 'comment_reports' \
+         AND indexname = 'comment_reports_status_idx'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    assert!(
+        status_idx
+            .expect("comment_reports_status_idx must exist")
+            .contains("status"),
+        "the queue index must key on status"
+    );
+
+    // ---- the statement CASCADE (migration 0014 docs): deleting a statement
+    // removes its comments AND its reports (the report cascade chains through
+    // comment_id).
+    sqlx::query("DELETE FROM statements WHERE id = $1")
+        .bind(statement_id)
+        .execute(&pool)
+        .await
+        .expect("delete statement");
+    let (comments_left, reports_left): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM discussion_comments)::bigint, \
+                (SELECT COUNT(*) FROM comment_reports)::bigint",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count cascade remnants");
+    assert_eq!(
+        comments_left, 0,
+        "the statement cascade must remove its comments"
+    );
+    assert_eq!(
+        reports_left, 0,
+        "the statement cascade must remove its reports"
+    );
+
+    // ---- the user CASCADE (the documented stance): deleting a user removes
+    // their comments + reports; `deleted_by` is SET NULL (a comment another
+    // user soft-deleted survives with the attribution dropped). Unobservable
+    // through the app (no user-delete path) — pinned as the documented choice.
+    // A fresh statement (the first was deleted by the CASCADE pin above).
+    let other_statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v27-other', 't27b', '# t27b', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v27@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert second statement");
+
+    // A comment by v27 (the author) that v27b soft-deletes — it must SURVIVE
+    // v27b's deletion with deleted_by dropped to NULL.
+    let attributed_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO discussion_comments (statement_id, user_id, body, deleted_at, deleted_by)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v27@example.com'), 'attributed', now(),
+                 (SELECT id FROM users WHERE email = 'v27b@example.com'))
+         RETURNING id",
+    )
+    .bind(other_statement_id)
+    .fetch_one(&pool)
+    .await
+    .expect("insert soft-deleted comment");
+
+    // A comment by v27b + a report on it by v27c — both must vanish with
+    // v27b's deletion (user_id / reporter_id CASCADE).
+    let v27b_comment_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO discussion_comments (statement_id, user_id, body)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v27b@example.com'), 'by v27b')
+         RETURNING id",
+    )
+    .bind(other_statement_id)
+    .fetch_one(&pool)
+    .await
+    .expect("insert v27b comment");
+    sqlx::query(
+        "INSERT INTO comment_reports (comment_id, reporter_id, reason)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v27b@example.com'), 'spam')",
+    )
+    .bind(v27b_comment_id)
+    .execute(&pool)
+    .await
+    .expect("insert v27b report");
+
+    sqlx::query("DELETE FROM users WHERE email = 'v27b@example.com'")
+        .execute(&pool)
+        .await
+        .expect("delete user v27b");
+
+    // v27b's comment + report are gone (the user cascade)...
+    let v27b_comments: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM discussion_comments WHERE user_id = (SELECT id FROM users WHERE email = 'v27b@example.com')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count v27b comments");
+    assert_eq!(
+        v27b_comments, 0,
+        "the user cascade must remove the user's comments"
+    );
+    let v27b_reports: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM comment_reports WHERE reporter_id = (SELECT id FROM users WHERE email = 'v27b@example.com')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count v27b reports");
+    assert_eq!(
+        v27b_reports, 0,
+        "the user cascade must remove the user's reports"
+    );
+
+    // ...while the comment v27b merely DELETED survives with deleted_by NULL
+    // (the SET NULL stance).
+    let (still_there, deleted_by): (bool, Option<uuid::Uuid>) =
+        sqlx::query_as("SELECT TRUE, deleted_by FROM discussion_comments WHERE id = $1")
+            .bind(attributed_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read attributed comment");
+    assert!(still_there, "the deleted_by SET NULL comment must survive");
+    assert!(
+        deleted_by.is_none(),
+        "deleted_by must be SET NULL when the deleter's user is removed"
+    );
+
+    let _ = std::fs::remove_dir_all(&staged_dir);
+    if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {
+        let _ = sqlx::query(&format!(
+            r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
+        ))
+        .execute(&admin)
+        .await;
+    }
+}

@@ -938,3 +938,80 @@ export interface AddCollectionItemRequest {
 export interface ReorderCollectionItemsRequest {
   statement_ids: string[];
 }
+
+// ---------------------------------------------------------------- Phase 27: discussions
+
+/** A discussion comment (per-statement thread). `body` is null when the
+ *  comment was soft-deleted (the API retracts the content — the UI renders a
+ *  "[deleted]" placeholder). `parent_id` is set for a REPLY (two-level
+ *  threading: a reply's parent is always a top-level comment). Keep in sync
+ *  with apps/api/src/models.rs `DiscussionComment`. */
+export interface DiscussionComment {
+  id: string;
+  statement_id: string;
+  parent_id: string | null;
+  author_id: string;
+  author_handle: string;
+  body: string | null;
+  created_at: string;
+  deleted_at: string | null;
+  deleted_by_handle: string | null;
+}
+
+/** One top-level comment WITH its replies — the two-level thread unit the
+ *  list endpoint paginates over. Keep in sync with apps/api/src/models.rs
+ *  `DiscussionThreadItem`. */
+export interface DiscussionThreadItem {
+  comment: DiscussionComment;
+  replies: DiscussionComment[];
+}
+
+/** POST /api/statements/{slug}/comments body — `parent_id` absent = a
+ *  top-level comment; present = a reply to that top-level comment. Keep in
+ *  sync with apps/api/src/models.rs `DiscussionCommentRequest`. */
+export interface DiscussionCommentRequest {
+  body: string;
+  parent_id?: string | null;
+}
+
+/** The comment-report queue status (the `comment_report_status` enum). Keep
+ *  in sync with apps/api/src/models.rs `CommentReportStatus`. */
+export type CommentReportStatus = 'pending' | 'resolved' | 'dismissed';
+
+/** A comment report as returned by the moderator/admin queue — carries the
+ *  reported comment's author + body (null when the comment was soft-deleted)
+ *  and the statement it lives on. Keep in sync with apps/api/src/models.rs
+ *  `CommentReport`. */
+export interface CommentReport {
+  id: string;
+  comment_id: string;
+  comment_author_id: string;
+  comment_author_handle: string;
+  comment_body: string | null;
+  comment_created_at: string;
+  statement_id: string;
+  statement_slug: string;
+  statement_title: string;
+  reporter_id: string;
+  reporter_handle: string;
+  reason: string;
+  status: CommentReportStatus;
+  resolved_by: string | null;
+  resolved_by_handle: string | null;
+  resolved_at: string | null;
+  created_at: string;
+}
+
+/** POST /api/statements/{slug}/comments/{id}/report body. Keep in sync with
+ *  apps/api/src/models.rs `CommentReportRequest`. */
+export interface CommentReportRequest {
+  reason: string;
+}
+
+/** POST /api/admin/comment-reports/{id}/resolve body — `resolve` upholds the
+ *  report (soft-deletes the comment); `dismiss` rejects it (the comment
+ *  stays). Keep in sync with apps/api/src/models.rs
+ *  `CommentReportActionRequest`. */
+export interface CommentReportActionRequest {
+  action: 'resolve' | 'dismiss';
+}

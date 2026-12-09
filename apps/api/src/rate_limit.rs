@@ -16,6 +16,17 @@
 //! it counts actual submission rows in the database, which is the right
 //! accounting for a persisted resource. This module covers the newer write
 //! endpoints where no such row exists yet at check time.
+//!
+//! Phase 27 — the DISCUSSION limiter (`enforce_discussion_comment`): the same
+//! mechanism (seeded `rate_limit_configs` keys + per-user in-memory sliding
+//! windows + limits read per check), with ONE documented generalization: the
+//! discussion cooldown's window length is admin-configurable, so its key's
+//! VALUE is the window (seconds) and is passed per check
+//! (`SlidingWindow::check_with_window`) — the cooldown's window IS the
+//! cooldown (budget 1 per window). The daily cap is a fixed 24 h window whose
+//! BUDGET is its key's value (the Phase 10 shape). See the constants below.
+
+use std::time::Duration;
 
 use uuid::Uuid;
 
@@ -61,6 +72,98 @@ pub const DEFAULT_STATEMENT_GENERATE: i32 = 5;
 /// 0011; admin-editable via the same surface.
 pub const KEY_CURATION_COMMENT: &str = "curation_comment_per_user_hour";
 pub const DEFAULT_CURATION_COMMENT: i32 = 20;
+
+// ---------------------------------------------------------------- Phase 27: discussions
+
+/// Config key + seeded default for the discussion COOLDOWN
+/// (`POST /api/statements/{slug}/comments`). MECHANISM DECISION (documented
+/// in migration 0014): the key's VALUE is the window length in SECONDS —
+/// the cooldown's sliding-window IS the cooldown (budget 1 per window: at
+/// most one comment per window per user). The window cannot be fixed at
+/// construction (admins edit the value; the limiter reads per check), so it
+/// is passed per check (`SlidingWindow::check_with_window`). Seeded 30 s
+/// between comments. The value is bounded >= 1 by the Phase 1
+/// `rate_limit_configs` CHECK (`value > 0`) — a cooldown is always active.
+/// Seeded in migration 0014.
+pub const KEY_DISCUSSION_COMMENT_COOLDOWN: &str = "discussion_comment_cooldown_sec";
+pub const DEFAULT_DISCUSSION_COMMENT_COOLDOWN: i32 = 30;
+
+/// Config key + seeded default for the discussion DAILY CAP: a fixed 24 h
+/// sliding window whose BUDGET is the key's value (the Phase 10 shape — 50
+/// comments per day per user). Seeded in migration 0014.
+pub const KEY_DISCUSSION_COMMENT_PER_DAY: &str = "discussion_comment_per_day";
+pub const DEFAULT_DISCUSSION_COMMENT_PER_DAY: i32 = 50;
+
+/// The daily cap's window (fixed — its key's value is the BUDGET, unlike
+/// the cooldown key whose value is the WINDOW).
+pub const DISCUSSION_DAILY_WINDOW: Duration = Duration::from_secs(86_400);
+
+/// The cooldown throttle's prune CEILING (24 h): the cooldown's ACTUAL
+/// window is its config value passed per check; this ceiling only bounds
+/// the attempts map. The admin surface caps values at 1000 s, so any
+/// legitimate cooldown fits well under the ceiling.
+pub const DISCUSSION_WINDOW_CEILING: Duration = Duration::from_secs(86_400);
+
+/// Enforce BOTH discussion limits for one comment post (Phase 27): the
+/// COOLDOWN first (the immediate pacing constraint — its 429 is the
+/// "wait a moment" answer), then the DAILY CAP. Each check reads its
+/// limit from `rate_limit_configs` per check (no caching — admin edits take
+/// effect immediately, the Phase 10 mechanism) and falls back to the seeded
+/// default when the row is missing (logged).
+///
+/// ORDER NOTE (documented): the cooldown is checked first. A post that
+/// passes the cooldown but is denied by the daily cap leaves a cooldown
+/// record (the record-on-pass mechanism) — it self-heals after the cooldown
+/// window; the reverse order would burn a day-budget slot for a rejected
+/// post (self-heals only after 24 h). Validation runs BEFORE this call at
+/// the handler (the Phase 24 ordering — a 400/404 costs nothing).
+pub async fn enforce_discussion_comment(state: &AppState, user_id: Uuid) -> Result<(), ApiError> {
+    // 1. Cooldown — window = the config value (seconds), budget 1 per window.
+    let cooldown = match read_limit(state, KEY_DISCUSSION_COMMENT_COOLDOWN).await? {
+        Some(value) => value,
+        None => {
+            tracing::warn!(
+                key = KEY_DISCUSSION_COMMENT_COOLDOWN,
+                "missing rate_limit_configs row; falling back to seeded default {DEFAULT_DISCUSSION_COMMENT_COOLDOWN}"
+            );
+            DEFAULT_DISCUSSION_COMMENT_COOLDOWN
+        }
+    };
+    let cooldown_secs = cooldown.max(0) as u64;
+    let window_key = format!("{user_id}:{KEY_DISCUSSION_COMMENT_COOLDOWN}");
+    if !state.discussion_cooldown_throttle.check_with_window(
+        &window_key,
+        1,
+        Duration::from_secs(cooldown_secs),
+    ) {
+        return Err(ApiError::TooManyRequests(format!(
+            "discussion cooldown — wait {cooldown_secs}s between comments; try again shortly"
+        )));
+    }
+
+    // 2. Daily cap — fixed 24 h window, budget from the config.
+    let limit = match read_limit(state, KEY_DISCUSSION_COMMENT_PER_DAY).await? {
+        Some(value) => value,
+        None => {
+            tracing::warn!(
+                key = KEY_DISCUSSION_COMMENT_PER_DAY,
+                "missing rate_limit_configs row; falling back to seeded default {DEFAULT_DISCUSSION_COMMENT_PER_DAY}"
+            );
+            DEFAULT_DISCUSSION_COMMENT_PER_DAY
+        }
+    };
+    let window_key = format!("{user_id}:{KEY_DISCUSSION_COMMENT_PER_DAY}");
+    if state
+        .discussion_daily_throttle
+        .check(&window_key, limit.max(0) as u32)
+    {
+        Ok(())
+    } else {
+        Err(ApiError::TooManyRequests(format!(
+            "rate limit exceeded — at most {limit} discussion comments per day; try again tomorrow"
+        )))
+    }
+}
 
 /// Reject the caller with 429 when their hourly budget for `key` is
 /// exhausted. The limit is read from `rate_limit_configs` per check; a

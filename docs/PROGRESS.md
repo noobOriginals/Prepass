@@ -59,8 +59,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 24 — Curation v2: editorial review & comments | ✅ Done | `55b6fcb` |
 | 25 — Profiles, contribution history & reputation | ✅ Done | `9b8a55d` |
 | 26 — Favourites & collections | ✅ Done | `7559f64` |
+| 27 — Discussions & community moderation | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 27 — Discussions & community moderation**
+**Next up: Phase 28 — Tags & difficulty ratings**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -3066,3 +3067,144 @@ make smoke                      # register → publish → upload → 100% (buil
 - **Phase 33 handoff** — the official "Starter pack" collection seeds via
   the admin identity (`is_official` is already staff-settable); the
   seed-content binary should upsert by slug like the admin seed.
+
+### Phase 27 — Discussions & community moderation — ✅ Done
+
+**Scope**: per-statement discussion with abuse controls (roadmap 4) — the
+statement comment thread (two-level threading, soft-delete, sanitized markdown,
+pagination), per-user rate limits (cooldown + daily cap on the Phase 10
+limiter), the report/flag flow feeding the moderator/admin queue (the Phase 18
+admin surface), and soft-delete by comment author + moderators/admins.
+
+**Done**
+- **Migration 0014 (additive)** — `discussion_comments` (statement/user FK
+  CASCADE, `parent_id` self-FK CASCADE, body markdown 1..=10 000 CHECK,
+  soft-delete `deleted_at`/`deleted_by` SET NULL; `(statement_id, created_at)`
+  + `(parent_id)` indexes) + `comment_reports` (comment/reporter FK CASCADE,
+  reason ≤2 000 CHECK, `comment_report_status` enum pending/resolved/dismissed,
+  `resolved_by` SET NULL, `UNIQUE(comment_id, reporter_id)`, status index) +
+  the two rate-limit keys. Statement deletion cascades comments+reports (the
+  report cascade chains through `comment_id`); user deletion cascades both (the
+  Phase 26 user-CASCADE stance — unobservable, no user-delete path).
+  Staged-on-data proof + contract pins (`schema.rs`, 19 tests).
+- **Comments API** — `GET/POST /api/statements/{slug}/comments` +
+  `DELETE .../comments/{id}`. Visibility FOLLOWS THE STATEMENT (published →
+  everyone incl. anonymous readers; closed → owner-only 404; draft → 404);
+  posting requires open (409). TWO-LEVEL threading enforced in the API (a
+  reply's parent must be a top-level comment of the same statement —
+  reply-to-reply 400, missing/cross-statement parent 404, existence not
+  leaked). Soft-delete by the AUTHOR or MODERATOR/ADMIN (NOT curators — the
+  documented divergence from the curation thread); in-scope-403 /
+  out-of-scope+already-deleted-404; the body is retracted to null (the Phase 24
+  pattern); "[deleted]" placeholders keep the thread's shape (replies under a
+  deleted top-level survive). The Phase 13 sanitized renderer is the only
+  render path (grep-pinned — no `{@html}` in the new components).
+- **Rate limits** — `discussion_comment_cooldown_sec`=30 (the limiter's sliding
+  window whose WINDOW IS THE COOLDOWN — budget 1/window; the key's value is its
+  window in seconds, passed per check via the new
+  `SlidingWindow::check_with_window`) + `discussion_comment_per_day`=50 (fixed
+  24 h window, budget from config). Validation before the budget (the Phase 24
+  ordering — a 400/404 costs nothing); the cooldown is checked before the daily
+  cap. Reports are NOT rate-limited beyond the UNIQUE constraint (documented).
+- **Report/flag flow** — `POST .../comments/{id}/report` (auth; reason ≤2 000;
+  self-report 400; duplicate 409 incl. the insert race — never a 500).
+  Moderator/admin queue `GET /api/admin/comment-reports?status=` (paginated,
+  oldest-first FIFO, 403 for plain users) + `POST
+  .../comment-reports/{id}/resolve` (`resolve` = upheld → soft-delete the
+  comment + mark resolved; `dismiss` = rejected → the comment stays + mark
+  dismissed; both set resolved_by/resolved_at + an audit event, committed
+  atomically; pending-only 409). Admin UI "Comment reports" section (kit Table
+  + status filter + Pagination + Resolve/Dismiss, confirm on the destructive
+  resolve).
+- **Discussion UI** — new `DiscussionThread` (the documented choice over
+  generalizing `CommentThread`: statement-scoped vs request-scoped, two-level vs
+  flat, paginated vs badge-driven). The statement-scoped two-level thread: reply
+  affordance on top-level comments only, post box, soft-delete affordance,
+  "[deleted]" placeholders, per-comment Report modal, kit Pagination, sanitized
+  `Markdown`; kit + tokens + both themes + mobile. Embedded on the statement
+  page (anonymous → sign-in prompt; closed → read-only).
+- **Tests** — API `phase27.rs` **17** + `phase27_review.rs` **4** (the
+  reviewer's round-1 pins, kept in-tree) + `schema.rs` 0014 + `admin.rs` seeded
+  keys 6→8 + `throttle.rs` unit; Vitest **166** (+8 DiscussionThread
+  mount/sanitization, incl. the round-1 no-post-box pin); E2E **16/16** (NEW
+  `discussions.spec.ts`: post w/ XSS vector → reply → report → admin resolves →
+  "[deleted]" + surviving reply + audit). **Workspace suite 487, 0 failed**
+  (483 without the reviewer's 4).
+- **Review fixes (round 1, findings 1 + 2)** — (1) the wrong-statement DELETE
+  probe in `comment_soft_delete_rules` reused an already-soft-deleted comment
+  (its 404 could not distinguish the statement-MISMATCH branch from the
+  already-DELETED branch) — the probe now uses a LIVE comment (a fresh user
+  posts it), pinning the mismatch branch unambiguously in-suite; the reviewer's
+  `phase27_review.rs` pins the same branch independently (both kept). (2) a
+  draft-owner (or a stale page whose statement was unpublished) could see a
+  post box that 404s on submit (the API 404s draft discussions even for the
+  owner — correct per spec) — the discussion section is now gated on
+  `status === 'published'` (a non-published statement never renders a post
+  box), the component suppresses the post box when the thread 404s
+  (`unavailable`), and a post/reply 404 self-heals to that state; the
+  closed→owner-only read-only behavior is unchanged. Pinned by the new vitest
+  (no post box on a 404 thread) + the reviewer's draft-404 API pin.
+- **Scope-adjacent fix** — the admin page's `loadAll` discarded the
+  `loadStatements()` result (the Statements table only populated after a
+  filter/page interaction); it now captures the Statements + Comment-reports
+  results so both render on first visit (the queue had to). Both endpoints are
+  admin+moderator, so a moderator is never 403'd.
+
+**Key files**: `migrations/0014_discussions.sql`,
+`apps/api/src/handlers/discussions.rs`,
+`apps/api/src/{rate_limit,models,state,audit,lib}.rs`,
+`apps/api/src/auth/throttle.rs`,
+`apps/api/tests/{phase27,phase27_review,schema,admin}.rs`,
+`apps/web/src/lib/components/DiscussionThread.svelte` (+test),
+`apps/web/src/lib/types.ts`,
+`apps/web/src/routes/{admin,statements/[slug]}/+page.svelte`,
+`apps/e2e/tests/discussions.spec.ts`
+
+**Verify by**:
+```sh
+make lint && make test          # 487 cargo tests (phase27 17, phase27_review 4, schema 19)
+make web-check && make web-test # svelte-check 0/0 + build; 166 vitest
+make e2e                        # 16/16 incl. the discussions spec
+make smoke                      # reviewer re-ran: register → publish → upload → 100%
+# manual: a published statement page → Discussion section → post a comment
+#   (markdown) → Reply → Report (reason modal) → /admin "Comment reports" →
+#   Resolve (confirm) → the comment shows "[deleted]", the action is audited
+```
+
+**Notes / gotchas**
+- **Visibility follows the statement** (documented): the discussion is visible
+  exactly where the statement is visible; posting requires open (409). The
+  admin queue is role-gated only — a moderator can action reports on a closed
+  statement's comments through the queue even though the statement-scoped
+  surface is owner-only.
+- **Soft-delete retracts content** (body → null) and keeps the row; replies
+  under a deleted top-level comment survive ("[deleted]" placeholder). A
+  resolved report over an already-deleted comment is a no-op soft-delete (the
+  report still closes).
+- **The two Phase 27 rate-limit keys have DIFFERENT value semantics** —
+  `discussion_comment_cooldown_sec`'s value is its WINDOW (seconds),
+  `discussion_comment_per_day`'s value is its BUDGET. **Future generic
+  rate-limit tooling must not assume "value = budget"** (every Phase 10 key is
+  a budget). The cooldown's window is read per check
+  (`SlidingWindow::check_with_window`); the admin rate-limit editor's 1..1000
+  bound applies to both, so the cooldown is capped at ~16.7 minutes (1 000 s).
+- **The limiter is in-memory per process** (the Phase 10 stance): the discussion
+  cooldown/daily cap inherit it — per-replica windows, reset on restart.
+  Acceptable for the single-process self-hosted topology; the limit is always
+  enforced, never spoofable.
+- **Curators are NOT moderators on the discussion** (the public surface gets
+  the Phase 18 moderator/admin pair) — a curator deleting a comment gets 403.
+- **Two-level depth is API-enforced** (the DB self-FK is CASCADE); the UI
+  offers "Reply" on top-level comments only.
+- **The queue is oldest-first** (FIFO — reports aren't starved); the admin
+  statements/audit lists stay newest-first.
+- **Request DTOs follow `deny_unknown_fields`** (the repo's typed-contract
+  convention) — Phase 28+ request DTOs should do the same.
+- **New source files chmod 644** (the Phase 17/20 umask gotcha) — applied.
+- **chrono advisory (RUSTSEC-2026-0543)**: unchanged — no dependency changes
+  this phase; `make audit` stays green (allowed unmaintained warning; the
+  reviewer re-ran it).
+- **Phase 34 handoff** — the authz matrix should cover the five new endpoints
+  (the scope 404s/403s are pinned in phase27.rs + phase27_review.rs); the
+  sanitized-renderer line (no `{@html}` outside `Markdown.svelte`) is
+  grep-pinned.

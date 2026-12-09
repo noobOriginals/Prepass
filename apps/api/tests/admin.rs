@@ -453,18 +453,21 @@ async fn rate_limit_list_returns_all_seeded_keys() {
     // defaults, sorted by key. (Phase 20 added the on-demand validation
     // budget — migration 0009; Phase 23 added the generator budget —
     // migration 0010; Phase 24 added the curation-comment budget —
-    // migration 0011.)
+    // migration 0011; Phase 27 added the discussion cooldown + daily cap —
+    // migration 0014.)
     let by_key: serde_json::Map<String, Value> = items
         .iter()
         .map(|item| (item["key"].as_str().unwrap().to_string(), item.clone()))
         .collect();
-    assert_eq!(by_key.len(), 6, "expected the 6 seeded keys: {body}");
+    assert_eq!(by_key.len(), 8, "expected the 8 seeded keys: {body}");
     assert_eq!(by_key["submission_per_user_hour"]["value"], 15);
     assert_eq!(by_key["statement_create_per_user_hour"]["value"], 10);
     assert_eq!(by_key["curation_submit_per_user_hour"]["value"], 5);
     assert_eq!(by_key["statement_validate_per_user_hour"]["value"], 10);
     assert_eq!(by_key["statement_generate_per_user_hour"]["value"], 5);
     assert_eq!(by_key["curation_comment_per_user_hour"]["value"], 20);
+    assert_eq!(by_key["discussion_comment_cooldown_sec"]["value"], 30);
+    assert_eq!(by_key["discussion_comment_per_day"]["value"], 50);
     for item in items {
         assert!(item["updated_by"].is_null(), "never modified yet: {body}");
         assert!(item["updated_at"].is_string());

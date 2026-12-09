@@ -213,7 +213,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: `favorites` (user, statement) + toggle API + heart on statement pages + "Favourites" browse filter; `collections` (owner, title, description, visibility public/private) + `collection_items` (ordered) + CRUD API + `/collections` + `/collections/{slug}` pages + "Add to collection" on statement pages; admin/creator official collections.
   - Acceptance: favourite round-trip + filter works; collections CRUD + visibility enforced; tests green.
 
-- [ ] **Phase 27 — Discussions & community moderation**
+- [x] **Phase 27 — Discussions & community moderation**
   - Goal: per-statement discussion with abuse controls (roadmap 4).
   - Deliverables: `discussion_comments` (statement, user, parent → two-level threading, markdown body ≤10k, soft-delete) + API + UI (sanitized markdown, pagination); per-user rate limits (cooldown + daily cap via the phase-10 limiter); report/flag flow (`comment_reports`) → moderator/admin queue (reuses the phase-18 admin surface); soft-delete by comment author + moderators/admins.
   - Acceptance: threads post/reply/render safely; rate limits enforced; reports reach the moderator queue; deletion respects soft-delete; E2E extended; tests green.

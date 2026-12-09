@@ -25,6 +25,8 @@
     AdminStats,
     AuditEvent,
     AuthUser,
+    CommentReport,
+    CommentReportStatus,
     Page,
     RateLimitView,
     UserRole
@@ -68,6 +70,16 @@
     { key: 'actions', label: 'actions' }
   ];
 
+  // Comment-report queue columns (Phase 27).
+  const REPORT_COLUMNS: TableColumn[] = [
+    { key: 'reporter', label: 'reporter' },
+    { key: 'comment', label: 'reported comment' },
+    { key: 'statement', label: 'statement' },
+    { key: 'reason', label: 'reason' },
+    { key: 'status', label: 'status' },
+    { key: 'actions', label: 'actions' }
+  ];
+
   // Status filter for the Statements tooling — the API's `status` param:
   // draft | published (published AND open) | closed (closed_at IS NOT NULL).
   const STMT_STATUS_FILTERS = [
@@ -75,6 +87,15 @@
     { value: 'draft', label: 'Draft' },
     { value: 'published', label: 'Published' },
     { value: 'closed', label: 'Closed' }
+  ];
+
+  // Status filter for the comment-report queue (Phase 27) — the API's
+  // `status` param (pending default | resolved | dismissed | all).
+  const REPORT_STATUS_FILTERS = [
+    { value: 'pending', label: 'Pending' },
+    { value: 'resolved', label: 'Resolved' },
+    { value: 'dismissed', label: 'Dismissed' },
+    { value: 'all', label: 'All' }
   ];
 
   let user = $state<AuthUser | null>(null);
@@ -122,6 +143,13 @@
   let closeBusy = $state(false);
   let closeError = $state<string | null>(null);
 
+  // Comment-report queue state (Phase 27 — moderator + admin).
+  let commentReports = $state<Page<CommentReport> | null>(null);
+  let reportPage = $state(1);
+  const reportPerPage = 20;
+  let reportStatusFilter = $state<'pending' | 'resolved' | 'dismissed' | 'all'>('pending');
+  let reportBusyId = $state<string | null>(null);
+
   // Admin password-reset modal state.
   let resetTarget = $state<AuthUser | null>(null);
   let resetOpen = $state(false);
@@ -143,25 +171,41 @@
     // Phase 23: test-generator runs + stress tests (migration 0010).
     statement_generate_per_user_hour: 'Generator runs per user per hour',
     // Phase 24: curation comments (migration 0011).
-    curation_comment_per_user_hour: 'Curation comments per user per hour'
+    curation_comment_per_user_hour: 'Curation comments per user per hour',
+    // Phase 27: discussion comments (migration 0014). The cooldown key's
+    // VALUE is its WINDOW (seconds between comments); the daily key's VALUE
+    // is its budget (comments per day).
+    discussion_comment_cooldown_sec: 'Discussion comment cooldown (seconds)',
+    discussion_comment_per_day: 'Discussion comments per user per day'
   };
 
   async function loadAll() {
     loading = true;
     error = null;
     try {
-      const [statsRes, rateLimitRes, usersRes] = await Promise.all([
-        api<AdminStats>('/admin/stats'),
-        api<RateLimitView[]>('/admin/rate-limit'),
-        loadUsers(),
-        // Phase 18: the statements tooling is admin + moderator.
-        loadStatements()
-      ]);
+      // NOTE (scope-adjacent fix): the Statements + Comment-reports results
+      // are now CAPTURED — before Phase 27, `loadStatements()` fired inside
+      // this Promise.all but its result was discarded, so the Statements
+      // table only populated after a filter/page interaction (reloadStatements).
+      // The queue (and the table) must render on first visit. Both endpoints
+      // are admin+moderator, so a moderator is never 403'd here.
+      const [statsRes, rateLimitRes, usersRes, statementsRes, commentReportsRes] =
+        await Promise.all([
+          api<AdminStats>('/admin/stats'),
+          api<RateLimitView[]>('/admin/rate-limit'),
+          loadUsers(),
+          // Phase 18: the statements tooling is admin + moderator.
+          loadStatements(),
+          // Phase 27: the comment-report queue is admin + moderator.
+          loadCommentReports()
+        ]);
       stats = statsRes;
       rateLimits = rateLimitRes;
       rateLimitDrafts = Object.fromEntries(rateLimitRes.map((r) => [r.key, String(r.value)]));
       users = usersRes;
       roleDrafts = Object.fromEntries(usersRes.items.map((u) => [u.id, u.role]));
+      statements = statementsRes;
+      commentReports = commentReportsRes;
       // The audit trail is admin-only — a moderator loading it would 403
       // and (via the catch below) lock them out of the whole page.
       if (isAdmin) {
@@ -339,7 +383,9 @@
     admin_password_reset: 'Password reset (admin)',
     password_changed: 'Password changed',
     statement_closed: 'Statement closed',
-    statement_reopened: 'Statement reopened'
+    statement_reopened: 'Statement reopened',
+    comment_report_resolved: 'Comment report resolved',
+    comment_report_dismissed: 'Comment report dismissed'
   };
 
   function actionLabel(action: string): string {
@@ -361,6 +407,9 @@
         return String(d.reason ?? '?');
       case 'statement_reopened':
         return d.closed_reason ? `cleared: ${String(d.closed_reason)}` : '—';
+      case 'comment_report_resolved':
+      case 'comment_report_dismissed':
+        return `comment ${String(d.comment_id ?? '?').slice(0, 8)}…`;
       default: {
         const text = JSON.stringify(d);
         return text === '{}' || text === 'null' ? '—' : text;
@@ -502,6 +551,89 @@
     return row.status;
   }
 
+  // ---------------------------------------------------------------- comment reports (Phase 27)
+
+  async function loadCommentReports(): Promise<Page<CommentReport>> {
+    const params = new URLSearchParams({
+      page: String(reportPage),
+      per_page: String(reportPerPage),
+      status: reportStatusFilter
+    });
+    return api<Page<CommentReport>>(`/admin/comment-reports?${params.toString()}`);
+  }
+
+  async function reloadCommentReports() {
+    try {
+      commentReports = await loadCommentReports();
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Failed to load comment reports';
+    }
+  }
+
+  function onReportStatusFilterChange(): void {
+    reportPage = 1;
+    void reloadCommentReports();
+  }
+
+  function onReportPageChange(n: number) {
+    reportPage = n;
+    void reloadCommentReports();
+  }
+
+  /** Act on a pending report. `resolve` = UPHELD (the API soft-deletes the
+   *  reported comment); `dismiss` = REJECTED (the comment stays). Resolve is
+   *  destructive (it removes a comment) → a confirm; dismiss is not. Both are
+   *  audited (the admin-only audit trail reloads for admins). */
+  async function actionReport(target: CommentReport, action: 'resolve' | 'dismiss') {
+    if (action === 'resolve') {
+      const ok = confirm(
+        'Resolve this report? The reported comment will be soft-deleted (it will show as "[deleted]").'
+      );
+      if (!ok) return;
+    }
+    reportBusyId = target.id;
+    error = null;
+    notice = null;
+    try {
+      await api(`/admin/comment-reports/${target.id}/resolve`, {
+        method: 'POST',
+        body: { action }
+      });
+      notice =
+        action === 'resolve'
+          ? `Report resolved — the comment by ${target.comment_author_handle} was removed.`
+          : `Report dismissed — the comment by ${target.comment_author_handle} stays.`;
+      await Promise.all([
+        reloadCommentReports(),
+        isAdmin ? reloadAudit() : Promise.resolve()
+      ]);
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Failed to action the report';
+    } finally {
+      reportBusyId = null;
+    }
+  }
+
+  function reportStatusTone(status: CommentReportStatus): Tone {
+    switch (status) {
+      case 'pending':
+        return 'warning';
+      case 'resolved':
+        return 'success';
+      case 'dismissed':
+        return 'neutral';
+    }
+  }
+
+  /** A short preview of the reported comment body (the queue shows enough to
+   *  act on; the full thread lives on the statement page). Soft-deleted
+   *  comments render "[deleted]" (the API retracted the body). */
+  function commentPreview(body: string | null): string {
+    if (body === null) return '[deleted]';
+    const trimmed = body.trim();
+    return trimmed.length > 120 ? `${trimmed.slice(0, 120)}…` : trimmed;
+  }
+
   const usersTotalPages = $derived(users ? Math.max(1, Math.ceil(users.total / users.per_page)) : 1);
   const auditTotalPages = $derived(
     auditEvents ? Math.max(1, Math.ceil(auditEvents.total / auditEvents.per_page)) : 1
@@ -514,6 +646,10 @@
 
   const stmtTotalPages = $derived(
     statements ? Math.max(1, Math.ceil(statements.total / statements.per_page)) : 1
+  );
+
+  const reportTotalPages = $derived(
+    commentReports ? Math.max(1, Math.ceil(commentReports.total / commentReports.per_page)) : 1
   );
 </script>
 
@@ -530,7 +666,7 @@
   <h1>Admin</h1>
   <p class="muted">
     Jobs/submissions overview, rate limits (audited), role management, password resets, statement
-    moderation, and the recent-activity trail.
+    moderation, the comment-report queue, and the recent-activity trail.
     {#if isModerator}Read-only — admin-only actions are hidden.{/if}
   </p>
 
@@ -630,8 +766,11 @@
           </Table>
         </div>
         <p class="muted rate-footnote">
-          Per-user per-hour budgets enforced on write endpoints; every edit is audited (docs/PLAN.md
-          §1 decision 11/17). Changes take effect on the next request.
+          Per-user budgets enforced on write endpoints; every edit is audited (docs/PLAN.md
+          §1 decision 11/17). Changes take effect on the next request. Most keys are per-hour
+          budgets; the Phase 27 discussion keys differ — <code>discussion_comment_cooldown_sec</code>
+          is the cooldown WINDOW in seconds (at most one comment per window), and
+          <code>discussion_comment_per_day</code> is the per-day budget.
         </p>
       </Card>
     {/if}
@@ -784,11 +923,93 @@
       <Pagination bind:page={stmtPage} pageCount={stmtTotalPages} onchange={onStmtPageChange} label="Statement pages" />
     {/if}
 
+    <h2>Comment reports</h2>
+    <p class="muted audit-intro">
+      The community-moderation queue: users flag discussion comments; a moderator (or admin)
+      resolves a report (the reported comment is soft-deleted — it shows as "[deleted]") or
+      dismisses it (the comment stays). Every action is audited. The queue is oldest-first.
+    </p>
+    <div class="stmt-filter">
+      <div class="stmt-filter-field stmt-filter-status">
+        <Select
+          options={REPORT_STATUS_FILTERS}
+          bind:value={reportStatusFilter}
+          label="Status filter"
+          onchange={onReportStatusFilterChange}
+        />
+      </div>
+    </div>
+
+    {#if commentReports && commentReports.items.length === 0}
+      <Card><p class="muted empty-note">No comment reports match this filter.</p></Card>
+    {:else if commentReports}
+      <Card>
+        <div class="table-scroll">
+          <Table columns={REPORT_COLUMNS} rows={commentReports.items} rowKey={(r) => r.id}>
+            {#snippet cell(r)}
+              <td>
+                {r.reporter_handle}
+                <div class="muted rate-key">{new Date(r.created_at).toLocaleString()}</div>
+              </td>
+              <td>
+                <div class="report-comment-body">{commentPreview(r.comment_body)}</div>
+                <div class="muted rate-key">by {r.comment_author_handle}</div>
+              </td>
+              <td>
+                <!-- The statement link is deliberately NOT a link: a closed
+                     statement's page is owner-only (the Phase 18 rule), so a
+                     moderator clicking it would hit a 404. The title + slug
+                     give the context; the Statements tab above owns the
+                     statement lifecycle. -->
+                {r.statement_title}
+                <div class="muted rate-key">{r.statement_slug}</div>
+              </td>
+              <td>
+                <div class="report-reason">{r.reason}</div>
+              </td>
+              <td>
+                <Badge tone={reportStatusTone(r.status)}>{r.status}</Badge>
+                {#if r.status !== 'pending' && r.resolved_by_handle}
+                  <div class="muted rate-key">by {r.resolved_by_handle}</div>
+                {/if}
+              </td>
+              <td>
+                {#if r.status === 'pending'}
+                  <span class="report-actions">
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      disabled={reportBusyId === r.id}
+                      onclick={() => actionReport(r, 'resolve')}
+                    >
+                      {reportBusyId === r.id ? 'Working…' : 'Resolve'}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={reportBusyId === r.id}
+                      onclick={() => actionReport(r, 'dismiss')}
+                    >
+                      Dismiss
+                    </Button>
+                  </span>
+                {:else}
+                  <span class="muted saving-note">—</span>
+                {/if}
+              </td>
+            {/snippet}
+          </Table>
+        </div>
+      </Card>
+
+      <Pagination bind:page={reportPage} pageCount={reportTotalPages} onchange={onReportPageChange} label="Comment report pages" />
+    {/if}
+
     {#if isAdmin}
     <h2>Recent activity</h2>
     <p class="muted audit-intro">
       Privileged mutations: role changes, rate-limit edits, password resets, statement
-      closes/reopens.
+      closes/reopens, and comment-report resolutions.
     </p>
     <div class="audit-filter">
       <div class="audit-filter-field">
@@ -989,6 +1210,19 @@
   .closed-reason {
     margin-top: 2px;
     max-width: 260px;
+  }
+  .report-comment-body {
+    max-width: 260px;
+    overflow-wrap: anywhere;
+  }
+  .report-reason {
+    max-width: 220px;
+    overflow-wrap: anywhere;
+  }
+  .report-actions {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
   }
   .subs-cell {
     text-align: right;

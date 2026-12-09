@@ -49,3 +49,10 @@ pub const ACTION_PASSWORD_CHANGED: &str = "password_changed";
 // `{closed_reason}` that was cleared).
 pub const ACTION_STATEMENT_CLOSED: &str = "statement_closed";
 pub const ACTION_STATEMENT_REOPENED: &str = "statement_reopened";
+// Phase 27 — comment-report moderation (target_type "comment_report"; both
+// actions carry `{comment_id, statement_id}` of the acted-upon report).
+// `comment_report_resolved` = the report was UPHELD (the comment was
+// soft-deleted with it); `comment_report_dismissed` = the report was
+// REJECTED (the comment stays).
+pub const ACTION_COMMENT_REPORT_RESOLVED: &str = "comment_report_resolved";
+pub const ACTION_COMMENT_REPORT_DISMISSED: &str = "comment_report_dismissed";

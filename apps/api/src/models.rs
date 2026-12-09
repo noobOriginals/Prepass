@@ -1764,3 +1764,118 @@ pub struct UpdateCollectionRequest {
     #[serde(default)]
     pub is_official: Option<bool>,
 }
+
+// ---------------------------------------------------------------- Phase 27: discussions
+
+/// Max characters for a discussion comment body (migration 0014 — the same
+/// vocabulary as [`MAX_CURATION_COMMENT_LEN`]).
+pub const MAX_DISCUSSION_COMMENT_LEN: usize = 10_000;
+
+/// Max characters for a comment-report reason (migration 0014).
+pub const MAX_COMMENT_REPORT_REASON_LEN: usize = 2_000;
+
+/// A discussion comment as returned by the API. `body` is NULL when the
+/// comment has been soft-deleted (the API retracts the content with the
+/// deletion — the Phase 24 pattern); the UI renders a "[deleted]" placeholder.
+/// `parent_id` is Some for a REPLY (two-level threading: a reply's parent is
+/// always a top-level comment — the API enforces the depth rule).
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscussionComment {
+    pub id: Uuid,
+    pub statement_id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub author_id: Uuid,
+    pub author_handle: String,
+    /// NULL when soft-deleted (the content is retracted with the deletion).
+    pub body: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub deleted_at: Option<DateTime<Utc>>,
+    /// Who soft-deleted it (null for live comments) — the UI may show
+    /// "deleted by X" for the moderator case.
+    pub deleted_by_handle: Option<String>,
+}
+
+/// One top-level comment WITH its replies — the two-level thread unit the
+/// list endpoint paginates over. `replies` are the direct children of
+/// `comment` (a reply never carries replies of its own — the depth rule).
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscussionThreadItem {
+    pub comment: DiscussionComment,
+    pub replies: Vec<DiscussionComment>,
+}
+
+/// Body for `POST /api/statements/{slug}/comments`. `parent_id` is OPTIONAL
+/// (None = a top-level comment; Some = a reply to that top-level comment).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscussionCommentRequest {
+    pub body: String,
+    #[serde(default)]
+    pub parent_id: Option<Uuid>,
+}
+
+/// A comment report as returned by the moderator/admin queue. Carries the
+/// reported comment's author + body (NULL when the comment was soft-deleted)
+/// and the statement it lives on, so a moderator can act without leaving the
+/// queue. `status` is the [`CommentReportStatus`].
+#[derive(Debug, Clone, Serialize)]
+pub struct CommentReport {
+    pub id: Uuid,
+    pub comment_id: Uuid,
+    pub comment_author_id: Uuid,
+    pub comment_author_handle: String,
+    /// NULL when the reported comment was soft-deleted (retracted).
+    pub comment_body: Option<String>,
+    pub comment_created_at: DateTime<Utc>,
+    pub statement_id: Uuid,
+    pub statement_slug: String,
+    pub statement_title: String,
+    pub reporter_id: Uuid,
+    pub reporter_handle: String,
+    pub reason: String,
+    pub status: CommentReportStatus,
+    pub resolved_by: Option<Uuid>,
+    pub resolved_by_handle: Option<String>,
+    pub resolved_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Body for `POST /api/statements/{slug}/comments/{id}/report` — the
+/// reporter's reason (non-empty after trim, capped at
+/// [`MAX_COMMENT_REPORT_REASON_LEN`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommentReportRequest {
+    pub reason: String,
+}
+
+/// Body for `POST /api/admin/comment-reports/{id}/resolve` — the moderator's
+/// action. `resolve` = the report is UPHELD (the comment is soft-deleted);
+/// `dismiss` = the report is REJECTED (the comment stays). Validated in the
+/// handler (a plain String here so the handler owns the 400 message).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommentReportActionRequest {
+    pub action: String,
+}
+
+/// The report-queue status (migration 0014 — the `comment_report_status`
+/// Postgres enum). Serde + sqlx labels are the lowercase enum labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "comment_report_status", rename_all = "lowercase")]
+pub enum CommentReportStatus {
+    Pending,
+    Resolved,
+    Dismissed,
+}
+
+impl CommentReportStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CommentReportStatus::Pending => "pending",
+            CommentReportStatus::Resolved => "resolved",
+            CommentReportStatus::Dismissed => "dismissed",
+        }
+    }
+}

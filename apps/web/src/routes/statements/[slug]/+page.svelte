@@ -7,6 +7,7 @@
   import FileBlock from '#lib/components/FileBlock.svelte';
   import FavouriteToggle from '#lib/components/FavouriteToggle.svelte';
   import AddToCollectionModal from '#lib/components/AddToCollectionModal.svelte';
+  import DiscussionThread from '#lib/components/DiscussionThread.svelte';
   import { Alert, Badge, Button, Card } from '#lib/components/ui';
   import type { AuthUser, FavouriteToggleResponse, Page, ReferenceSolutionResponse, StatementDetail, SubmissionSummary } from '#lib/types';
 
@@ -111,6 +112,14 @@
   // Phase 18: a closed statement is served to its owner only (the API 404s
   // everyone else) — the owner sees the closed indication here.
   const isClosed = $derived(!!stmt?.closed_at);
+  // Phase 27: the discussion's delete affordance — moderators/admins may
+  // soft-delete any comment (the API enforces the rule); everyone else only
+  // their own. `canPost` = signed in AND the statement is open (a closed
+  // statement's discussion is read-only — the API 409s new posts).
+  const canModerateDiscussion = $derived(
+    !!currentUser && (currentUser.role === 'moderator' || currentUser.role === 'admin')
+  );
+  const canPostDiscussion = $derived(!!currentUser && !isClosed);
 
   function formatDate(iso: string): string {
     return new Date(iso).toLocaleDateString();
@@ -301,6 +310,29 @@
         </Button>
       </div>
     {/if}
+  </Card>
+  </div>
+  {/if}
+
+  <!-- Phase 27: the per-statement discussion. It renders wherever the
+       statement is visible (published+open → everyone; closed → the owner,
+       whose page this is) — the API enforces the same rule on the thread
+       endpoint. Anonymous callers read + get the sign-in prompt; a closed
+       statement's discussion is read-only. Gated on `status === 'published'`
+       so a non-published statement NEVER renders a post box that would 404 on
+       submit (draft discussions 404 for everyone incl. the owner — the API's
+       visibility gate; closed statements keep status='published' and render
+       read-only for the owner via `canPostDiscussion`). The component also
+       degrades gracefully if the thread 404s under a stale page state. -->
+  {#if stmt.status === 'published'}
+  <div class="stmt-card">
+  <Card>
+    <DiscussionThread
+      slug={stmt.slug}
+      viewerId={currentUser?.id ?? null}
+      canModerate={canModerateDiscussion}
+      canPost={canPostDiscussion}
+    />
   </Card>
   </div>
   {/if}

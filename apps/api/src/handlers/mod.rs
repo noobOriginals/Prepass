@@ -6,6 +6,9 @@ pub mod auth;
 /// items + the official-collection role gate).
 pub mod collections;
 pub mod curation;
+/// Phase 27: discussions — the per-statement comment thread (two-level
+/// threading, soft-delete, reports) + the moderator/admin report queue.
+pub mod discussions;
 /// Phase 26: favourites — the (user, statement) heart + the
 /// `?favourited=true` browse filter's data surface.
 pub mod favourites;

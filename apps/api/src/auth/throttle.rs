@@ -63,11 +63,25 @@ impl SlidingWindow {
     /// answers 429. Denied attempts are NOT recorded (they cannot extend
     /// the lockout); allowed ones are, so the budget reflects real traffic.
     pub fn check(&self, key: &str, max: u32) -> bool {
+        self.check_with_window(key, max, self.window)
+    }
+
+    /// [`Self::check`] with a CALLER-SUPPLIED window (Phase 27). The
+    /// instance's own window then serves as the structural-prune CEILING
+    /// (it bounds the attempts map); the per-check window decides which
+    /// recorded attempts count. Used by the discussion cooldown, whose
+    /// window length is admin-configurable (`discussion_comment_cooldown_sec`
+    /// — the key's value IS its window) and therefore cannot be fixed at
+    /// construction. (A zero window would record nothing and always allow —
+    /// the seeded cooldown is bounded >= 1 by the `rate_limit_configs`
+    /// CHECK, so that edge is unreachable from the config surface.)
+    pub fn check_with_window(&self, key: &str, max: u32, window: Duration) -> bool {
         let now = Instant::now();
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Periodic structural prune: bound the map under heavy spraying so
-        // memory does not grow without limit.
+        // Periodic structural prune at the INSTANCE window (the ceiling):
+        // bound the map under heavy use without dropping attempts a longer
+        // per-check window would still count.
         let last_prune = state.last_prune.unwrap_or(now);
         if now.duration_since(last_prune) >= self.window {
             state.attempts.retain(|_, v| {
@@ -78,7 +92,7 @@ impl SlidingWindow {
         }
 
         let entry = state.attempts.entry(key.to_string()).or_default();
-        entry.retain(|t| now.duration_since(*t) < self.window);
+        entry.retain(|t| now.duration_since(*t) < window);
         if entry.len() as u32 >= max {
             return false;
         }
@@ -146,6 +160,23 @@ mod tests {
         assert!(throttle.check("a@example.com"));
         assert!(!throttle.check("a@example.com"));
         assert!(throttle.check("b@example.com"));
+    }
+
+    #[test]
+    fn per_check_window_drives_the_count() {
+        // Phase 27: the discussion cooldown passes its window per check —
+        // the instance's own window (the prune ceiling) does not decide.
+        let window = SlidingWindow::new(Duration::from_secs(3600));
+        // A 1s-window check: the second call inside the window is denied...
+        assert!(window.check_with_window("u:cooldown", 1, Duration::from_secs(1)));
+        assert!(!window.check_with_window("u:cooldown", 1, Duration::from_secs(1)));
+        // ...once the per-check window elapsed, the attempt counts again.
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(window.check_with_window("u:cooldown", 1, Duration::from_secs(1)));
+        // A ZERO window never accumulates (the cooldown disabled) — even
+        // back-to-back calls are allowed.
+        assert!(window.check_with_window("u:off", 1, Duration::ZERO));
+        assert!(window.check_with_window("u:off", 1, Duration::ZERO));
     }
 
     #[test]

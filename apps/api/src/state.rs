@@ -8,7 +8,7 @@ use sqlx::PgPool;
 
 use crate::auth::throttle::{LoginThrottle, SlidingWindow};
 use crate::config::Config;
-use crate::rate_limit::ACTION_WINDOW;
+use crate::rate_limit::{ACTION_WINDOW, DISCUSSION_DAILY_WINDOW, DISCUSSION_WINDOW_CEILING};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -31,6 +31,16 @@ pub struct AppState {
     /// keyed `(user_id, action)`; budgets are read from `rate_limit_configs`
     /// per check (see `rate_limit`).
     pub user_action_throttle: Arc<SlidingWindow>,
+    /// Phase 27: the discussion COOLDOWN throttle — a sliding window whose
+    /// WINDOW LENGTH comes from its config key per check
+    /// (`check_with_window`; `discussion_comment_cooldown_sec` — the key's
+    /// value IS the cooldown, budget 1 per window). The instance's own
+    /// window is the 24 h prune ceiling that bounds the attempts map.
+    pub discussion_cooldown_throttle: Arc<SlidingWindow>,
+    /// Phase 27: the discussion DAILY CAP throttle — fixed 24 h window,
+    /// budget read from `rate_limit_configs` per check
+    /// (`discussion_comment_per_day`).
+    pub discussion_daily_throttle: Arc<SlidingWindow>,
 }
 
 impl AppState {
@@ -56,6 +66,8 @@ impl AppState {
                 config.register_throttle_window_secs.max(1) as u64,
             ))),
             user_action_throttle: Arc::new(SlidingWindow::new(ACTION_WINDOW)),
+            discussion_cooldown_throttle: Arc::new(SlidingWindow::new(DISCUSSION_WINDOW_CEILING)),
+            discussion_daily_throttle: Arc::new(SlidingWindow::new(DISCUSSION_DAILY_WINDOW)),
             config,
             login_throttle: Arc::new(throttle),
         }

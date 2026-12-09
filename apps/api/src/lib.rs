@@ -92,6 +92,18 @@ pub fn router(state: AppState) -> Router {
             "/api/admin/statements/{id}/reopen",
             post(handlers::admin::reopen_statement),
         )
+        // Comment-report queue (Phase 27 — the Phase 18 admin-surface
+        // pattern): moderator/admin only. `resolve` upholds a report
+        // (soft-deletes the comment); `dismiss` rejects it (the comment
+        // stays). Both are audited.
+        .route(
+            "/api/admin/comment-reports",
+            get(handlers::discussions::list_comment_reports),
+        )
+        .route(
+            "/api/admin/comment-reports/{id}/resolve",
+            post(handlers::discussions::resolve_comment_report),
+        )
         // Submissions & results (Phase 5).
         .route(
             "/api/statements/{slug}/submissions",
@@ -166,6 +178,24 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/statements/{slug}",
             get(handlers::statements::get_statement),
+        )
+        // Discussions (Phase 27): the per-statement comment thread. The
+        // statement-scoped endpoints follow the statement's visibility
+        // (published → everyone incl. anonymous; closed → owner only);
+        // posting is rate-limited (cooldown + daily cap). The report
+        // endpoint feeds the moderator/admin queue below.
+        .route(
+            "/api/statements/{slug}/comments",
+            get(handlers::discussions::list_discussion_comments)
+                .post(handlers::discussions::post_discussion_comment),
+        )
+        .route(
+            "/api/statements/{slug}/comments/{comment_id}",
+            delete(handlers::discussions::delete_discussion_comment),
+        )
+        .route(
+            "/api/statements/{slug}/comments/{comment_id}/report",
+            post(handlers::discussions::report_discussion_comment),
         )
         .route(
             "/api/author/statements",
