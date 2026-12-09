@@ -53,7 +53,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 18 — Moderation & statement lifecycle | ✅ Done | `e51b6eb` |
 | 19 — Revision history & diffs | ✅ Done | `f1abe5e` |
 | 20 — Statement validation, quality lint & reference solutions | ✅ Done | `729c685` |
-| 21 — File-mode authoring & display | ✅ Done | _(this commit)_ |
+| 21 — File-mode authoring & display | ✅ Done | `7318807` |
 
 **Next up: Phase 22 — Browse search, filter & account UX**
 
