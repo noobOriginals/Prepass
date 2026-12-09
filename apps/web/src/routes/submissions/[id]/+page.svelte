@@ -3,6 +3,7 @@
   import { page } from '$app/state';
   import { api, ApiError, getToken } from '#lib/api';
   import { goto } from '$app/navigation';
+  import FileBlock from '#lib/components/FileBlock.svelte';
   import type { ReferenceSolutionResponse, SubmissionDetail, SubtaskVerdict } from '#lib/types';
   import {
     Alert,
@@ -243,10 +244,20 @@
       <p class="muted example-note">
         The example is shown to you — it is excluded from the aggregate score.
       </p>
+      <!-- Phase 21: file-based examples render their files (the example is
+           public content; the results page is owner-only anyway). -->
       <div class="example-input-label">Input</div>
-      <div class="pre">{submission.example.input_text ?? '(file-based input)'}</div>
+      {#if submission.example.input_files && submission.example.input_files.length > 0}
+        <FileBlock files={submission.example.input_files} />
+      {:else}
+        <div class="pre">{submission.example.input_text ?? '(no input)'}</div>
+      {/if}
       <div class="example-input-label">Expected output</div>
-      <div class="pre">{submission.example.expected_output ?? '(file-based output)'}</div>
+      {#if submission.example.expected_files && submission.example.expected_files.length > 0}
+        <FileBlock files={submission.example.expected_files} />
+      {:else}
+        <div class="pre">{submission.example.expected_output ?? '(no expected output)'}</div>
+      {/if}
       <ul class="muted example-limits">
         <li>Time target: {submission.example.time_target_ms} ms · Time limit: {submission.example.time_limit_ms} ms · Memory: {submission.example.memory_limit_mb} MB</li>
       </ul>

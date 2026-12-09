@@ -183,7 +183,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: on-demand validation — "Validate" action enqueues a `validate_statement_id` job reusing the auto-check pipeline (reference solutions vs ALL subtasks, no curation request); result stored in `statement_validations` (status/passed/detail/per-subtask reference timings) + author polling UI; warning when a reference exceeds a subtask time target; quality lint (server + client: limits coherence, files-mode shape, reference-language match, duplicate-title detection, md bounds) surfaced before publish/curation; multiple reference solutions UI (0..5: language + source, prefilled on edit) used by validation/auto-check.
   - Acceptance: validate runs end-to-end and surfaces per-subtask reference timings; lint blocks bad shapes; multi-solution authoring works; tests (API + worker) green.
 
-- [ ] **Phase 21 — File-mode authoring & display**
+- [x] **Phase 21 — File-mode authoring & display**
   - Goal: file-based I/O fully usable in the UI.
   - Deliverables: StatementForm per-subtask file editor (path+content rows, add/remove; client validation mirrors server rules — relative paths, no traversal, ≤16 files, ≤64 KiB/file, ≤256 KiB total; base64 on submit); `files` enabled in the I/O select; comparison select restricted to `file_diff`/`custom_evaluator` in files mode; public example DTO extended; statement page, results page, and curation review render file-based input/expected (path + content blocks).
   - Acceptance: author creates a file-mode statement end-to-end; it judges correctly; display pages render files; tests green.

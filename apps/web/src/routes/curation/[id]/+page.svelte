@@ -5,6 +5,7 @@
   import { api, ApiError, getToken, isSessionRedirectStarted } from '#lib/api';
   import { me } from '#lib/auth';
   import Markdown from '#lib/components/Markdown.svelte';
+  import FileBlock from '#lib/components/FileBlock.svelte';
   import RevisionDiffView from '#lib/components/RevisionDiffView.svelte';
   import { Alert, Badge, Button, Card, Textarea } from '#lib/components/ui';
   import type {
@@ -285,9 +286,17 @@
       <Card>
         <h2>Example subtask <span class="muted example-visible">(visible to everyone)</span></h2>
         <div class="example-input-label">Input</div>
-        <div class="pre">{example.input_text ?? '(file-based input)'}</div>
+        {#if example.input_files && example.input_files.length > 0}
+          <FileBlock files={example.input_files} />
+        {:else}
+          <div class="pre">{example.input_text ?? '(no input)'}</div>
+        {/if}
         <div class="example-input-label">Expected output</div>
-        <div class="pre">{example.expected_output ?? '(file-based output)'}</div>
+        {#if example.expected_files && example.expected_files.length > 0}
+          <FileBlock files={example.expected_files} />
+        {:else}
+          <div class="pre">{example.expected_output ?? '(no expected output)'}</div>
+        {/if}
         <ul class="example-reqs">
           <li>Time target: {example.time_target_ms} ms · limit: {example.time_limit_ms} ms</li>
           <li>Memory limit: {example.memory_limit_mb} MB</li>
@@ -311,10 +320,21 @@
               {comparisonLabel(sub.comparison)}{sub.tolerance !== null ? ` (±${sub.tolerance})` : ''} · {sub.time_target_ms}ms → {sub.time_limit_ms}ms · {sub.memory_limit_mb} MB
             </span>
           </div>
+          <!-- Phase 21: hidden subtasks' files render in full for the
+               reviewer (the review payload is curator/owner-gated — the
+               hidden-data rule allows exactly this exposure class). -->
           <div class="example-input-label">Input</div>
-          <div class="pre small">{sub.input_text ?? (sub.input_files ? sub.input_files.map((f) => f.path).join(', ') : '(none)')}</div>
+          {#if sub.input_files && sub.input_files.length > 0}
+            <FileBlock files={sub.input_files} size="sm" />
+          {:else}
+            <div class="pre small">{sub.input_text ?? '(none)'}</div>
+          {/if}
           <div class="example-input-label">Expected output</div>
-          <div class="pre small">{sub.expected_output ?? (sub.expected_files ? sub.expected_files.map((f) => f.path).join(', ') : '(none)')}</div>
+          {#if sub.expected_files && sub.expected_files.length > 0}
+            <FileBlock files={sub.expected_files} size="sm" />
+          {:else}
+            <div class="pre small">{sub.expected_output ?? '(none)'}</div>
+          {/if}
           {#if sub.evaluator_source}
             <div class="example-input-label">Custom evaluator (source)</div>
             <div class="pre small">{sub.evaluator_source}</div>

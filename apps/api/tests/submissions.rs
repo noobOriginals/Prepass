@@ -271,6 +271,43 @@ async fn publish_statement_with_language(db: &TestDb, token: &str, language: &st
 
 const FAKE_SOURCE: &str = "a, b = map(int, input().split())\nprint(a + b)\n";
 
+/// Standard base64 for file contents (the API's wire format — FileEntry).
+fn b64(s: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    STANDARD.encode(s)
+}
+
+/// A minimal valid FILES-mode Python statement (Phase 21): one example + one
+/// hidden, each with input/expected files.
+fn files_statement_body() -> Value {
+    json!({
+        "title": "File copy",
+        "statement_md": "Read the input file and write it to the output file.",
+        "language": "python",
+        "io_mode": "files",
+        "subtasks": [
+            {
+                "is_example": true,
+                "input_files": [{ "path": "in/data.txt", "content_b64": b64("example-in") }],
+                "expected_files": [{ "path": "out/data.txt", "content_b64": b64("example-out") }],
+                "time_target_ms": 100,
+                "time_limit_ms": 500,
+                "memory_limit_mb": 256,
+                "comparison": "file_diff"
+            },
+            {
+                "is_example": false,
+                "input_files": [{ "path": "in/data.txt", "content_b64": b64("hidden-in") }],
+                "expected_files": [{ "path": "out/data.txt", "content_b64": b64("hidden-out") }],
+                "time_target_ms": 100,
+                "time_limit_ms": 500,
+                "memory_limit_mb": 256,
+                "comparison": "file_diff"
+            }
+        ]
+    })
+}
+
 /// Submit a source file; returns (harness, status, body).
 async fn submit(
     h: &TestHarness,
@@ -689,6 +726,99 @@ async fn results_endpoint_is_owner_only() {
     // Structure: no hidden data, has example + statement ref.
     assert!(detail["example"]["input_text"] == "1 2\n");
     assert!(detail["statement"]["slug"] == slug);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn results_example_preview_includes_example_files() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    // A FILES-mode statement (Phase 21): create + publish through the API.
+    let h = harness(&db);
+    let (status, created) = request(
+        h.router,
+        Method::POST,
+        "/api/statements",
+        Some(files_statement_body()),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create failed: {created}");
+    let slug = created["slug"].as_str().unwrap().to_string();
+
+    let h = harness(&db);
+    let (status, _) = request(
+        h.router,
+        Method::POST,
+        &format!("/api/author/statements/{slug}/publish"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "publish failed");
+
+    // Insert a submission directly (no queue) — the example preview rides on
+    // the results detail.
+    let statement_id = sqlx::query_scalar::<_, Uuid>("SELECT id FROM statements WHERE slug = $1")
+        .bind(&slug)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let user_id = sqlx::query_scalar::<_, Uuid>("SELECT author_id FROM statements WHERE id = $1")
+        .bind(statement_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let submission_id = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO submissions (statement_id, user_id, language, source_file, status)
+         VALUES ($1, $2, 'python', 'submissions/test/source.py', 'scored')
+         RETURNING id",
+    )
+    .bind(statement_id)
+    .bind(user_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let h = harness(&db);
+    let (status, detail) = request(
+        h.router,
+        Method::GET,
+        &format!("/api/submissions/{submission_id}"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {detail}");
+
+    // The example preview carries the EXAMPLE's files (public content); the
+    // hidden subtask's files never appear (no `subtasks` array at all).
+    assert_eq!(detail["example"]["io_mode"], "files");
+    assert_eq!(
+        detail["example"]["input_files"][0]["content_b64"],
+        b64("example-in")
+    );
+    assert_eq!(
+        detail["example"]["expected_files"][0]["content_b64"],
+        b64("example-out")
+    );
+    let raw = detail.to_string();
+    // Raw AND base64 scans (the statements.rs leak-test pattern — b64 is the
+    // canonical form, the raw scan catches encoding-path drift).
+    assert!(
+        !raw.contains("hidden-in") && !raw.contains("hidden-out"),
+        "hidden files leaked into the results detail (raw): {raw}"
+    );
+    assert!(
+        !raw.contains(&b64("hidden-in")) && !raw.contains(&b64("hidden-out")),
+        "hidden files leaked into the results detail (base64): {raw}"
+    );
+    assert!(detail.get("subtasks").is_none());
 
     db.cleanup().await;
 }

@@ -54,6 +54,16 @@ export function lifecycleIdentity(suffix: string): RunIdentity {
   };
 }
 
+export function filesIdentity(suffix: string): RunIdentity {
+  return {
+    email: `e2e.files.${suffix}@example.com`,
+    handle: `e2efiles_${suffix}`,
+    password: `e2e-password-${suffix}`,
+    slug: `e2e-files-${suffix}`,
+    title: `E2E Files ${suffix}`
+  };
+}
+
 // The seeded e2e admin (scripts/e2e.sh seeds it with SEED_ADMIN_EMAIL /
 // SEED_ADMIN_PASSWORD — defaults MUST match the script). A dedicated email
 // keeps the suite off any "real" admin account on a long-lived stack.
@@ -74,6 +84,12 @@ export function baseUrl(): string {
  * print. exact_match normalizes whitespace noise, so the trailing newline
  * print() adds matches the expected output. */
 export const ECHO_SOLUTION = 'import sys\nprint(sys.stdin.read().strip())\n';
+
+/** The trivial correct solution for the files-mode statements: copy the
+ * staged `input/in.txt` to `output/out.txt` (file_diff compares the output
+ * tree against the expected files, bytes-normalized). */
+export const FILES_COPY_SOLUTION =
+  "import os\nos.makedirs('output', exist_ok=True)\ndata = open('input/in.txt').read()\nopen('output/out.txt', 'w').write(data)\n";
 
 /** Statement markdown with a markdown feature (bold) the statement-page
  * assertions verify actually renders (Phase 13 markdown infrastructure). */

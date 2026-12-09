@@ -12,15 +12,35 @@
   // (2) the client lint mirror (#lib/lint.ts) runs over the draft for
   // instant feedback — errors block the save (the server owns the real
   // gates), warnings inform. The server remains the authority.
+  //
+  // Phase 21 (file-mode authoring): `files` is enabled in the I/O select;
+  // each subtask whose EFFECTIVE io mode (its own override, else the
+  // statement's) is `files` gets a file editor (path + content rows for the
+  // input and expected sides — FileRowsEditor). Rows are TEXT in the form and
+  // base64 on the wire (#lib/files.ts — the API's FileEntry.content_b64);
+  // edit prefill decodes stored files back into rows. The rows feed the lint
+  // mirror (#lib/lint.ts) unchanged — its files-mode rules (relative paths,
+  // no traversal, ≤16 files, ≤64 KiB/file, ≤256 KiB total, comparison
+  // restriction) are the same codes/bounds the server enforces. In files
+  // mode the comparison select is restricted to file_diff/custom_evaluator
+  // (the server 400s anything else — validation.rs).
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { api } from '#lib/api';
   import { Alert, Badge, Button, Input, Select, Textarea, type SelectOption } from '#lib/components/ui';
-  import { lintStatementDraft, MAX_REFERENCE_SOLUTIONS, type LintDraftInput } from '#lib/lint';
+  import FileRowsEditor from '#lib/components/FileRowsEditor.svelte';
+  import { decodeFileContent, encodeFileContent, type FileRowDraft } from '#lib/files';
+  import {
+    lintStatementDraft,
+    MAX_FILES_PER_SIDE,
+    MAX_REFERENCE_SOLUTIONS,
+    type LintDraftInput
+  } from '#lib/lint';
   import type {
     AuthorStatement,
     ComparisonType,
     CreateStatementRequest,
+    FileEntry,
     Language,
     IoMode,
     SubtaskAuthor,
@@ -32,6 +52,10 @@
 
   interface SubtaskDraft {
     is_example: boolean;
+    /** Per-subtask I/O override (null = the statement's mode). The form
+     *  edits the statement-level mode only, but edit prefill carries a
+     *  stored override through and the payload sends it back. */
+    io_mode: IoMode | null;
     weight: string;
     time_target_ms: string;
     time_limit_ms: string;
@@ -40,6 +64,9 @@
     tolerance: string;
     input_text: string;
     expected_output: string;
+    /** File rows for files mode (text in the form; base64 on submit). */
+    input_files: FileRowDraft[];
+    expected_files: FileRowDraft[];
     evaluator_source: string;
   }
 
@@ -60,16 +87,24 @@
 
   const IOMODE_OPTIONS: SelectOption[] = [
     { value: 'stdin', label: 'stdin / stdout' },
-    // Phase 17: 'both' removed — the API rejects it at authoring (400) and
-    // the judge cannot stage it. 'files' stays listed-but-disabled until
-    // Phase 21 (file-mode authoring).
-    { value: 'files', label: 'files (API only — not supported in the UI yet)', disabled: true }
+    // Phase 21: 'files' enabled (the Phase 3 placeholder is gone). Phase 17:
+    // 'both' stays removed — the API rejects it at authoring (400) and the
+    // judge cannot stage it.
+    { value: 'files', label: 'files' }
   ];
 
-  const COMPARISON_OPTIONS: SelectOption[] = [
+  // Comparison options per effective I/O mode — files mode allows ONLY
+  // file_diff/custom_evaluator (the server 400s anything else: validation.rs;
+  // the client lint mirror flags it too: `files_comparison`). stdin mode
+  // never allows file_diff.
+  const STDIN_COMPARISON_OPTIONS: SelectOption[] = [
     { value: 'exact', label: 'Exact' },
     { value: 'numeric_tolerance', label: 'Numeric tolerance' },
     { value: 'unordered_lines', label: 'Unordered lines' },
+    { value: 'custom_evaluator', label: 'Custom evaluator' }
+  ];
+  const FILES_COMPARISON_OPTIONS: SelectOption[] = [
+    { value: 'file_diff', label: 'File diff' },
     { value: 'custom_evaluator', label: 'Custom evaluator' }
   ];
 
@@ -106,9 +141,14 @@
   let saved = $state(false);
   let busy = $state(false);
 
+  function emptyFileRow(): FileRowDraft {
+    return { path: '', content: '' };
+  }
+
   function draftFor(overrides: Partial<SubtaskDraft> = {}): SubtaskDraft {
     return {
       is_example: false,
+      io_mode: null,
       weight: '1',
       time_target_ms: '100',
       time_limit_ms: '500',
@@ -117,14 +157,27 @@
       tolerance: '',
       input_text: '',
       expected_output: '',
+      // One empty row per side so the files editor shows its shape right
+      // away (the lint mirror flags the empty rows until they are filled —
+      // same codes the server would 400 with).
+      input_files: [emptyFileRow()],
+      expected_files: [emptyFileRow()],
       evaluator_source: '',
       ...overrides
     };
   }
 
+  /** Stored files (base64 wire format) → editable rows. A files-mode
+   *  subtask always shows at least one row. */
+  function fileRowsFrom(files: FileEntry[] | null): FileRowDraft[] {
+    if (!files || files.length === 0) return [emptyFileRow()];
+    return files.map((f) => ({ path: f.path, content: decodeFileContent(f.content_b64) }));
+  }
+
   function draftFromSubtask(s: SubtaskAuthor): SubtaskDraft {
     return {
       is_example: s.is_example,
+      io_mode: s.io_mode,
       weight: String(s.weight),
       time_target_ms: String(s.time_target_ms),
       time_limit_ms: String(s.time_limit_ms),
@@ -133,9 +186,48 @@
       tolerance: s.tolerance !== null ? String(s.tolerance) : '',
       input_text: s.input_text ?? '',
       expected_output: s.expected_output ?? '',
+      input_files: fileRowsFrom(s.input_files),
+      expected_files: fileRowsFrom(s.expected_files),
       evaluator_source: s.evaluator_source ?? ''
     };
   }
+
+  /** The subtask's EFFECTIVE I/O mode — its own override wins, else the
+   *  statement-level mode (the server's rule: validation.rs
+   *  `effective_io_mode`; the worker stages by the same rule). */
+  function effIoMode(sub: SubtaskDraft): IoMode {
+    return sub.io_mode ?? io_mode;
+  }
+
+  function comparisonOptionsFor(sub: SubtaskDraft): SelectOption[] {
+    return effIoMode(sub) === 'files' ? FILES_COMPARISON_OPTIONS : STDIN_COMPARISON_OPTIONS;
+  }
+
+  /** A row → the API's FileEntry (base64 content — the wire format the
+   *  worker decodes when staging). */
+  function fileRowToEntry(r: FileRowDraft): FileEntry {
+    return { path: r.path, content_b64: encodeFileContent(r.content) };
+  }
+
+  // Phase 21: keep every subtask's comparison valid for its effective I/O
+  // mode — files mode allows only file_diff/custom_evaluator, stdin mode
+  // never file_diff (the server 400s violations; this keeps the draft
+  // coherent so the select never shows a value outside its options). Runs on
+  // statement-mode changes; after prefill it is a no-op (stored data is
+  // already valid). Converges in one extra pass (writes only when invalid).
+  $effect(() => {
+    const stmtMode = io_mode;
+    for (const sub of subtasks) {
+      const eff = sub.io_mode ?? stmtMode;
+      if (eff === 'files') {
+        if (sub.comparison !== 'file_diff' && sub.comparison !== 'custom_evaluator') {
+          sub.comparison = 'file_diff';
+        }
+      } else if (sub.comparison === 'file_diff') {
+        sub.comparison = 'exact';
+      }
+    }
+  });
 
   onMount(() => {
     if (mode === 'edit' && statement) {
@@ -203,8 +295,30 @@
         return `${label}: memory limit must be a positive number of MB`;
       if (memory > MAX_MEMORY_MB)
         return `${label}: memory limit (${memory} MB) exceeds the harness maximum (${MAX_MEMORY_MB} MB)`;
-      if (!s.input_text.trim()) return `${label}: input text is required`;
-      if (!s.expected_output.trim()) return `${label}: expected output is required`;
+
+      // Phase 21: the I/O shape depends on the subtask's effective mode.
+      // These are the PRESENCE checks; the detailed files rules (relative
+      // paths, no traversal, ≤16 files, ≤64 KiB/file, ≤256 KiB total) are
+      // the lint mirror's job (#lib/lint.ts — error severity, blocking).
+      if (effIoMode(s) === 'files') {
+        if (s.input_files.length === 0 || s.expected_files.length === 0)
+          return `${label}: files mode requires at least one input file and one expected file`;
+        for (const [side, rows] of [
+          ['input file', s.input_files],
+          ['expected file', s.expected_files]
+        ] as const) {
+          for (const row of rows) {
+            if (!row.path.trim()) return `${label}: every ${side} needs a path`;
+            if (row.content === '') return `${label}: every ${side} needs content`;
+          }
+        }
+        if (s.comparison !== 'file_diff' && s.comparison !== 'custom_evaluator')
+          return `${label}: files mode allows only the file_diff or custom_evaluator comparison`;
+      } else {
+        if (!s.input_text.trim()) return `${label}: input text is required`;
+        if (!s.expected_output.trim()) return `${label}: expected output is required`;
+      }
+
       if (s.comparison === 'numeric_tolerance') {
         if (s.tolerance === '' || !Number.isFinite(Number(s.tolerance)) || Number(s.tolerance) <= 0)
           return `${label}: tolerance must be a positive number`;
@@ -221,26 +335,33 @@
   // feedback (the same rules the server checks — #lib/lint.ts). The lint
   // input mirrors the payload: trimmed md, the draft's reference solutions,
   // and the subtask drafts coerced with Number() exactly as buildPayload
-  // does. The server remains the authority (publish/curation gates).
+  // does. Phase 21: the file rows feed the mirror as base64 FileEntry rows
+  // (the same encoding buildPayload submits) and the per-subtask io_mode
+  // override is passed through — so the mirror's files-mode rules (paths,
+  // sizes, base64, comparison restriction) run over the REAL editor state.
+  // The server remains the authority (publish/curation gates).
   const lintInput = $derived<LintDraftInput>({
     statement_md: statement_md.trim(),
     language,
     io_mode,
     reference_solutions: refSolutions.map((r) => ({ language: r.language, source: r.source })),
-    subtasks: subtasks.map((s, i) => ({
-      position: i,
-      is_example: s.is_example,
-      weight: Number(s.weight),
-      io_mode: null,
-      input_text: s.input_text,
-      input_files: null,
-      expected_output: s.expected_output,
-      expected_files: null,
-      time_target_ms: Number(s.time_target_ms),
-      time_limit_ms: Number(s.time_limit_ms),
-      memory_limit_mb: Number(s.memory_limit_mb),
-      comparison: s.comparison
-    }))
+    subtasks: subtasks.map((s, i) => {
+      const filesMode = effIoMode(s) === 'files';
+      return {
+        position: i,
+        is_example: s.is_example,
+        weight: Number(s.weight),
+        io_mode: s.io_mode,
+        input_text: filesMode ? null : s.input_text,
+        input_files: filesMode ? s.input_files.map(fileRowToEntry) : null,
+        expected_output: filesMode ? null : s.expected_output,
+        expected_files: filesMode ? s.expected_files.map(fileRowToEntry) : null,
+        time_target_ms: Number(s.time_target_ms),
+        time_limit_ms: Number(s.time_limit_ms),
+        memory_limit_mb: Number(s.memory_limit_mb),
+        comparison: s.comparison
+      };
+    })
   });
   const lintFindings = $derived(lintStatementDraft(lintInput));
   const lintErrors = $derived(lintFindings.filter((f) => f.severity === 'error'));
@@ -259,10 +380,22 @@
           time_target_ms: Math.floor(Number(s.time_target_ms)),
           time_limit_ms: Math.floor(Number(s.time_limit_ms)),
           memory_limit_mb: Math.floor(Number(s.memory_limit_mb)),
-          comparison: s.comparison,
-          input_text: s.input_text,
-          expected_output: s.expected_output
+          comparison: s.comparison
         };
+        // Phase 21: carry a stored per-subtask I/O override through (the
+        // form edits the statement-level mode only; prefill keeps overrides).
+        if (s.io_mode !== null) item.io_mode = s.io_mode;
+        if (effIoMode(s) === 'files') {
+          // Files mode: base64-encoded rows (the API/worker wire format) and
+          // NO text fields — the server rejects text in files mode.
+          item.input_files = s.input_files.map(fileRowToEntry);
+          item.expected_files = s.expected_files.map(fileRowToEntry);
+        } else {
+          // stdin mode: text I/O and NO file fields — the server rejects
+          // files in stdin mode.
+          item.input_text = s.input_text;
+          item.expected_output = s.expected_output;
+        }
         if (s.comparison === 'numeric_tolerance') item.tolerance = Number(s.tolerance);
         if (s.comparison === 'custom_evaluator') item.evaluator_source = s.evaluator_source;
         return item;
@@ -412,7 +545,11 @@
           <Input bind:value={sub.memory_limit_mb} label="Memory limit (MB)" type="number" min="1" max={MAX_MEMORY_MB} />
           <p class="muted field-help">Max {MAX_MEMORY_MB} MB (harness-wide cap)</p>
         </div>
-        <Select bind:value={sub.comparison} options={COMPARISON_OPTIONS} label="Comparison" />
+        <Select
+          bind:value={sub.comparison}
+          options={comparisonOptionsFor(sub)}
+          label="Comparison"
+        />
       </div>
 
       {#if sub.comparison === 'numeric_tolerance'}
@@ -421,13 +558,27 @@
         </div>
       {/if}
 
-      <div class="form-field">
-        <Textarea bind:value={sub.input_text} label="Input" rows={3} placeholder="stdin input for this subtask" />
-      </div>
+      {#if effIoMode(sub) === 'files'}
+        <!-- Phase 21: file-mode I/O — path + content rows per side. -->
+        <FileRowsEditor
+          bind:rows={sub.input_files}
+          label="Input files"
+          help={`Staged under input/ for the submission. Relative paths only (no ".."), at most ${MAX_FILES_PER_SIDE} files per side, 64 KiB per file, 256 KiB total per side.`}
+        />
+        <FileRowsEditor
+          bind:rows={sub.expected_files}
+          label="Expected files"
+          help="The expected output/ tree — compared with file_diff (or handed to the custom evaluator)."
+        />
+      {:else}
+        <div class="form-field">
+          <Textarea bind:value={sub.input_text} label="Input" rows={3} placeholder="stdin input for this subtask" />
+        </div>
 
-      <div class="form-field">
-        <Textarea bind:value={sub.expected_output} label="Expected output" rows={3} placeholder="expected stdout" />
-      </div>
+        <div class="form-field">
+          <Textarea bind:value={sub.expected_output} label="Expected output" rows={3} placeholder="expected stdout" />
+        </div>
+      {/if}
 
       {#if sub.comparison === 'custom_evaluator'}
         <div class="form-field">

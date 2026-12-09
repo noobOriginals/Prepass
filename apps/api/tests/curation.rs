@@ -158,16 +158,26 @@ fn statement_body() -> Value {
 
 /// Create + publish a statement; returns (slug, statement row id).
 async fn create_published_statement(db: &TestDb, token: &str) -> (String, Uuid) {
-    let (status, body) = request(
+    create_published_statement_with_body(db, token, statement_body()).await
+}
+
+/// Like `create_published_statement`, but with an explicit body (Phase 21:
+/// the files-mode variant needs its own subtask shape).
+async fn create_published_statement_with_body(
+    db: &TestDb,
+    token: &str,
+    body: Value,
+) -> (String, Uuid) {
+    let (status, resp) = request(
         app_no_redis(db),
         Method::POST,
         "/api/statements",
-        Some(statement_body()),
+        Some(body),
         Some(token),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create failed: {body}");
-    let slug = body["slug"].as_str().unwrap().to_string();
+    assert_eq!(status, StatusCode::CREATED, "create failed: {resp}");
+    let slug = resp["slug"].as_str().unwrap().to_string();
 
     let (status, _) = request(
         app_no_redis(db),
@@ -186,6 +196,39 @@ async fn create_published_statement(db: &TestDb, token: &str) -> (String, Uuid) 
         .unwrap();
 
     (slug, id)
+}
+
+/// A valid FILES-mode statement (Phase 21): example + one hidden, each with
+/// input/expected files. Standard base64 contents (the API wire format).
+fn files_statement_body() -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let b64 = |s: &str| STANDARD.encode(s);
+    json!({
+        "title": "File copy",
+        "statement_md": "Read the input file and write it to the output file.",
+        "language": "python",
+        "io_mode": "files",
+        "subtasks": [
+            {
+                "is_example": true,
+                "input_files": [{ "path": "in/data.txt", "content_b64": b64("example-in") }],
+                "expected_files": [{ "path": "out/data.txt", "content_b64": b64("example-out") }],
+                "time_target_ms": 100,
+                "time_limit_ms": 500,
+                "memory_limit_mb": 256,
+                "comparison": "file_diff"
+            },
+            {
+                "is_example": false,
+                "input_files": [{ "path": "in/data.txt", "content_b64": b64("hidden-in") }],
+                "expected_files": [{ "path": "out/data.txt", "content_b64": b64("hidden-out") }],
+                "time_target_ms": 100,
+                "time_limit_ms": 500,
+                "memory_limit_mb": 256,
+                "comparison": "file_diff"
+            }
+        ]
+    })
 }
 
 /// Insert a pending curation request directly (bypassing the queue, which
@@ -735,6 +778,80 @@ async fn curation_detail_visibility() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["statement"]["subtasks"][1]["input_text"], "5 7\n");
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn curation_detail_includes_hidden_files() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (author_token, _) = register_user(&db).await;
+    let (_slug, id) =
+        create_published_statement_with_body(&db, &author_token, files_statement_body()).await;
+    let submitter = submitter_id(&db, id).await;
+    let request_id = insert_pending_request(&db, id, submitter, Some(true)).await;
+
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let b64 = |s: &str| STANDARD.encode(s);
+
+    // The curator's review payload carries the HIDDEN subtask's files —
+    // reviewers need them (the payload is curator/owner-gated; the public
+    // statement detail never carries them — pinned in statements.rs).
+    let (curator_token, _) = register_curator(&db).await;
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        &format!("/api/curation/requests/{request_id}"),
+        None,
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["statement"]["io_mode"], "files");
+    assert_eq!(
+        body["statement"]["subtasks"][1]["input_files"][0]["content_b64"],
+        b64("hidden-in")
+    );
+    assert_eq!(
+        body["statement"]["subtasks"][1]["expected_files"][0]["content_b64"],
+        b64("hidden-out")
+    );
+    // The example's files ride along too (public content).
+    assert_eq!(
+        body["statement"]["subtasks"][0]["input_files"][0]["content_b64"],
+        b64("example-in")
+    );
+
+    // The owner sees the same (they own the files).
+    let (status, body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        &format!("/api/curation/requests/{request_id}"),
+        None,
+        Some(&author_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["statement"]["subtasks"][1]["input_files"][0]["content_b64"],
+        b64("hidden-in")
+    );
+
+    // A stranger still gets a 404 — the review payload (files included)
+    // stays behind the curator/owner gate.
+    let (stranger_token, _) = register_user(&db).await;
+    let (status, _body) = request(
+        app_no_redis(&db),
+        Method::GET,
+        &format!("/api/curation/requests/{request_id}"),
+        None,
+        Some(&stranger_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     db.cleanup().await;
 }

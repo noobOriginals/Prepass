@@ -53,8 +53,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 18 — Moderation & statement lifecycle | ✅ Done | `e51b6eb` |
 | 19 — Revision history & diffs | ✅ Done | `f1abe5e` |
 | 20 — Statement validation, quality lint & reference solutions | ✅ Done | `729c685` |
+| 21 — File-mode authoring & display | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 21 — File-mode authoring & display**
+**Next up: Phase 22 — Browse search, filter & account UX**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -2123,3 +2124,104 @@ make e2e                        # 8/8 incl. the lifecycle Validate step
   already tested for files-mode drafts). **Phase 24 handoff** — the quality
   panel can reuse: the lint endpoint, the validation DTOs (self-contained
   timings), `RevisionDiffView` + the `?from=` diff.
+
+### Phase 21 — File-mode authoring & display — ✅ Done
+
+**Scope**: file-based I/O fully usable in the UI — StatementForm per-subtask
+file editor (path+content rows, add/remove; client validation mirrors the
+server rules via the Phase 20 lint mirror), `files` enabled in the I/O select,
+comparison restricted to `file_diff`/`custom_evaluator` in files mode, file
+rendering on the statement/results/curation pages, edit prefill, and the
+files-mode judging pin (the Phase 20 handoff).
+
+**Done**
+- **StatementForm file editor** — a subtask whose EFFECTIVE io_mode (its own
+  override, else the statement's — the server's `effective_io_mode` rule) is
+  `files` gets two `FileRowsEditor` groups (Input files / Expected files):
+  path `Input` + content `Textarea` rows with add/remove (kit components +
+  tokens + both themes). Rows are TEXT in the form and base64 on the wire
+  (`#lib/files.ts` — the API's `FileEntry.content_b64`; UTF-8-safe chunked
+  encode, lenient decode). The rows feed the Phase 20 client lint mirror as
+  real `LintSubtaskInput` (built exactly as the payload is built) — so the
+  files-mode rules (relative paths, no traversal, ≤16 files, ≤64 KiB/file,
+  ≤256 KiB total, base64 validity, `text_in_files_mode`, `files_comparison`)
+  run over the actual editor state and their errors block the save. Stored
+  per-subtask io_mode overrides carry through prefill→payload (no override
+  UI — the form never offered one).
+- **`files` enabled in the I/O select** (the Phase 3 placeholder is gone).
+  Selecting files switches the subtask editors to file mode and restricts the
+  comparison select to `file_diff`/`custom_evaluator` (per-mode options + a
+  converging coercion `$effect` + `validate()` + the lint mirror). The server
+  enforces it twice: `validation.rs` 400s at create/update AND the Phase 20
+  lint `files_comparison` (ERROR severity) gates publish/curation-submit.
+- **Public example DTO — no shape change needed**: it already carried the
+  example's files since Phase 3 (`PublicExampleSubtask.input_files/
+  expected_files`, populated in the statement detail AND the results example
+  preview); the curation payload (`AuthorStatement` via `author_view_by_id`)
+  already carries files for every subtask. The deliverable became verify +
+  pin: example files are public; hidden files never appear in any public
+  payload (raw AND base64 marker scans); curation-payload files stay behind
+  the curator/owner gate (stranger 404). The hidden-data line is unchanged.
+- **Display** — new `FileBlock` component (path header + decoded content in
+  `.pre`; escaped interpolation, no HTML injection; tokens, both themes) on
+  the statement page's example section, the results page's example preview,
+  and the curation review (example + hidden subtasks — full file rendering
+  replaces the old path-list fallback).
+- **Edit prefill** — stored base64 files decode back into editable rows (one
+  empty row per side when none stored); the e2e asserts it on the edit page.
+- **Files-mode judging pinned** — the worker pipeline (Phase 4) verified:
+  correct program → 100% (python + go — pre-existing tests), wrong program →
+  0 (NEW `python_files_mode_wrong_output_scores_zero`). API tests: files
+  round-trip (create→author view, publish→public example, PUT→both views),
+  comparison restriction (3 comparisons, exact message), public example
+  files, hidden files never public, results example preview files, curation
+  payload files. Vitest: encode/decode round-trips (ASCII/UTF-8/CJK/emoji/
+  64 KiB/invalid) + editor→lint wiring — **+12 (95→107)**; the review added
+  7 `FileRowsEditor` bind:rows propagation tests (107→**114**). E2E: NEW
+  `files-mode.spec.ts` (register → author files-mode via the UI → publish →
+  statement renders the example's files → edit prefill → submit → judged
+  100%); the golden path stays stdin-mode. Diff: **5 new + 9 modified**
+  files (+ the review's 2 test files).
+- No migration (the schema stores `input_files`/`expected_files` jsonb since
+  Phase 1), no new deps, `types.ts` unchanged (`FileEntry` already existed).
+
+**Key files**: `apps/web/src/lib/{files.ts,files.test.ts}`,
+`components/{FileBlock,FileRowsEditor,StatementForm}.svelte` (+
+`FileRowsEditor.test.ts`), `routes/{statements/[slug],submissions/[id],curation/[id]}/+page.svelte`,
+`apps/api/tests/{statements,submissions,curation}.rs`,
+`apps/worker/tests/sandbox.rs`, `apps/e2e/tests/files-mode.spec.ts`
+
+**Verify by**:
+```sh
+make lint && make test && make test-judging
+make web-check && make web-test   # 114 tests
+make e2e
+```
+
+**Notes / gotchas**
+- **Wire format is base64** (`content_b64`): the form encodes text→b64 on
+  submit (chunked — `btoa` alone is Latin-1) and decodes for prefill/display.
+  Decode is LENIENT on the read side (invalid UTF-8 → U+FFFD, invalid b64 →
+  ''); the server owns payload validity (authoring 400s + lint).
+- **Comparison coercion is an `$effect`** (keyed on the statement io_mode;
+  converges — it writes only when a comparison is invalid for the effective
+  mode; a no-op after prefill). It keeps the select's value inside its
+  options. The review verified the coercion table + the bind:rows
+  propagation (7 tests, `FileRowsEditor.test.ts`).
+- **Per-subtask io_mode overrides**: carried through the form (prefill +
+  payload) but there is no UI to create one — the model supports them, the
+  form never offered them; the editor keys on the effective mode either way.
+- **Legacy `io_mode='both'` rows** (pre-Phase 17): the form shows the stdin
+  editor and the lint mirror's `io_mode_both` ERROR blocks saving until the
+  author picks a supported mode — intentional.
+- **Files-mode auto-check/validation is untested end-to-end** (review
+  finding, deferred): the curation auto-check + validation path shares the
+  `execute_subtask` pipeline with judging (files staging + file_diff live
+  there; `check.rs` uses `effective_io_mode`), so the risk is low. A
+  `check.rs`-level files-mode test is cheap insurance if a later phase
+  touches curation (e.g. Phase 24) — no code in this phase.
+- **New source files chmod 644** (the Phase 17/20 umask gotcha).
+- **Phase 22 handoff** — browse stays file-free (the list DTO carries no
+  files; search/filter/sort are unaffected); the `filesIdentity` e2e helper
+  and `FileBlock`/`FileRowsEditor` are reusable for any future
+  file-bearing surface.

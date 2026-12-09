@@ -427,6 +427,53 @@ async fn python_file_mode_works() {
     db.cleanup().await;
 }
 
+/// Files mode, WRONG output: the program writes different bytes than the
+/// expected tree → `file_diff` mismatch → `wrong_answer`, aggregate 0 (the
+/// Phase 21 acceptance pin: files-mode statements judge correct → 100%,
+/// wrong → 0; the 100% side is `python_file_mode_works` above).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_files_mode_wrong_output_scores_zero() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: None,
+        input_files: Some(vec![("in.txt".to_string(), b"hello\n".to_vec())]),
+        expected_output: None,
+        expected_files: Some(vec![("out.txt".to_string(), b"hello\n".to_vec())]),
+        io_mode: Some("files".to_string()),
+        comparison: "file_diff",
+        ..stdin_spec(1.0)
+    };
+    // Reads the input correctly but writes the WRONG bytes.
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "files",
+        "import os\nos.makedirs('output', exist_ok=True)\nopen('output/out.txt','w').write('goodbye\\n')",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!(outcome.scored);
+    assert!(outcome.aggregate_pct == 0.0);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].verdict, "wrong_answer");
+    assert_eq!(results[0].score, 0.0);
+
+    db.cleanup().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn python_custom_evaluator_full_credit() {
     if !sandbox_available() {

@@ -149,6 +149,52 @@ async fn create_statement(db: &TestDb, token: &str, body: Value) -> (StatusCode,
     .await
 }
 
+/// Standard base64 for file contents (the API's wire format — FileEntry).
+fn b64(s: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    STANDARD.encode(s)
+}
+
+/// A valid FILES-mode statement (Phase 21): example + one hidden subtask,
+/// each with input/expected files. The four contents are parameterized so
+/// the leak-scan tests can embed unique markers.
+fn files_statement_body(
+    example_in: &str,
+    example_out: &str,
+    hidden_in: &str,
+    hidden_out: &str,
+) -> Value {
+    json!({
+        "title": format!(
+            "Files mode-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ),
+        "statement_md": "Read the input file and write the expected output file.",
+        "language": "python",
+        "io_mode": "files",
+        "subtasks": [
+            {
+                "is_example": true,
+                "input_files": [{ "path": "in/data.txt", "content_b64": b64(example_in) }],
+                "expected_files": [{ "path": "out/data.txt", "content_b64": b64(example_out) }],
+                "time_target_ms": 100,
+                "time_limit_ms": 500,
+                "memory_limit_mb": 256,
+                "comparison": "file_diff"
+            },
+            {
+                "is_example": false,
+                "input_files": [{ "path": "in/data.txt", "content_b64": b64(hidden_in) }],
+                "expected_files": [{ "path": "out/data.txt", "content_b64": b64(hidden_out) }],
+                "time_target_ms": 100,
+                "time_limit_ms": 500,
+                "memory_limit_mb": 256,
+                "comparison": "file_diff"
+            }
+        ]
+    })
+}
+
 async fn publish_statement(db: &TestDb, token: &str, slug: &str) -> (StatusCode, Value) {
     request(
         app(db),
@@ -473,6 +519,171 @@ async fn create_rejects_invalid_base64_file_content() {
 
     let (status, _resp) = create_statement(&db, &token, body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn create_files_mode_rejects_non_file_comparison() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    // Files mode allows ONLY file_diff / custom_evaluator (validation.rs);
+    // every other comparison is a 400 — the client form restricts the select
+    // to the same two, this pins the server enforcement (and the message:
+    // numeric_tolerance carries a tolerance so the files-mode rule is the
+    // one that fires, not the missing-tolerance check).
+    for comparison in ["exact", "numeric_tolerance", "unordered_lines"] {
+        let mut body = files_statement_body("a", "b", "c", "d");
+        body["subtasks"][0]["comparison"] = json!(comparison);
+        if comparison == "numeric_tolerance" {
+            body["subtasks"][0]["tolerance"] = json!(0.1);
+        }
+        let (status, resp) = create_statement(&db, &token, body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "files mode + {comparison} must be rejected: {resp}"
+        );
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("files mode requires file_diff or custom_evaluator"),
+            "wrong rejection reason for {comparison}: {resp}"
+        );
+    }
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn create_files_mode_roundtrips_files_through_public_and_author_views() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    // ---- create: the author view (create response) carries ALL files ----
+    let body = files_statement_body("example-in", "example-out", "hidden-in", "hidden-out");
+    let (status, created) = create_statement(&db, &token, body).await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let slug = created["slug"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        created["subtasks"][0]["input_files"][0]["content_b64"],
+        b64("example-in")
+    );
+    assert_eq!(
+        created["subtasks"][1]["expected_files"][0]["content_b64"],
+        b64("hidden-out")
+    );
+
+    // ---- publish, then the PUBLIC detail carries the EXAMPLE's files ----
+    let (status, _) = publish_statement(&db, &token, &slug).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, public) = request(
+        app(&db),
+        Method::GET,
+        &format!("/api/statements/{slug}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {public}");
+    assert_eq!(public["example"]["io_mode"], "files");
+    assert_eq!(public["example"]["input_files"][0]["path"], "in/data.txt");
+    assert_eq!(
+        public["example"]["input_files"][0]["content_b64"],
+        b64("example-in")
+    );
+    assert_eq!(
+        public["example"]["expected_files"][0]["content_b64"],
+        b64("example-out")
+    );
+    // Hidden subtask data stays out of the public shape entirely.
+    assert!(public.get("subtasks").is_none());
+
+    // ---- update round-trip: PUT replaces the files; both views follow ----
+    let updated = files_statement_body("example-in", "example-out-v2", "hidden-in", "hidden-out");
+    let (status, updated_resp) = request(
+        app(&db),
+        Method::PUT,
+        &format!("/api/author/statements/{slug}"),
+        Some(updated),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {updated_resp}");
+    assert_eq!(
+        updated_resp["subtasks"][0]["expected_files"][0]["content_b64"],
+        b64("example-out-v2")
+    );
+
+    let (status, public2) = request(
+        app(&db),
+        Method::GET,
+        &format!("/api/statements/{slug}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        public2["example"]["expected_files"][0]["content_b64"],
+        b64("example-out-v2")
+    );
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn public_detail_never_leaks_hidden_files() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    // Unique markers in the HIDDEN subtask's files — the public payload must
+    // carry neither the raw nor the base64 form (files serialize base64).
+    let marker = format!("HIDDEN-FILES-SECRET-{}", Uuid::new_v4().simple());
+    let body = files_statement_body("example-in", "example-out", &marker, &marker);
+    let (_s, created) = create_statement(&db, &token, body).await;
+    let slug = created["slug"].as_str().unwrap().to_string();
+    let (s, _) = publish_statement(&db, &token, &slug).await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (status, detail) = request(
+        app(&db),
+        Method::GET,
+        &format!("/api/statements/{slug}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let raw = detail.to_string();
+    assert!(
+        !raw.contains(&marker),
+        "leaked hidden file content (raw): {raw}"
+    );
+    assert!(
+        !raw.contains(&b64(&marker)),
+        "leaked hidden file content (base64): {raw}"
+    );
+    // The EXAMPLE's files are public by design (Phase 3 rule: example
+    // visible, hidden never) — they ARE present.
+    assert!(
+        detail["example"]["input_files"].is_array(),
+        "example files must be public: {detail}"
+    );
+
     db.cleanup().await;
 }
 

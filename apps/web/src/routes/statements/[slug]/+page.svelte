@@ -4,6 +4,7 @@
   import { api, ApiError, getToken } from '#lib/api';
   import { me } from '#lib/auth';
   import Markdown from '#lib/components/Markdown.svelte';
+  import FileBlock from '#lib/components/FileBlock.svelte';
   import { Alert, Badge, Button, Card } from '#lib/components/ui';
   import type { AuthUser, Page, ReferenceSolutionResponse, StatementDetail, SubmissionSummary } from '#lib/types';
 
@@ -152,11 +153,21 @@
       Your code should handle this example — it's the only visible requirement. Hidden subtasks are graded separately and are never shown.
     </p>
 
+    <!-- Phase 21: file-based examples render their files (path + content);
+         the example is PUBLIC by design, so its files are public too. -->
     <div class="example-input-label">Input</div>
-    <div class="pre">{stmt.example.input_text ?? '(file-based input — hidden in the UI for now)'}</div>
+    {#if stmt.example.input_files && stmt.example.input_files.length > 0}
+      <FileBlock files={stmt.example.input_files} />
+    {:else}
+      <div class="pre">{stmt.example.input_text ?? '(no input)'}</div>
+    {/if}
 
     <div class="example-input-label">Expected output</div>
-    <div class="pre">{stmt.example.expected_output ?? '(file-based output — hidden in the UI for now)'}</div>
+    {#if stmt.example.expected_files && stmt.example.expected_files.length > 0}
+      <FileBlock files={stmt.example.expected_files} />
+    {:else}
+      <div class="pre">{stmt.example.expected_output ?? '(no expected output)'}</div>
+    {/if}
 
     <div class="grid-2 example-reqs">
       <div>
