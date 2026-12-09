@@ -38,14 +38,51 @@ pub enum JudgeError {
     // failure, not a pipeline crash.
     #[error("source file error: {0}")]
     Source(String),
+    /// Problems with the JOB'S OWN data or behavior: oversized outputs, the
+    /// staging disk watchdog (the program filled the staging dir), undecodable
+    /// payloads. Retrying cannot fix these — classify PERMANENT.
     #[error("staging error: {0}")]
     Staging(String),
+    /// Host-side resource/IO failures while preparing a run (staging dir
+    /// creation, volume layout resolution, staged-file writes). The job itself
+    /// is fine — classify TRANSIENT (a retry after a pause may succeed).
+    #[error("resource error: {0}")]
+    Resource(String),
     #[error("docker sandbox error: {0}")]
     Sandbox(#[from] crate::docker::SandboxError),
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl JudgeError {
+    /// Phase 11 retry classification (docs/DEPLOY.md §"Horizontal scaling"):
+    ///
+    /// - TRANSIENT — infrastructure blips (docker daemon unreachable/flaky,
+    ///   database hiccups, host IO/resource exhaustion): requeue with
+    ///   attempt+1 until `JUDGE_MAX_ATTEMPTS`, then fail with a reason naming
+    ///   the attempts.
+    /// - PERMANENT — the job's own problem (submission/request not found,
+    ///   badly stored source, a program that fills the staging disk or
+    ///   exceeds output caps): retrying cannot fix it → fail immediately
+    ///   with the reason.
+    ///
+    /// `Db` errors are transient except `RowNotFound`, which the loader maps
+    /// to `SubmissionNotFound` before this point. `Staging` is permanent on
+    /// purpose: its variants describe what the PROGRAM did (watchdog kill,
+    /// oversized output), and host-side IO failures use `Resource` instead.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            JudgeError::SubmissionNotFound | JudgeError::Source(_) | JudgeError::Staging(_) => {
+                false
+            }
+            JudgeError::Sandbox(_)
+            | JudgeError::Db(_)
+            | JudgeError::Io(_)
+            | JudgeError::Resource(_) => true,
+        }
+    }
 }
 
 /// Outcome of judging one submission.
@@ -66,12 +103,14 @@ pub(crate) struct StagingGuard {
 
 impl StagingGuard {
     pub(crate) fn new(root: PathBuf, host_root: PathBuf) -> Result<Self, JudgeError> {
-        std::fs::create_dir_all(&root).map_err(|e| JudgeError::Staging(e.to_string()))?;
+        // Host-side IO — a failure here is a resource problem (transient),
+        // not something the submitted program caused.
+        std::fs::create_dir_all(&root).map_err(|e| JudgeError::Resource(e.to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777))
-                .map_err(|e| JudgeError::Staging(e.to_string()))?;
+                .map_err(|e| JudgeError::Resource(e.to_string()))?;
         }
         Ok(Self { root, host_root })
     }
@@ -116,7 +155,7 @@ pub(crate) fn create_run_staging(
         config.staging_volume.as_deref(),
         &config.docker_bin,
     )
-    .map_err(|e| JudgeError::Staging(e.to_string()))?;
+    .map_err(|e| JudgeError::Resource(e.to_string()))?;
     let (container_run, host_run) = layout.run_dir(run_dir);
     StagingGuard::new(container_run.path, host_run.path)
 }
@@ -133,23 +172,41 @@ pub(crate) struct RunCtx<'a> {
 struct Captured {
     outcome: crate::docker::SandboxOutcome,
     peak: Option<u64>,
+    /// Container lifetime (docker inspect timestamps) — the FALLBACK timing
+    /// basis (includes container init + wrapper startup).
     wall_time_ms: u64,
+    /// In-container PROGRAM time from the wrapper's `.etime` (Phase 11) —
+    /// the timing basis for TLE classification + the score curve when
+    /// present. None for killed runs (the wrapper never got to write it).
+    program_time_ms: Option<u64>,
 }
 
 /// Unique container name (the short uuid suffix prevents collisions across
 /// concurrent runs; the kind+pos suffix distinguishes compile/run/eval).
+///
+/// Phase 11 note — the name is deliberately deterministic per
+/// (submission, kind, pos) with NO attempt component: `spawn_container`
+/// `rm -f`s this name before every run, and that is exactly how a recovering
+/// worker clears a DEAD worker's orphan container (same submission ⇒ same
+/// name ⇒ the kill lands). Folding the attempt into the name would give the
+/// retry a fresh name and leave the orphan running behind. The residual
+/// collision case is the documented duplicate-processing overlap window (two
+/// live workers on the same job, same attempt — docs/DEPLOY.md §"Horizontal
+/// scaling"); it self-heals: the loser's container gets killed, its run
+/// fails, and the transient-retry path requeues it.
 pub(crate) fn container_name(name_seed: uuid::Uuid, kind: &str, pos: i32) -> String {
     format!("prepass-{}-{}-{}", &name_seed.to_string()[..8], kind, pos)
 }
 
-/// Create a writable (0777) staging dir recursively.
+/// Create a writable (0777) staging dir recursively. Host-side IO failure →
+/// `Resource` (transient): the job itself is fine.
 pub(crate) fn create_writable_dir(path: &Path) -> Result<(), JudgeError> {
-    std::fs::create_dir_all(path).map_err(|e| JudgeError::Staging(e.to_string()))?;
+    std::fs::create_dir_all(path).map_err(|e| JudgeError::Resource(e.to_string()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))
-            .map_err(|e| JudgeError::Staging(e.to_string()))?;
+            .map_err(|e| JudgeError::Resource(e.to_string()))?;
     }
     Ok(())
 }
@@ -172,7 +229,7 @@ pub(crate) fn build_hardening(
     staging: &StagingGuard,
 ) -> Result<SandboxHardening, JudgeError> {
     let seccomp_profile = seccomp::ensure_profile(staging.root(), staging.host_root())
-        .map_err(|e| JudgeError::Staging(format!("stage seccomp profile: {e}")))?;
+        .map_err(|e| JudgeError::Resource(format!("stage seccomp profile: {e}")))?;
     Ok(SandboxHardening {
         runtime: config.sandbox_runtime.clone(),
         seccomp_profile: Some(seccomp_profile),
@@ -352,7 +409,7 @@ pub(crate) async fn prepare_and_compile(
         format!("solution.{}", language.extension())
     };
     std::fs::write(staging.root().join(&source_name), source)
-        .map_err(|e| JudgeError::Staging(e.to_string()))?;
+        .map_err(|e| JudgeError::Resource(e.to_string()))?;
     create_writable_dir(&staging.root().join("compiled"))?;
 
     let prepared = PreparedSolution {
@@ -417,10 +474,26 @@ async fn record_compile_failures(
 }
 
 /// The main entry point. `submission_id` must exist (else SubmissionNotFound).
+/// Processes the submission as attempt 1 (the `--once` mode and direct
+/// callers); the queue loop uses [`process_submission_with_attempt`].
 pub async fn process_submission(
     pool: &sqlx::PgPool,
     config: &WorkerConfig,
     submission_id: uuid::Uuid,
+) -> Result<JudgeOutcome, JudgeError> {
+    process_submission_with_attempt(pool, config, submission_id, 1).await
+}
+
+/// The main entry point with the Phase 11 attempt number (1-based). The
+/// attempt only affects the staging dir name: a SIGKILLed worker skips the
+/// `StagingGuard` cleanup, so a retried/recovered job must never inherit the
+/// files a crashed attempt left behind (stale `stdout.txt` etc. would be
+/// compared against the new attempt's output).
+pub async fn process_submission_with_attempt(
+    pool: &sqlx::PgPool,
+    config: &WorkerConfig,
+    submission_id: uuid::Uuid,
+    attempt: u32,
 ) -> Result<JudgeOutcome, JudgeError> {
     let started = Instant::now();
 
@@ -439,8 +512,13 @@ pub async fn process_submission(
     let source = std::fs::read_to_string(&source_path)
         .map_err(|e| JudgeError::Source(format!("read {}: {e}", source_path.display())))?;
 
-    // Staging root (per-submission; never reused across submissions).
-    let staging = create_run_staging(config, &format!("prepass-judging-{submission_id}"))?;
+    // Staging root (per-submission AND per-attempt; never reused across
+    // submissions, and a crashed attempt's leftovers can never leak into a
+    // retry — see process_submission_with_attempt).
+    let staging = create_run_staging(
+        config,
+        &format!("prepass-judging-{submission_id}-a{attempt}"),
+    )?;
 
     // Judge run row + status.
     let run_id = db::insert_judge_run(pool, submission_id, SubmissionStatus::Compiling).await?;
@@ -560,7 +638,7 @@ pub(crate) async fn execute_subtask(
         IoMode::Stdin => {
             let input = st.input_text.clone().unwrap_or_default();
             std::fs::write(sub_dir.join("input.txt"), input)
-                .map_err(|e| JudgeError::Staging(e.to_string()))?;
+                .map_err(|e| JudgeError::Resource(e.to_string()))?;
         }
         IoMode::Files => {
             let files = st.input_files.clone().unwrap_or_default();
@@ -568,10 +646,10 @@ pub(crate) async fn execute_subtask(
                 let dest = sub_dir.join("input").join(&f.path);
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)
-                        .map_err(|e| JudgeError::Staging(e.to_string()))?;
+                        .map_err(|e| JudgeError::Resource(e.to_string()))?;
                 }
                 let bytes = base64_decode(&f.content_b64)?;
-                std::fs::write(&dest, bytes).map_err(|e| JudgeError::Staging(e.to_string()))?;
+                std::fs::write(&dest, bytes).map_err(|e| JudgeError::Resource(e.to_string()))?;
             }
             create_writable_dir(&sub_dir.join("output"))?;
         }
@@ -607,6 +685,10 @@ pub(crate) async fn execute_subtask(
             st.time_limit_ms as u64,
         )
     };
+    // Phase 11: the hard kill deadline is limit + grace — the scoring limit
+    // itself is no longer the kill bound (a program slightly past its limit
+    // may still exit on its own and be classified by its measured time).
+    params.kill_deadline_ms = (st.time_limit_ms as u64).saturating_add(config.kill_grace_ms);
     apply_hardening(&mut params, &hardening);
 
     let run_outcome = run_sandbox(&config.docker_bin, &params).await?;
@@ -615,12 +697,14 @@ pub(crate) async fn execute_subtask(
     check_disk_watchdog(&run_outcome, config, "run")?;
     let peak = read_peak_memory_bytes(&sub_dir);
     let wall_time_ms = run_outcome.wall_time_ms;
+    let program_time_ms = run_outcome.program_time_ms;
 
     // ---- classify the run ----
     let captured = Captured {
         outcome: run_outcome,
         peak,
         wall_time_ms,
+        program_time_ms,
     };
     let (verdict, time_factor, output_score, diff_summary, memory_ok) =
         classify_run(ctx, st, io, language, &captured, &sub_dir, pos).await?;
@@ -629,9 +713,17 @@ pub(crate) async fn execute_subtask(
     // 0 and time_factor 0 in classify_run, so the weighted score below is 0.
     let score_pct = scoring::subtask_score(output_score, time_factor) * 100.0;
 
+    // Reported time: the in-container PROGRAM time when the wrapper managed
+    // to write it (Phase 11 — excludes container boot overhead), falling back
+    // to the container lifetime for killed runs.
+    let reported_time_ms = captured
+        .program_time_ms
+        .unwrap_or(captured.wall_time_ms)
+        .min(i32::MAX as u64) as i32;
+
     Ok(SubtaskOutcome {
         verdict,
-        time_ms: Some(captured.wall_time_ms.min(i32::MAX as u64) as i32),
+        time_ms: Some(reported_time_ms),
         memory_kb: captured.peak.map(|b| (b / 1024) as i64),
         output_score,
         time_factor,
@@ -672,6 +764,24 @@ async fn run_subtask(
     Ok(outcome.score)
 }
 
+/// Phase 11 TLE classification tolerance (ms).
+///
+/// The in-container measurement starts at the wrapper (after container boot
+/// and shell startup) but still includes the LANGUAGE RUNTIME's own startup
+/// (e.g. the CPython interpreter) plus scheduler jitter — a program that
+/// sleeps *exactly* `time_limit_ms` therefore measures slightly beyond the
+/// limit. This tolerance absorbs that systematic overhead so "sleep exactly
+/// at the limit" is NOT classified TLE, while clearly-beyond runs (the
+/// Phase 11 tests use limit + ~1 s) still are. It is deliberately far below
+/// `JUDGE_KILL_GRACE_MS` (default 1000): a run may only exit on its own —
+/// and be classified by measurement — within the grace window; past the hard
+/// kill deadline the worker kills it and the verdict comes from the kill.
+///
+/// Author guidance (unchanged since Phase 4): set `time_target_ms` with
+/// headroom — runtime startup eats the budget, the judge just measures it
+/// honestly now.
+pub const TLE_TOLERANCE_MS: u64 = 500;
+
 /// Classify one run and compute its score components (verdict, time_factor,
 /// output_score, diff_summary, memory_ok).
 async fn classify_run(
@@ -686,6 +796,10 @@ async fn classify_run(
     let run_outcome = &captured.outcome;
     let peak = captured.peak;
     let wall_time_ms = captured.wall_time_ms;
+    // Phase 11 timing basis: the measured in-container program time when
+    // available (killed runs have none — they fall back to the container
+    // lifetime, which is only used for the kill detail message).
+    let measured_ms = captured.program_time_ms.unwrap_or(wall_time_ms);
 
     let limit_bytes = (st.memory_limit_mb as u64) * 1024 * 1024;
     let peak_over_limit = peak.map(|p| p > limit_bytes).unwrap_or(false);
@@ -708,11 +822,32 @@ async fn classify_run(
             time_factor,
             0.0,
             Some(format!(
-                "killed after {} ms (limit {} ms)",
-                wall_time_ms, st.time_limit_ms
+                "killed after {} ms — beyond the hard deadline (limit {} ms + {} ms grace)",
+                wall_time_ms, st.time_limit_ms, ctx.config.kill_grace_ms
             )),
             true,
         ));
+    }
+    // 1b. Phase 11: the program EXITED on its own, but its measured
+    // in-container time is beyond the limit (+ tolerance) → time_limit_exceeded.
+    // The host-side kill deadline is only the backstop; the measurement is
+    // the classification basis (container boot overhead no longer eats the
+    // budget, so this fires purely on the program's own runtime).
+    if let Some(program_ms) = captured.program_time_ms {
+        let threshold = (st.time_limit_ms as u64).saturating_add(TLE_TOLERANCE_MS);
+        if program_ms > threshold {
+            let time_factor = 0.0;
+            return Ok((
+                SubtaskVerdict::TimeLimitExceeded,
+                time_factor,
+                0.0,
+                Some(format!(
+                    "ran for {} ms in-container — beyond the {} ms limit (+{TLE_TOLERANCE_MS} ms tolerance), not killed",
+                    program_ms, st.time_limit_ms
+                )),
+                true,
+            ));
+        }
     }
     if peak_over {
         return Ok((
@@ -760,9 +895,10 @@ async fn classify_run(
         ));
     }
 
-    // 3. Clean run — compare outputs.
+    // 3. Clean run — compare outputs. The curve uses the measured in-container
+    // program time (Phase 11), clamped at the limit as before.
     let time_factor = scoring::time_factor(
-        wall_time_ms.min(st.time_limit_ms as u64),
+        measured_ms.min(st.time_limit_ms as u64),
         st.time_target_ms as u64,
         st.time_limit_ms as u64,
     );
@@ -884,11 +1020,11 @@ async fn run_custom_evaluator(
             let src = sub_dir.join("stdout.txt");
             if let Ok(bytes) = std::fs::read(&src) {
                 std::fs::write(submission_out.join("output.txt"), bytes)
-                    .map_err(|e| JudgeError::Staging(e.to_string()))?;
+                    .map_err(|e| JudgeError::Resource(e.to_string()))?;
             }
             if let Ok(bytes) = std::fs::read(sub_dir.join("stderr.txt")) {
                 std::fs::write(submission_out.join("stderr.txt"), bytes)
-                    .map_err(|e| JudgeError::Staging(e.to_string()))?;
+                    .map_err(|e| JudgeError::Resource(e.to_string()))?;
             }
         }
         IoMode::Files => {
@@ -897,9 +1033,9 @@ async fn run_custom_evaluator(
                 let dest = submission_out.join(&path);
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)
-                        .map_err(|e| JudgeError::Staging(e.to_string()))?;
+                        .map_err(|e| JudgeError::Resource(e.to_string()))?;
                 }
-                std::fs::write(&dest, bytes).map_err(|e| JudgeError::Staging(e.to_string()))?;
+                std::fs::write(&dest, bytes).map_err(|e| JudgeError::Resource(e.to_string()))?;
             }
         }
         IoMode::Both => return Ok((0.0, Some("io_mode 'both' not supported".to_string()))),
@@ -912,7 +1048,7 @@ async fn run_custom_evaluator(
         IoMode::Stdin => {
             let expected = st.expected_output.as_deref().unwrap_or("");
             std::fs::write(expected_dir.join("output.txt"), expected)
-                .map_err(|e| JudgeError::Staging(e.to_string()))?;
+                .map_err(|e| JudgeError::Resource(e.to_string()))?;
         }
         IoMode::Files => {
             for f in st.expected_files.as_deref().unwrap_or(&[]) {
@@ -920,9 +1056,9 @@ async fn run_custom_evaluator(
                 let dest = expected_dir.join(&f.path);
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)
-                        .map_err(|e| JudgeError::Staging(e.to_string()))?;
+                        .map_err(|e| JudgeError::Resource(e.to_string()))?;
                 }
-                std::fs::write(&dest, bytes).map_err(|e| JudgeError::Staging(e.to_string()))?;
+                std::fs::write(&dest, bytes).map_err(|e| JudgeError::Resource(e.to_string()))?;
             }
         }
         IoMode::Both => return Ok((0.0, Some("io_mode 'both' not supported".to_string()))),
@@ -934,7 +1070,7 @@ async fn run_custom_evaluator(
         .clone()
         .ok_or_else(|| JudgeError::Staging("missing evaluator_source".into()))?;
     std::fs::write(eval_dir.join("evaluator.py"), &evaluator_source)
-        .map_err(|e| JudgeError::Staging(e.to_string()))?;
+        .map_err(|e| JudgeError::Resource(e.to_string()))?;
 
     let wrapper = {
         let peak_probe = peak_probe();
@@ -1006,15 +1142,42 @@ fn launch_command(language: Language, java_class: Option<&str>) -> String {
 fn run_wrapper(io: IoMode, launch: &str, pos: i32) -> String {
     let sub = format!("/work/sub/{pos}");
     let peak_probe = peak_probe();
+    // Phase 11: timestamp around the program exec (in-container program
+    // time → `.etime`), exactly like the `.peakmem` probe. The measurement
+    // excludes container boot + shell startup, so that overhead no longer
+    // eats the scoring budget; it still includes the language runtime's own
+    // startup (see TLE_TOLERANCE_MS).
+    let up = uptime_ms_fn();
+    let timing = "if [ -n \"$_t0\" ] && [ -n \"$_t1\" ]; then echo $(( _t1 - _t0 )) > ./.etime; fi";
     match io {
         IoMode::Stdin => format!(
-            "set +e\nulimit -f 16384\ncd {sub}\n{launch} < ./input.txt > ./stdout.txt 2> ./stderr.txt\nrc=$?\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
+            "set +e\nulimit -f 16384\ncd {sub}\n{up}\n_t0=$(up_ms)\n{launch} < ./input.txt > ./stdout.txt 2> ./stderr.txt\nrc=$?\n_t1=$(up_ms)\n{timing}\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
         ),
         IoMode::Files => format!(
-            "set +e\nulimit -f 16384\ncd {sub}\n{launch} > ./stdout.txt 2> ./stderr.txt\nrc=$?\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
+            "set +e\nulimit -f 16384\ncd {sub}\n{up}\n_t0=$(up_ms)\n{launch} > ./stdout.txt 2> ./stderr.txt\nrc=$?\n_t1=$(up_ms)\n{timing}\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
         ),
         IoMode::Both => unreachable!("both mode is rejected by run_subtask"),
     }
+}
+
+/// Shell snippet defining `up_ms` — monotonic milliseconds read from
+/// `/proc/uptime` (Phase 11 in-container timing).
+///
+/// Why not `date +%s%3N`: busybox `date` (alpine images) has no `%N`
+/// support. `/proc/uptime` is present in every sandbox (procfs is mounted;
+/// readable under the seccomp profile; gVisor's synthetic procfs implements
+/// it) and carries centiseconds. The snippet is pure POSIX sh — verified on
+/// busybox ash (python/temurin images), dash and bash (gcc:14, CI runners).
+///
+/// Parsing: `12345.67 23456.78` → seconds `12345`, fraction scaled to
+/// milliseconds `670` → `12345670` ms. Leading zeros are stripped before the
+/// arithmetic (`$(( 050 ))` would be OCTAL — 40, a real trap for fractions
+/// like `.05`). A missing dot (never in practice) degrades to a zero
+/// fraction; an unreadable `/proc/uptime` makes `up_ms` fail → the wrapper
+/// writes NO `.etime` → the run falls back to container-lifetime timing
+/// (measurement-based TLE simply cannot fire for that runtime).
+fn uptime_ms_fn() -> &'static str {
+    r#"up_ms() { read _u _ < /proc/uptime 2>/dev/null || return 1; _s=${_u%%.*}; _f=${_u#*.}; [ "$_f" = "$_u" ] && _f=000; case ${#_f} in 0) _f3=000;; 1) _f3="${_f}00";; 2) _f3="${_f}0";; *) _f3=$(printf '%.3s' "$_f");; esac; case $_f3 in 0*) while [ "${_f3#0}" != "$_f3" ]; do _f3="${_f3#0}"; done; [ -n "$_f3" ] || _f3=0;; esac; echo $(( _s * 1000 + _f3 )); }"#
 }
 
 /// Shell snippet that captures peak memory into `./.peakmem`, probing the
@@ -1038,4 +1201,80 @@ fn run_wrapper(io: IoMode, launch: &str, pos: i32) -> String {
 fn peak_probe() -> String {
     "for f in /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory/memory.usage_in_bytes; do if [ -r \"$f\" ]; then cat \"$f\" > ./.peakmem 2>/dev/null && break; fi; done"
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Phase 11 retry classification — the contract the queue loop relies
+    /// on (transient → requeue until max, permanent → fail immediately).
+    #[test]
+    fn judge_error_classification_transient_vs_permanent() {
+        // Permanent: the job's own data/behavior — retrying cannot fix it.
+        assert!(!JudgeError::SubmissionNotFound.is_transient());
+        assert!(!JudgeError::Source("bad path".into()).is_transient());
+        assert!(!JudgeError::Staging("disk cap exceeded".into()).is_transient());
+
+        // Transient: infrastructure blips — a retry may succeed.
+        assert!(JudgeError::Resource("no space left on device".into()).is_transient());
+        assert!(JudgeError::Io(std::io::Error::other("boom")).is_transient());
+        assert!(JudgeError::Sandbox(crate::docker::SandboxError::Spawn(
+            "Cannot connect to the Docker daemon".into()
+        ))
+        .is_transient());
+        assert!(JudgeError::Sandbox(crate::docker::SandboxError::Wait("x".into())).is_transient());
+        assert!(JudgeError::Db(sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused"
+        )))
+        .is_transient());
+    }
+
+    /// The in-container timing wrapper must timestamp around the program
+    /// exec and write `.etime` (the same mechanism as `.peakmem`) — and the
+    /// snippet must survive busybox ash (no bashisms like `[[ ]]`).
+    #[test]
+    fn run_wrapper_measures_program_time_in_container() {
+        for io in [IoMode::Stdin, IoMode::Files] {
+            let wrapper = run_wrapper(io, "python3 /work/solution.py", 0);
+            assert!(wrapper.contains("up_ms()"), "wrapper must define up_ms");
+            assert!(
+                wrapper.contains("/proc/uptime"),
+                "timing source must be /proc/uptime"
+            );
+            assert!(
+                wrapper.contains("_t0=$(up_ms)"),
+                "t0 must bracket the launch"
+            );
+            assert!(
+                wrapper.contains("_t1=$(up_ms)"),
+                "t1 must bracket the launch"
+            );
+            assert!(
+                wrapper.contains("./.etime"),
+                "the measured time must be written to .etime"
+            );
+            assert!(!wrapper.contains("[["), "busybox ash has no [[ ]]");
+            // The launch sits BETWEEN the two timestamps.
+            let t0 = wrapper.find("_t0=$(up_ms)").unwrap();
+            let launch = wrapper.find("python3 /work/solution.py").unwrap();
+            let t1 = wrapper.find("_t1=$(up_ms)").unwrap();
+            assert!(
+                t0 < launch && launch < t1,
+                "timestamps must bracket the program"
+            );
+        }
+    }
+
+    /// The TLE tolerance is documented, small, and far below the default
+    /// kill grace (a run can only exit on its own — and be classified by
+    /// measurement — inside the grace window).
+    #[test]
+    fn tle_tolerance_is_small_and_below_the_kill_grace() {
+        // Const assertions: these pin the DOCUMENTED contract, not runtime
+        // behaviour — a change to the constant must be a deliberate edit.
+        const { assert!(TLE_TOLERANCE_MS > 0) };
+        const { assert!(TLE_TOLERANCE_MS < 1000) }; // default JUDGE_KILL_GRACE_MS
+    }
 }

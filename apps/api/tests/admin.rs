@@ -352,6 +352,13 @@ async fn stats_requires_admin_or_moderator() {
         body["queue_depth"].is_null(),
         "no queue configured in tests: {body}"
     );
+    // Phase 11: the processing-list depth follows the same best-effort
+    // contract — present in the payload, null (never a fake 0) when the
+    // queue is unreachable/unconfigured.
+    assert!(
+        body["processing_depth"].is_null(),
+        "no queue configured in tests: {body}"
+    );
 
     let (status, _) = request(
         app(&db),

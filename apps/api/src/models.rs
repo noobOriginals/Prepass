@@ -738,11 +738,14 @@ pub struct JudgeRunStats {
 
 /// Admin overview: jobs/submissions, status and throughput (Phase 7).
 /// `queue_depth` is the number of jobs waiting in the judging queue right
-/// now; `null` when the queue is unreachable (or not configured).
+/// now; `processing_depth` the number claimed by workers (the Phase 11
+/// processing list). Both are `null` when the queue is unreachable (or not
+/// configured) — never faked.
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminStats {
     pub users: i64,
     pub submissions: SubmissionStats,
     pub judge_runs: JudgeRunStats,
     pub queue_depth: Option<i64>,
+    pub processing_depth: Option<i64>,
 }

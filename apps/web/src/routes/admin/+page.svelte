@@ -357,6 +357,11 @@
           <p class="muted">{stats.queue_depth === null ? 'queue unreachable / unconfigured' : 'jobs waiting'}</p>
         </div>
         <div class="card">
+          <h3>Processing</h3>
+          <p class="big-number">{stats.processing_depth === null ? '—' : stats.processing_depth}</p>
+          <p class="muted">{stats.processing_depth === null ? 'queue unreachable / unconfigured' : 'jobs claimed by workers'}</p>
+        </div>
+        <div class="card">
           <h3>Judge runs</h3>
           <p class="big-number">{stats.judge_runs.total}</p>
           <p class="muted">last 24h: {stats.judge_runs.last_24h} · avg {formatDuration(stats.judge_runs.avg_duration_ms)}</p>

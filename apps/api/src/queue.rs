@@ -1,7 +1,10 @@
 //! Redis judging queue (docs/PLAN.md §4).
 //!
-//! The API pushes `{"submission_id": "<uuid>"}` onto the queue list; the
-//! worker BRPOPs from the right end, so LPUSH (head) keeps the queue FIFO.
+//! The API pushes `{"submission_id": "<uuid>"}` onto the queue list with
+//! LPUSH (head). The worker claims with `BLMOVE <queue> <queue>:processing
+//! RIGHT RIGHT` — popping the TAIL — so LPUSH (head) + claim-from-tail keeps
+//! the queue FIFO (the same contract the pre-Phase-11 BRPOP worker had; do
+//! not "optimize" the producer to RPUSH without flipping the claim side).
 //! A failed enqueue means the submission could not enter judging — the caller
 //! is expected to mark the submission failed with a reason instead of
 //! pretending it is queued.
@@ -63,4 +66,21 @@ pub async fn queue_depth(redis_url: &str, queue: &str) -> Option<i64> {
     let client = redis::Client::open(redis_url).ok()?;
     let mut conn = client.get_multiplexed_async_connection().await.ok()?;
     conn.llen::<_, i64>(queue).await.ok()
+}
+
+/// Number of jobs currently CLAIMED by workers — the processing list
+/// (`<queue>:processing`, Phase 11). Same best-effort contract as
+/// [`queue_depth`]: `None` when the queue is unreachable/unconfigured.
+///
+/// The key derivation MUST match the worker's
+/// (`apps/worker/src/queue.rs::processing_key`).
+pub async fn processing_depth(redis_url: &str, queue: &str) -> Option<i64> {
+    if redis_url.is_empty() {
+        return None;
+    }
+    let client = redis::Client::open(redis_url).ok()?;
+    let mut conn = client.get_multiplexed_async_connection().await.ok()?;
+    conn.llen::<_, i64>(format!("{queue}:processing"))
+        .await
+        .ok()
 }

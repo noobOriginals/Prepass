@@ -119,6 +119,11 @@ services:
     build:
       context: ..
       dockerfile: docker/worker.Dockerfile
+    # Phase 11: give the worker's graceful drain (GRACEFUL_DRAIN_TIMEOUT =
+    # 30 s — finish + ack in-flight jobs, then exit) room to complete before
+    # docker's default 10 s SIGKILL. A job longer than this still gets
+    # SIGKILLed mid-run — correct, just recovered at the next startup.
+    stop_grace_period: 35s
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -136,6 +141,11 @@ services:
       SANDBOX_IMAGE_JAVA: ${SANDBOX_IMAGE_JAVA:-eclipse-temurin:21-jdk-alpine@sha256:c07bb82e004a166b5d3d63b84ad70e2e822f228505e2e0c0b8dfdc2890d22f13}
       JUDGE_COMPILE_TIME_LIMIT_MS: ${JUDGE_COMPILE_TIME_LIMIT_MS:-30000}
       JUDGE_EVALUATOR_TIME_LIMIT_MS: ${JUDGE_EVALUATOR_TIME_LIMIT_MS:-10000}
+      # Phase 11: queue reliability, concurrency & timing (docs/DEPLOY.md
+      # "Horizontal scaling").
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+      JUDGE_KILL_GRACE_MS: ${JUDGE_KILL_GRACE_MS:-1000}
+      JUDGE_MAX_ATTEMPTS: ${JUDGE_MAX_ATTEMPTS:-3}
       # Phase 9: sandbox runtime + staging disk watchdog (docs/SECURITY.md).
       SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runc}
       SANDBOX_DISK_MAX_MB: ${SANDBOX_DISK_MAX_MB:-256}

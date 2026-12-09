@@ -85,8 +85,11 @@ pub async fn get_stats(
     .await
     .map_err(ApiError::internal)?;
 
-    // queue_depth is best-effort: unreachable/unconfigured queues report null.
+    // queue_depth / processing_depth are best-effort: unreachable or
+    // unconfigured queues report null (the UI renders "—", never a fake 0).
     let queue_depth = queue::queue_depth(&state.config.redis_url, &state.config.redis_queue).await;
+    let processing_depth =
+        queue::processing_depth(&state.config.redis_url, &state.config.redis_queue).await;
 
     Ok(Json(AdminStats {
         users,
@@ -107,6 +110,7 @@ pub async fn get_stats(
             avg_duration_ms: avg_duration_ms.map(|ms| ms.round() as i64),
         },
         queue_depth,
+        processing_depth,
     }))
 }
 

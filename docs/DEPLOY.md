@@ -107,7 +107,10 @@ Key decisions:
 | `HARNESS_MEMORY_MAX_MB` | Ceiling for per-subtask memory limits (default 2048). Authors cannot exceed it. |
 | `MAX_UPLOAD_BYTES` | Upload cap (default 262144). |
 | `JUDGE_COMPILE_TIME_LIMIT_MS` / `JUDGE_EVALUATOR_TIME_LIMIT_MS` | Compile + evaluator budgets. |
-| `REDIS_QUEUE` | Job queue key. Must match across api/worker (default `prepass:judge`). |
+| `WORKER_CONCURRENCY` | Concurrent jobs per worker (default 1 — sequential). Jobs are fully isolated; see §6.1. |
+| `JUDGE_KILL_GRACE_MS` | Hard-kill grace (ms) past the subtask time limit (default 1000). TLE classification uses the measured in-container program time; this is the host-side backstop. |
+| `JUDGE_MAX_ATTEMPTS` | Max processing attempts per job (default 3). Transient failures requeue (attempt+1) until exhausted, then fail with a reason naming the attempts. |
+| `REDIS_QUEUE` | Job queue key. Must match across api/worker (default `prepass:judge`). The worker's processing list derives from it (`<key>:processing`) — keep it identical across workers. |
 | `JWT_ACCESS_TTL_SECS` | Access-token lifetime (default 86400 = 24h). Sessions are revocable regardless of TTL: `users.auth_version` invalidates every outstanding token when a password changes (self-service or admin reset). Roles are re-read from the DB per request — role changes take effect immediately, without waiting for expiry. |
 | `REGISTER_THROTTLE_MAX` / `REGISTER_THROTTLE_WINDOW_SECS` | Registration throttle: max register attempts per email per window (defaults 5 / 3600). Mirrors the login throttle; invalid payloads are rejected before the throttle, so they consume no budget. |
 
@@ -189,10 +192,58 @@ file/stdout caps in the worker. Image tags are NOT used at runtime.
   healthcheck fails the worker if the heartbeat is stale (>120s).
 - **API stays up and browsable without Redis**: submissions 503 with a clear
   reason and the submission is marked `failed` with a reason (never stuck in `queued`).
-- **Worker restart**: in-flight (compiling/running) submissions are marked
-  `failed` with reason "worker restarted — …" at worker startup; queued jobs
-  are left alone and picked up by the next live worker. A job that arrives
-  while the worker is down simply waits — it is NOT lost.
+- **Worker restart (Phase 11)**: jobs are claimed with `BLMOVE` into a
+  processing list (`<REDIS_QUEUE>:processing`) and acked only when finished.
+  On startup a worker drains that list: jobs with attempts left
+  (`JUDGE_MAX_ATTEMPTS`, default 3) are requeued with `attempt+1`; exhausted
+  ones are failed (submissions) / rejected (curation requests) with a reason
+  naming the attempts. The Phase 8 in-flight reaper stays for work the queue
+  cannot account for (e.g. a Redis data loss). Queued jobs are left alone and
+  picked up by the next live worker. A job that arrives while the worker is
+  down simply waits — it is NOT lost.
+
+### 6.1 Horizontal scaling (multiple workers)
+
+Any number of workers may consume the same queue — they claim jobs with
+`BLMOVE` (atomic: a job is processed by exactly one worker under normal
+operation) and the processing-list recovery above covers crashes.
+
+- **Scale per host**: `WORKER_CONCURRENCY` (default 1) runs N jobs in
+  parallel inside one worker — jobs are fully isolated (per-submission,
+  per-attempt staging dirs). Size it against the host: each running job
+  spawns one sandbox container with its own CPU/memory limits, and compiles
+  are CPU-heavy. A reasonable start is ~1 per available core.
+- **Scale across hosts/containers**: run more `worker` services (or
+  processes) pointed at the same Redis + Postgres + staging volume. All
+  workers must share the same `REDIS_QUEUE`.
+- **Prefer graceful restarts**: `SIGTERM`/`SIGINT` stop claiming, finish and
+  ack in-flight jobs (bounded by the worker's drain timeout), then exit —
+  nothing is left to recover. Compose's default stop grace is 10 s; raise
+  `stop_grace_period` on the worker service if your typical job runs longer,
+  or accept that a longer job gets SIGKILLed and recovered at the next
+  startup (correct, but it burns an attempt).
+- **After a crash**: the next worker startup recovers the processing list —
+  orphans are requeued (attempt+1) until `JUDGE_MAX_ATTEMPTS`, then failed
+  with a reason. No manual re-enqueue is needed.
+- **The overlap window (be honest about it)**: if a NEW worker starts while
+  an OLD one is still alive (e.g. `docker compose up -d --scale worker=2`
+  without stopping the first, or a crashed-but-not-dead process), the new
+  worker's startup recovery requeues the old worker's in-flight jobs — both
+  workers then process the same submission. The outcome is a duplicate
+  `judge_runs` row (last writer wins on the cached score); it is not
+  corrupting, but it is wasted work. **Stop before you start** when scaling
+  down/up a single-worker deploy, or accept duplicate judge runs when
+  intentionally running multiple workers.
+- **Timing under runsc (gVisor)**: the gVisor sentry interposes most
+  syscalls, so in-container program times run slightly higher under `runsc`
+  than under `runc` — the same program measures a bit slower on the gVisor
+  tier. The Phase 11 in-container measurement (wrapper timestamps around the
+  program exec) removes container-boot overhead from the budget on BOTH
+  runtimes, and the kill-deadline grace (`JUDGE_KILL_GRACE_MS`) applies the
+  same to both — but authors should still set `time_target_ms` with headroom
+  when the deployment uses `runsc`. See also the TLE tolerance
+  (`TLE_TOLERANCE_MS` in `apps/worker/src/runner.rs`): a program sleeping
+  *exactly* at its limit is not TLE; clearly-beyond runs are.
 
 ## 7. Smoke test
 

@@ -326,4 +326,6 @@ export interface AdminStats {
   judge_runs: JudgeRunStats;
   /** Jobs waiting in the judging queue right now; null when unreachable/unconfigured. */
   queue_depth: number | null;
+  /** Jobs claimed by workers (the processing list); null when unreachable/unconfigured. */
+  processing_depth: number | null;
 }

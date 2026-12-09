@@ -32,6 +32,21 @@ pub enum CheckError {
     Judge(#[from] JudgeError),
 }
 
+impl CheckError {
+    /// Phase 11 retry classification — mirrors [`JudgeError::is_transient`]:
+    /// database blips and sandbox/IO failures are transient (requeue until
+    /// the attempts are exhausted, then reject the request with
+    /// "auto-check could not complete"); a missing request/statement is
+    /// permanent (retrying cannot conjure the row back).
+    pub fn is_transient(&self) -> bool {
+        match self {
+            CheckError::RequestNotFound | CheckError::StatementNotFound => false,
+            CheckError::Db(e) => !matches!(e, sqlx::Error::RowNotFound),
+            CheckError::Judge(e) => e.is_transient(),
+        }
+    }
+}
+
 // Outcome -------------------------------------------------------------------
 
 /// One subtask the solution failed.
@@ -68,10 +83,15 @@ pub struct CurationCheckOutcome {
 /// Run the curation auto-check for a pending request and persist the outcome
 /// (failure → request rejected + statement back to `rejected`; success →
 /// request stays `pending`, statement stays `pending`).
+///
+/// `attempt` is the Phase 11 processing-attempt number (1-based); it only
+/// suffixes the staging dir names, so a retried check never inherits files a
+/// crashed attempt left behind.
 pub async fn process_curation_check(
     pool: &sqlx::PgPool,
     config: &Arc<WorkerConfig>,
     request_id: Uuid,
+    attempt: u32,
 ) -> Result<CurationCheckOutcome, CheckError> {
     let request = db::load_curation_request(pool, request_id)
         .await?
@@ -81,7 +101,8 @@ pub async fn process_curation_check(
         .await?
         .ok_or(CheckError::StatementNotFound)?;
 
-    let outcome = run_reference_solutions(config, request_id, &statement, &subtasks).await?;
+    let outcome =
+        run_reference_solutions(config, request_id, attempt, &statement, &subtasks).await?;
 
     // Persist before returning — the request must reflect the outcome even
     // if the caller ignores it.
@@ -94,6 +115,7 @@ pub async fn process_curation_check(
 async fn run_reference_solutions(
     config: &Arc<WorkerConfig>,
     request_id: Uuid,
+    attempt: u32,
     statement: &CheckStatementRecord,
     subtasks: &[SubtaskRecord],
 ) -> Result<CurationCheckOutcome, CheckError> {
@@ -120,8 +142,16 @@ async fn run_reference_solutions(
     }
 
     for (i, solution) in statement.reference_solutions.iter().enumerate() {
-        let outcome =
-            run_one_solution(config, request_id, i, &solution.source, statement, subtasks).await?;
+        let outcome = run_one_solution(
+            config,
+            request_id,
+            attempt,
+            i,
+            &solution.source,
+            statement,
+            subtasks,
+        )
+        .await?;
         solutions.push(outcome);
     }
 
@@ -139,14 +169,17 @@ async fn run_reference_solutions(
 async fn run_one_solution(
     config: &Arc<WorkerConfig>,
     request_id: Uuid,
+    attempt: u32,
     index: usize,
     source: &str,
     statement: &CheckStatementRecord,
     subtasks: &[SubtaskRecord],
 ) -> Result<SolutionCheckOutcome, CheckError> {
+    // Attempt-suffixed staging dir — a retried check must never inherit
+    // files a crashed attempt left behind (Phase 11).
     let staging = create_run_staging(
         config,
-        &format!("prepass-curation-check-{request_id}-solution-{index}"),
+        &format!("prepass-curation-check-{request_id}-solution-{index}-a{attempt}"),
     )?;
 
     let (prepared, compile_failure) =

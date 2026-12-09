@@ -20,6 +20,24 @@ pub struct TestDb {
     pub pool: sqlx::PgPool,
 }
 
+/// A reachable Redis for the queue tests, or None when REDIS_URL is unset
+/// or the server cannot be reached (the tests skip with a message, like the
+/// schema tests skip without a DATABASE_URL).
+pub async fn test_redis() -> Option<redis::aio::MultiplexedConnection> {
+    dotenvy::dotenv().ok();
+    let url = std::env::var("REDIS_URL").ok()?;
+    let client = redis::Client::open(url).ok()?;
+    let mut conn = client.get_multiplexed_async_connection().await.ok()?;
+    let _: String = redis::cmd("PING").query_async(&mut conn).await.ok()?;
+    Some(conn)
+}
+
+/// A unique queue key per test run — never the shared dev queue
+/// (`prepass:judge`), which a running dev worker would eat (Phase 6 note).
+pub fn unique_queue_key(tag: &str) -> String {
+    format!("prepass:judge:test-{tag}-{}", uuid::Uuid::new_v4().simple())
+}
+
 fn with_database(url: &str, database: &str) -> String {
     let (head, query) = match url.split_once('?') {
         Some((h, q)) => (h.to_string(), Some(q.to_string())),
@@ -110,6 +128,12 @@ impl TestDb {
             .await;
         }
     }
+
+    /// Full connection URL of the throwaway database — for worker
+    /// subprocesses (the Phase 11 queue tests spawn the real binary).
+    pub fn url(&self) -> String {
+        with_database(&self.base_url, &self.database)
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -152,6 +176,54 @@ pub fn storage_tmpdir() -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).expect("create test storage dir");
     dir
+}
+
+/// A fake docker CLI that passes the worker's startup probes (`docker info`,
+/// the runtime probe) but fails EVERY `docker run` with a non-seccomp daemon
+/// error — the Phase 11 retry tests need transient sandbox failures without
+/// a real daemon (`SandboxError::Spawn` → transient → requeue until the
+/// attempts are exhausted, then fail-with-reason).
+///
+/// Written write-then-rename (the de-flake pattern from `hardening.rs`):
+/// overlayfs runners transiently return ETXTBSY for freshly written files.
+pub fn failing_docker_shim() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "prepass-test-shim-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("create shim dir");
+    let script = dir.join("docker");
+    let content = r#"#!/bin/sh
+cmd="$1"
+case "$cmd" in
+  info)
+    if [ "$2" = "--format" ]; then
+      echo '{"runc":{"path":"runc"},"io.containerd.runc.v2":{"path":"runc"}}'
+    else
+      echo "fake docker info (prepass test shim)"
+    fi
+    ;;
+  rm|kill)
+    exit 0
+    ;;
+  run)
+    echo "docker: Error response from daemon: sandbox daemon unavailable (prepass test shim)" >&2
+    exit 125
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#;
+    let tmp = dir.join(format!("docker.tmp.{}", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&tmp, content).expect("write shim");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::rename(&tmp, &script).expect("rename shim");
+    script
 }
 
 pub struct SeededStatement {

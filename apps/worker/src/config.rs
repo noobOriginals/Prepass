@@ -50,11 +50,49 @@ pub struct WorkerConfig {
     /// on exceed it kills the container and fails the run. `0` disables the
     /// watchdog (not recommended — see docs/SECURITY.md).
     pub disk_max_mb: u64,
+    /// Phase 11: bounded number of jobs processed concurrently
+    /// (`WORKER_CONCURRENCY`, default 1 — sequential, the Phase 4..10
+    /// behavior). Jobs are fully isolated (per-submission staging dirs);
+    /// horizontal scaling beyond one worker per host is documented in
+    /// docs/DEPLOY.md. Values < 1 are clamped to 1.
+    pub worker_concurrency: usize,
+    /// Phase 11: maximum processing attempts per job (`JUDGE_MAX_ATTEMPTS`,
+    /// default 3). A job whose attempt reaches this and still fails with a
+    /// TRANSIENT error is failed with a reason naming the attempts; the
+    /// startup recovery uses the same bound for processing-list entries.
+    /// Values < 1 are clamped to 1.
+    pub judge_max_attempts: u32,
+    /// Phase 11: hard-kill grace past the subtask time limit
+    /// (`JUDGE_KILL_GRACE_MS`, default 1000). The worker kills the container
+    /// at `time_limit_ms + JUDGE_KILL_GRACE_MS` — the host-side deadline is
+    /// the hard backstop, while TLE classification is based on the measured
+    /// in-container program time (see runner.rs).
+    pub kill_grace_ms: u64,
 }
 
 fn required(key: &str) -> String {
     env::var(key)
         .unwrap_or_else(|_| panic!("environment variable {key} must be set (see .env.example)"))
+}
+
+/// Parse an optional u64 env var, falling back to `default` — and warning
+/// when the var is SET but unparseable (a typo must not be silent).
+fn env_u64(key: &str, default: u64) -> u64 {
+    match env::var(key) {
+        Ok(v) => v.trim().parse().unwrap_or_else(|_| {
+            tracing::warn!(key, value = %v, default, "invalid env value — using default");
+            default
+        }),
+        Err(_) => default,
+    }
+}
+
+fn env_u32(key: &str, default: u32) -> u32 {
+    env_u64(key, default as u64) as u32
+}
+
+fn env_usize(key: &str, default: usize) -> usize {
+    env_u64(key, default as u64) as usize
 }
 
 impl WorkerConfig {
@@ -115,6 +153,10 @@ impl WorkerConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(256);
+        // Phase 11: queue retries, concurrency and the kill deadline.
+        let worker_concurrency = env_usize("WORKER_CONCURRENCY", 1).max(1);
+        let judge_max_attempts = env_u32("JUDGE_MAX_ATTEMPTS", 3).max(1);
+        let kill_grace_ms = env_u64("JUDGE_KILL_GRACE_MS", 1000);
 
         Self {
             database_url,
@@ -134,6 +176,9 @@ impl WorkerConfig {
             heartbeat_file,
             sandbox_runtime,
             disk_max_mb,
+            worker_concurrency,
+            judge_max_attempts,
+            kill_grace_ms,
         }
     }
 

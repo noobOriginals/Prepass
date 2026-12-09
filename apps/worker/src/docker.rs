@@ -89,15 +89,25 @@ pub enum SandboxError {
 /// Everything the runner produced for one container invocation.
 #[derive(Debug)]
 pub struct SandboxOutcome {
-    /// True when the worker killed the container because wall time exceeded
-    /// the time limit (verdict: time_limit_exceeded).
+    /// True when the worker killed the container because the hard kill
+    /// deadline (`time_limit_ms + JUDGE_KILL_GRACE_MS`) was reached —
+    /// verdict: time_limit_exceeded.
     pub timed_out: bool,
     /// True when the kernel OOM-killed the container.
     pub oom_killed: bool,
-    /// Honest program runtime in milliseconds: container FinishedAt minus
-    /// container StartedAt (exact timestamps from docker inspect, so the
-    /// host's docker-spawn overhead is never counted).
+    /// Container lifetime in milliseconds: FinishedAt minus StartedAt (exact
+    /// timestamps from docker inspect, so the host's docker-spawn overhead is
+    /// never counted). Still includes container init + wrapper startup — it
+    /// is the FALLBACK timing basis only.
     pub wall_time_ms: u64,
+    /// In-container PROGRAM time in milliseconds (Phase 11): the run wrapper
+    /// timestamps around the program exec (via `/proc/uptime`) and writes the
+    /// delta to `.etime` — the same mechanism as `.peakmem`. This excludes
+    /// container boot + shell startup, so the overhead never eats the scoring
+    /// budget. None when the container was killed before the wrapper could
+    /// write it (timeout/OOM/watchdog kills) or the runtime exposes no
+    /// `/proc/uptime`.
+    pub program_time_ms: Option<u64>,
     /// Program exit code as reported by docker inspect (-1 if unknown).
     pub exit_code: i32,
     /// Peak memory in bytes (from the cgroup peak file the wrapper probed,
@@ -124,8 +134,17 @@ pub struct SandboxParams<'a> {
     pub capture_dir: &'a Path,
     /// Memory limit in MB (enforced via --memory/--memory-swap).
     pub memory_limit_mb: i64,
-    /// Wall-clock budget — also the scoring window (kill at this bound).
+    /// Scoring window — the subtask's `time_limit_ms`. NOT the kill bound
+    /// anymore (Phase 11): TLE classification is based on the measured
+    /// in-container program time; this value is the scoring basis.
     pub time_limit_ms: u64,
+    /// Hard kill deadline in milliseconds (Phase 11): the worker kills the
+    /// container when this bound is reached. The runner sets it to
+    /// `time_limit_ms + JUDGE_KILL_GRACE_MS` so a program that slightly
+    /// overshoots the scoring limit can still exit on its own (and be
+    /// classified by its measured time). Defaults to `time_limit_ms` —
+    /// killing exactly at the limit, the pre-Phase-11 behavior.
+    pub kill_deadline_ms: u64,
     /// CPU limit (default 1).
     pub cpus: f32,
     /// Pids limit (default 256) — fork-bomb protection.
@@ -167,6 +186,7 @@ impl<'a> SandboxParams<'a> {
             capture_dir: staging_dir,
             memory_limit_mb,
             time_limit_ms,
+            kill_deadline_ms: time_limit_ms,
             cpus: 1.0,
             pids_limit: 256,
             read_only_rootfs: true,
@@ -190,7 +210,11 @@ pub async fn run_sandbox(
     let container_id = spawn_container(docker_bin, params).await?;
 
     // 2. Wait with a hard timeout; poll the staging dir for the disk
-    //    watchdog; kill on expiry/exceed.
+    //    watchdog; kill on expiry/exceed. The kill bound is the Phase 11
+    //    hard deadline (`time_limit_ms + grace`), never the scoring limit
+    //    itself — a program slightly past its limit may still exit on its
+    //    own and be classified by its measured in-container time.
+    let kill_deadline_ms = params.kill_deadline_ms.max(params.time_limit_ms);
     let mut timed_out = false;
     let mut disk_exceeded: Option<u64> = None;
     {
@@ -200,7 +224,7 @@ pub async fn run_sandbox(
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| SandboxError::Spawn(e.to_string()))?;
-        let deadline = Instant::now() + Duration::from_millis(params.time_limit_ms);
+        let deadline = Instant::now() + Duration::from_millis(kill_deadline_ms);
         let mut ticker = tokio::time::interval(Duration::from_millis(DISK_POLL_INTERVAL_MS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -251,12 +275,14 @@ pub async fn run_sandbox(
     };
 
     let memory_peak_bytes = read_peak_memory_bytes(params.capture_dir);
+    let program_time_ms = read_program_time_ms(params.capture_dir);
 
     Ok(SandboxOutcome {
         timed_out,
         oom_killed,
         exit_code,
         wall_time_ms,
+        program_time_ms,
         memory_peak_bytes,
         disk_exceeded,
     })
@@ -273,6 +299,18 @@ async fn spawn_container(
 ) -> Result<String, SandboxError> {
     let use_seccomp = params.seccomp_profile_host_path.is_some()
         && !SECCOMP_PROFILE_UNSUPPORTED.load(Ordering::Relaxed);
+
+    // Clear any leftover container with this name first (Phase 11): a
+    // previous attempt of the SAME job — e.g. after a crash recovery or a
+    // transient-failure retry — may have left one running or exited, and
+    // `docker run` would fail with "name already in use". Best effort: a
+    // genuine spawn failure still propagates below.
+    let _ = Command::new(docker_bin)
+        .args(["rm", "-f", params.name])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .await;
 
     let out = Command::new(docker_bin)
         .args(build_run_args(params, use_seccomp))
@@ -440,6 +478,16 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
 /// `.peakmem`; bytes, plain decimal).
 pub fn read_peak_memory_bytes(capture_dir: &Path) -> Option<u64> {
     let path = capture_dir.join(".peakmem");
+    let content = std::fs::read_to_string(path).ok()?;
+    content.trim().parse().ok()
+}
+
+/// Read the in-container program time (Phase 11) from the capture dir —
+/// written by the run wrapper as `.etime` (milliseconds, plain decimal).
+/// None when the wrapper was killed before it could write the file or the
+/// runtime exposes no usable clock (see `runner::uptime_ms_fn`).
+pub fn read_program_time_ms(capture_dir: &Path) -> Option<u64> {
+    let path = capture_dir.join(".etime");
     let content = std::fs::read_to_string(path).ok()?;
     content.trim().parse().ok()
 }

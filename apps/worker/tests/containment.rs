@@ -60,6 +60,9 @@ fn test_config(storage_dir: std::path::PathBuf) -> WorkerConfig {
         evaluator_time_limit_ms: 15_000,
         sandbox_runtime: runtime_for_tests(),
         disk_max_mb: 256,
+        worker_concurrency: 1,
+        judge_max_attempts: 3,
+        kill_grace_ms: 1000,
     }
 }
 

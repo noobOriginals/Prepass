@@ -33,8 +33,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 8 — Hardening & deploy | ✅ Done | `0ff2576` |
 | 9 — Sandbox hardening, gVisor support & containment | ✅ Done | `01ed51c` (+ CI fixes `48072ca`, `a4998ef`; CI-verified run `48192429116`) |
 | 10 — Sessions, throttles & admin security tooling | ✅ Done | `664df8c` |
+| 11 — Reliable queue, retries, worker scale & accurate timing | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 11 — reliable queue, retries, worker scale & accurate timing**
+**Next up: Phase 12 — Languages: Rust, C, Go**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -317,9 +318,18 @@ prepass-worker --once <submission_id>
 ```
 
 **Notes / gotchas**
-- **Time measurement includes container boot overhead** (~50–300 ms host-side
-  `docker run` → `docker wait`); authors should set `time_target_ms` with
-  headroom. Documented; not solved in MVP.
+- **Timing (superseded in Phase 11)**: the original host-side measurement
+  included ~50–300 ms of container boot overhead. Phase 11 measures the
+  in-container PROGRAM time instead — the run wrapper timestamps around the
+  program exec (`.etime`, via `/proc/uptime`) and both the TLE classification
+  and the score curve use it, so container-boot overhead no longer eats the
+  budget. The worker's hard kill deadline is now
+  `time_limit_ms + JUDGE_KILL_GRACE_MS` (default 1000) — a backstop, not the
+  classification basis (a program slightly past its limit can exit on its own
+  and is classified by measurement, with a 500 ms tolerance for runtime
+  startup + jitter). Authors should still set `time_target_ms` with headroom:
+  the measurement includes language-runtime startup, and runs are slightly
+  slower under gVisor/runsc — see docs/DEPLOY.md §6.1.
 - **`io_mode = both` is authoring-accepted but rejected by the judge**
   (fails that subtask with verdict `runtime_error`, scored 0; other subtasks
   still judge normally). The semantics (mixed text+file I/O in one run) are
@@ -740,3 +750,36 @@ cargo test -p prepass-api --test sessions --test csp --test rate_limits --test p
 - **Audit-events endpoint is admin-only** (moderators 403), even though rate-limit *reads* stay moderator-visible.
 - `.env.example` still carries the vestigial `SUBMISSION_RATE_LIMIT_PER_HOUR` (unused since Phase 5 moved to DB-backed limits) — left untouched, out of scope.
 - `sha2`/`rand` became direct API deps (both already in the graph via sqlx — no lockfile version changes).
+
+### Phase 11 — Reliable queue, retries, worker scale & accurate timing — ✅ Done
+
+**Scope**: no lost jobs, fair timing, tunable throughput — processing-list queue with startup recovery, transient/permanent JudgeError classification + retries, `WORKER_CONCURRENCY` with graceful drain, in-container timing + kill deadline, processing depth in admin stats, horizontal-scaling + runsc timing docs.
+
+**Done**
+- **Processing-list queue** — claim via `BLMOVE prepass:judge prepass:judge:processing RIGHT RIGHT` (redis 0.32 supports it natively; Redis ≥6.2), ack via byte-exact `LREM … 1 <popped payload>`. The claim pops the TAIL, matching the API's LPUSH-to-the-head producer — the queue stays FIFO, exactly like the pre-Phase-11 BRPOP behavior (the first implementation claimed from the head, inverting the queue to LIFO — caught in review by `reviewer_queue_claims_jobs_in_arrival_order`, fixed before commit). Payloads carry `attempt` (missing = 1 — backward compatible with the API's enqueue; canonical byte-stable requeue serialization, unit-tested). Startup recovery drains the processing list: `attempt < JUDGE_MAX_ATTEMPTS` (default 3, `JUDGE_MAX_ATTEMPTS`) → requeue attempt+1 (+ submission back to `queued`, stale judge run ended); exhausted → fail/reject naming the attempts. **Reaper reconciliation**: recovery runs before the Phase 8 reaper, and BOTH requeue paths (startup recovery and the in-loop transient-failure requeue — the latter initially skipped the DB reset; caught in review by `reviewer_transient_retry_leaves_no_stale_judge_runs`, fixed before commit) reset the submission to `queued` + end the failed attempt's judge run, so the reaper only ever sees queue-unaccounted work (Redis loss, pre-Phase-11 BRPOP orphans); its behavior/signature is unchanged.
+- **JudgeError classification** — `is_transient()`: Sandbox/Db/Io/Resource (new variant for host-side staging IO) transient; SubmissionNotFound/Source/Staging (program-caused: watchdog, output caps) permanent. Transient → requeue until exhausted, then fail-with-reason naming the attempts; permanent → fail immediately. Curation exhausted → request rejected + note "auto-check could not complete: …" + statement flip (Phase 6 parity). `CheckError::is_transient` mirrors it.
+- **WORKER_CONCURRENCY** (default 1) — semaphore-bounded pool; per-submission **and per-attempt** staging dirs; `rm -f` before every `docker run` (retry-after-crash collision fix); SIGTERM/SIGINT graceful drain (stop claiming ≤1 s later, hand back a just-claimed job, bounded 30 s drain, then force-exit — leftovers stay in the processing list for next-startup recovery); heartbeat moved to a background task (fixes staleness while the loop blocks on permits); `--once` unchanged. The production compose worker got `stop_grace_period: 35s` so docker's SIGKILL matches the drain bound.
+- **Accurate timing** — run wrapper timestamps around the program exec via `/proc/uptime` (POSIX sh; verified on busybox/dash/bash + all three images; octal-leading-zero trap handled) → `.etime`; hard kill at `time_limit_ms + JUDGE_KILL_GRACE_MS` (default 1000); TLE when killed past the deadline OR measured in-container time > limit + 500 ms tolerance (constant `TLE_TOLERANCE_MS`, documented — absorbs runtime startup + jitter; "sleep exactly at limit" is NOT TLE); score curve + reported `time_ms` use the measured program time (container-lifetime fallback for killed runs). Compile/evaluator budgets keep kill-at-limit (grace applies to the judged program only).
+- **Admin** — `GET /api/admin/stats` + `processing_depth` (`LLEN <queue>:processing`, null when unreachable — same best-effort pattern as `queue_depth`); admin UI "Processing" card.
+- **Docs/env** — DEPLOY.md §6.1 horizontal scaling (shared queue, concurrency sizing, graceful restarts, crash recovery, the honest double-processing overlap window + stop-before-start, runsc timing note) + config table; `WORKER_CONCURRENCY`/`JUDGE_KILL_GRACE_MS`/`JUDGE_MAX_ATTEMPTS` wired into worker config, both `.env.example`s, compose passthroughs.
+- **Tests** — worker suite 77 (was 60): +6 unit (classifier ×2, payload byte-stability, wrapper timing, TLE tolerance), +8 queue_recovery (killed-worker recovery with the real binary + SIGKILL — reviewer-hardened; retries fail-with-reason via fake docker shim; concurrency=3 without cross-talk + wall-time parallelism proof; curation exhausted; reviewer: recovery reconcile vs the reaper, curation-entry recovery untouched, retry-leaves-no-stale-runs, FIFO claim order), +3 timing (exactly-at-limit not TLE; beyond-limit-exiting-own TLE 0; far-beyond killed-at-deadline TLE 0). Docker-gated ones run under `make test-judging`; the shim-based ones also run in `make test`. API suite 139 + the `processing_depth` stats extension; hardening suite untouched + green.
+
+**Key files**: `apps/worker/src/{queue,runner,docker,config,models,check}.rs`, `apps/worker/tests/{queue_recovery,timing,common/mod}.rs`, `apps/api/src/{queue,models}.rs` + `handlers/admin.rs`, `apps/web/src/{lib/types.ts,routes/admin/+page.svelte}`, `deploy/{docker-compose.yml,.env.example}`, `.env.example`, `docs/DEPLOY.md`
+
+**Verify by**:
+```sh
+make lint && make test && make test-judging   # 216 cargo assertions; worker 77 incl. the new suites
+make web-check
+# timing/queue proof runs (execute, not skip): PREPASS_RUN_DOCKER_TESTS=1 cargo test -p prepass-worker --test timing --test queue_recovery -- --nocapture
+```
+
+**Notes / gotchas**
+- **BLMOVE returns the element only** (unlike BRPOPLPUSH's `(key, value)` pair) — a wrong return-type annotation fails silently into the redis-error retry loop (caught by the curation-exhausted test). **BLMOVE direction matters**: the API LPUSHes to the head, so the claim must pop the TAIL (`RIGHT`) — claiming the head inverts the queue to LIFO and starves the oldest submissions (reviewer-pinned; fixed before commit). Do not "optimize" the producer to RPUSH without flipping the claim side (documented in `apps/api/src/queue.rs`).
+- **Both requeue paths reset the DB** (submission → `queued`, stale judge run → `failed`): the in-loop transient-failure requeue initially didn't, leaving phantom compiling/running judge runs after a successful retry and a stale `failure_reason` over a later score if the worker died between requeue and retry (reviewer-pinned; fixed before commit).
+- **A just-claimed job during shutdown is handed back** (LPUSH-first ordering everywhere: duplicate-on-crash beats loss); a SIGKILL between the DB commit and the LREM ack leaves the entry in the processing list — correct, the next startup recovers it (burns an attempt).
+- **Retry-after-crash reuses the container name** (deterministic per submission — deliberate: `spawn_container`'s `rm -f <name>` is exactly how a recovering worker clears a dead worker's orphan container; folding the attempt into the name would break that cleanup — see the comment at `runner::container_name`). The residual collision case is the documented duplicate-processing overlap window; it self-heals via the transient-retry path.
+- **Double-processing window** (new worker starts while an old one lives): recovery requeues the old worker's in-flight jobs → duplicate `judge_runs`, last writer wins — documented in DEPLOY.md §6.1; prefer graceful restarts / stop-before-start.
+- **Pre-Phase-11 workers discard `attempt`-carrying payloads** (deny_unknown_fields) — same "don't mix worker revisions across a deploy" caveat as Phase 6.
+- **Timing tolerance is a constant** (500 ms), not env-configurable; the acceptance "exactly at limit" case uses C++ so it's robust under both runc and runsc CI (python startup under gVisor could approach the tolerance — if the runsc CI job ever flags case 1, raise the constant rather than weaken the test).
+- `JUDGE_KILL_GRACE_MS` applies to the judged program's run containers only; compile/evaluator budgets keep killing at their limits.
+- CARGO_HOME quirk applies to `make test-judging` on locked-down sessions (documented since Phase 9): `CARGO_HOME=$PWD/.cargo-home make test-judging`.

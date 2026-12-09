@@ -116,14 +116,108 @@ pub struct FileEntry {
     pub content_b64: String,
 }
 
-/// Job payload passed on the Redis queue. Exactly one of the two fields is
-/// set — a submission job is a user upload to judge; a curation-check job is
-/// the curation auto-check for a pending request (Phase 6).
+/// Job payload passed on the Redis queue. Exactly one of the two id fields
+/// is set — a submission job is a user upload to judge; a curation-check job
+/// is the curation auto-check for a pending request (Phase 6).
+///
+/// `attempt` (Phase 11) is the 1-based processing-attempt counter carried by
+/// requeued jobs; a MISSING value means 1 — backward compatible with
+/// pre-Phase-11 producers (the API enqueues without it). Serialization is
+/// byte-stable by construction: serde_json emits struct fields in declaration
+/// order and `None` fields are skipped, so the worker can requeue a canonical
+/// payload and ack with the exact bytes it popped (LREM is byte-exact).
+///
+/// NOTE: a pre-Phase-11 worker would reject the `attempt` field
+/// (deny_unknown_fields) and discard the job — do not mix worker revisions
+/// across a deploy (same caveat as the Phase 6 payload extension).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub submission_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub curation_request_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+}
+
+impl JobPayload {
+    /// A submission job at the given attempt (1-based).
+    pub fn submission(submission_id: Uuid, attempt: u32) -> Self {
+        Self {
+            submission_id: Some(submission_id),
+            curation_request_id: None,
+            attempt: Some(attempt.max(1)),
+        }
+    }
+
+    /// A curation auto-check job at the given attempt (1-based).
+    pub fn curation(request_id: Uuid, attempt: u32) -> Self {
+        Self {
+            submission_id: None,
+            curation_request_id: Some(request_id),
+            attempt: Some(attempt.max(1)),
+        }
+    }
+
+    /// The attempt this payload represents (missing ⇒ 1, the backward-
+    /// compatible default for producers that predate the processing list).
+    pub fn attempt_no(&self) -> u32 {
+        self.attempt.unwrap_or(1).max(1)
+    }
+
+    /// Canonical, byte-stable serialization (see the struct docs). Used for
+    /// requeues so every requeued copy of a job looks identical.
+    pub fn to_payload_string(&self) -> String {
+        serde_json::to_string(self).expect("JobPayload always serializes")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_attempt_defaults_to_one_when_missing() {
+        // The shape the API enqueues today (no attempt field) — backward
+        // compatible: a missing claim means attempt 1.
+        let id = Uuid::from_u128(7);
+        let raw = format!(r#"{{"submission_id":"{id}"}}"#);
+        let job: JobPayload = serde_json::from_str(&raw).expect("legacy payload must parse");
+        assert_eq!(job.attempt_no(), 1);
+        assert_eq!(job.submission_id, Some(id));
+    }
+
+    #[test]
+    fn payload_serialization_is_byte_stable_and_round_trips() {
+        let id = Uuid::from_u128(42);
+        // Fixed field order (declaration order) + attempt present.
+        let raw = JobPayload::submission(id, 2).to_payload_string();
+        assert_eq!(raw, format!(r#"{{"submission_id":"{id}","attempt":2}}"#));
+        let back: JobPayload = serde_json::from_str(&raw).expect("round-trip");
+        assert_eq!(back.submission_id, Some(id));
+        assert_eq!(back.attempt_no(), 2);
+        // The curation shape serializes the same way.
+        let raw = JobPayload::curation(id, 1).to_payload_string();
+        assert_eq!(
+            raw,
+            format!(r#"{{"curation_request_id":"{id}","attempt":1}}"#)
+        );
+    }
+
+    #[test]
+    fn payload_rejects_unknown_fields_and_both_ids_missing_is_allowed() {
+        // deny_unknown_fields stays on (a typo'd payload must not silently
+        // process the wrong job)...
+        assert!(serde_json::from_str::<JobPayload>(
+            r#"{"submission_id":"00000000-0000-0000-0000-000000000000","attemptx":1}"#
+        )
+        .is_err());
+        // ...but a payload with NEITHER id parses (the queue discards it —
+        // it is not a serialization error).
+        let job: JobPayload = serde_json::from_str(r#"{"attempt":1}"#).expect("parses");
+        assert!(job.submission_id.is_none() && job.curation_request_id.is_none());
+    }
 }
 
 /// Verdicts reported per subtask (docs/PLAN.md §5).
