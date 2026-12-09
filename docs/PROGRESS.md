@@ -52,7 +52,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 17 — Statement integrity & edit policy | ✅ Done | `38f4cec` |
 | 18 — Moderation & statement lifecycle | ✅ Done | `e51b6eb` |
 | 19 — Revision history & diffs | ✅ Done | `f1abe5e` |
-| 20 — Statement validation, quality lint & reference solutions | ✅ Done | _(this commit)_ |
+| 20 — Statement validation, quality lint & reference solutions | ✅ Done | `729c685` |
 
 **Next up: Phase 21 — File-mode authoring & display**
 
