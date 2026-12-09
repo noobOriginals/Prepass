@@ -32,7 +32,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 7 — Admin & rate limits | ✅ Done | `aeffb04` |
 | 8 — Hardening & deploy | ✅ Done | `0ff2576` |
 | 9 — Sandbox hardening, gVisor support & containment | ✅ Done | `01ed51c` (+ CI fixes `48072ca`, `a4998ef`; CI-verified run `48192429116`) |
-| 10 — Sessions, throttles & admin security tooling | ✅ Done | _(this commit)_ |
+| 10 — Sessions, throttles & admin security tooling | ✅ Done | `664df8c` |
 
 **Next up: Phase 11 — reliable queue, retries, worker scale & accurate timing**
 
