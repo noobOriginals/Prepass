@@ -1,4 +1,4 @@
-.PHONY: help up down logs dev dev-web build test test-judging check lint web-check fmt clippy hooks progress clean db-migrate db-seed deploy-up deploy-down deploy-migrate deploy-logs deploy-seed smoke audit
+.PHONY: help up down logs dev dev-web build test test-judging check lint web-check web-test fmt clippy hooks progress clean db-migrate db-seed deploy-up deploy-down deploy-migrate deploy-logs deploy-seed smoke audit
 
 # --- configuration -----------------------------------------------------------
 
@@ -97,12 +97,15 @@ clippy: ## Lint the workspace (no warnings allowed)
 
 lint: fmt clippy ## Fast static gates: fmt + clippy
 
-check: lint test ## Run quality gates: fmt + clippy + tests + frontend check
+check: lint test web-test ## Run quality gates: fmt + clippy + tests + frontend check + frontend tests
 	pnpm --dir apps/web check
 
 web-check: ## Type-check and build the frontend (pnpm check + build)
 	pnpm --dir apps/web check
 	pnpm --dir apps/web build
+
+web-test: ## Run the frontend unit tests (vitest — sanitization, theme, UI infra)
+	pnpm --dir apps/web test
 
 build: ## Build Rust workspace + frontend
 	cargo build --workspace

@@ -67,7 +67,7 @@
     </div>
   {/if}
 
-  <div class="tabs" style="border-bottom: 1px solid var(--border);">
+  <div class="tabs" style="border-bottom: 1px solid var(--color-border);">
     <button type="button" class:active={mode === 'login'} onclick={() => (mode = 'login')}>Sign in</button>
     <button type="button" class:active={mode === 'register'} onclick={() => (mode = 'register')}>Register</button>
   </div>

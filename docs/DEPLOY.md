@@ -121,12 +121,13 @@ Every response (API, SPA, assets) carries conservative security headers:
 and a `Content-Security-Policy`.
 
 The CSP's `script-src` is **hash-based** when the API serves a built SPA: at
-startup, every inline `<script>` in `STATIC_DIR/index.html` (the SvelteKit
-boot script) is hashed and served as `script-src 'self' 'sha256-…' …` —
-`'unsafe-inline'` is dropped. Hashes cover the entity-decoded script text
-(what browsers actually parse); the decoder handles the five common named
-entities plus numeric references — all the machine-generated boot script can
-contain. Rebuild the frontend and restart the API after any change to the
+startup, every inline `<script>` in `STATIC_DIR/index.html` (the theme
+bootstrap + the SvelteKit boot script — two scripts as of Phase 13) is hashed
+and served as `script-src 'self' 'sha256-…' …` — `'unsafe-inline'` is dropped.
+Hashes cover the entity-decoded script text (what browsers actually parse);
+the decoder handles the five common named entities plus numeric references —
+everything the current inline scripts contain (the boot script is
+machine-generated; the theme bootstrap is hand-written but entity-free). Rebuild the frontend and restart the API after any change to the
 built app; the hashes are recomputed at startup.
 
 Fallback (deliberate, logged as a warning): when `STATIC_DIR` is unset,

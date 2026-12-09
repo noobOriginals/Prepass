@@ -3,6 +3,7 @@
   import { page } from '$app/state';
   import { api, ApiError, getToken } from '#lib/api';
   import { me } from '#lib/auth';
+  import Markdown from '#lib/components/Markdown.svelte';
   import type { AuthUser, Page, ReferenceSolutionResponse, StatementDetail, SubmissionSummary } from '#lib/types';
 
   let slug = $derived(page.params.slug as string);
@@ -118,7 +119,7 @@
 
   <div class="card">
     <h2>Statement</h2>
-    <div class="pre">{stmt.statement_md}</div>
+    <Markdown source={stmt.statement_md} />
   </div>
 
   <div class="card">
@@ -145,7 +146,7 @@
       </div>
       <div>
         <div class="example-input-label">Requirements (acceptance)</div>
-        <ul style="padding-left: 18px; margin: 0; font-size: 0.9rem; color: var(--muted);">
+        <ul style="padding-left: 18px; margin: 0; font-size: 0.9rem; color: var(--color-text-muted);">
           <li>All hidden subtasks must pass for a 100% score</li>
           <li>The example is a preview — it is excluded from the aggregate score</li>
         </ul>
@@ -186,7 +187,7 @@
         {referenceLoading ? 'Loading…' : 'Show reference solution'}
       </button>
     {:else}
-      <div class="notice" style="border-color: #f0d9a8; background: #fdf6e3; color: #7a5418;">
+      <div class="notice spoiler">
         <strong>Spoiler warning.</strong> This is the reference solution — it reveals the expected approach.
       </div>
       {#if referenceSolution && referenceSolution.reference_solutions.length > 0}

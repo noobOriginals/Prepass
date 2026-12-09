@@ -32,7 +32,7 @@ jobs:
         run: make test
 
   web:
-    # Type-check + build the frontend.
+    # Type-check + build + unit-test the frontend.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,6 +47,8 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Type-check + build
         run: make web-check
+      - name: Frontend tests
+        run: make web-test
 
   judging:
     # Judging-engine tests (Docker sandbox) — the Makefile starts Postgres and

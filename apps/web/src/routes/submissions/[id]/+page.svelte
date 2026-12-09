@@ -141,7 +141,7 @@
       {#if submission.aggregate_pct !== null}
         <div class="score-big">{submission.aggregate_pct.toFixed(1)}<span style="font-size: 1.2rem;">%</span></div>
       {:else}
-        <div class="score-big" style="color: var(--muted);">—</div>
+        <div class="score-big" style="color: var(--color-text-muted);">—</div>
       {/if}
       <div class="muted" style="font-size: 0.8rem; margin-top: 4px;">
         {#if submission.status === 'queued' || submission.status === 'compiling' || submission.status === 'running'}
@@ -211,7 +211,7 @@
     <div class="pre">{submission.example.input_text ?? '(file-based input)'}</div>
     <div class="example-input-label">Expected output</div>
     <div class="pre">{submission.example.expected_output ?? '(file-based output)'}</div>
-    <ul style="padding-left: 18px; margin: 10px 0 0; font-size: 0.85rem; color: var(--muted);">
+    <ul style="padding-left: 18px; margin: 10px 0 0; font-size: 0.85rem; color: var(--color-text-muted);">
       <li>Time target: {submission.example.time_target_ms} ms · Time limit: {submission.example.time_limit_ms} ms · Memory: {submission.example.memory_limit_mb} MB</li>
     </ul>
   </div>
@@ -229,7 +229,7 @@
         {referenceLoading ? 'Loading…' : 'Show reference solution'}
       </button>
     {:else}
-      <div class="notice" style="border-color: #f0d9a8; background: #fdf6e3; color: #7a5418;">
+      <div class="notice spoiler">
         <strong>Spoiler warning.</strong> This is the reference solution — it reveals the expected approach. Read it only if you're stuck or grading your own work.
       </div>
       {#if referenceSolution && referenceSolution.reference_solutions.length > 0}

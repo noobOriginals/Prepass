@@ -45,8 +45,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 10 — Sessions, throttles & admin security tooling | ✅ Done | `664df8c` |
 | 11 — Reliable queue, retries, worker scale & accurate timing | ✅ Done | `49a8010` |
 | 12 — Languages: Rust, C, Go | ✅ Done | `8fe9873` |
+| 13 — Design system, dark mode & rich-text foundations | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 13 — Design system, dark mode & rich-text foundations**
+**Next up: Phase 14 — Route migration & SPA polish**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -908,3 +909,120 @@ PREPASS_RUN_DOCKER_TESTS=1 cargo test -p prepass-worker --test sandbox -- rust_ 
   permission (System Settings → Privacy & Security → Files and Folders) or a
   Mac restart. Leftover `Created`-state containers from a wedged daemon
   clear on the restart.
+
+### Phase 13 — Design system, dark mode & rich-text foundations — ✅ Done
+
+**Scope**: consistent UI foundation for all upcoming features — design tokens +
+dark mode in `app.css`, a 13-component UI kit, marked+DOMPurify markdown
+infrastructure rendered on the statement page, and a vitest gate.
+
+**Done**
+- **Design tokens** (`src/app.css`) — `:root` shared scales (type `--text-2xs…3xl`,
+  spacing `--space-1…16`, radii, shadows, transitions, focus-ring, fonts,
+  layout/z) + light and `[data-theme='dark']` palette blocks with full semantic
+  quads (accent, danger, success, warning, info as fg/bg/border/text; plus
+  spoiler, subtle-bg, surface-sunken, backdrop, focus, code surfaces). Every
+  legacy class refactored onto tokens (scripted scan: zero hardcoded colors
+  outside the token blocks) and the five routes with inline
+  `var(--muted/--border/--accent/--radius)` refs were updated (incl. two
+  hardcoded spoiler-color notices → `.notice.spoiler`) — existing pages are
+  dark-mode correct with NO route migration (Phase 14).
+  `prefers-reduced-motion` kills animation/transition globally; global
+  `:focus-visible` token ring. Review fix: light `--color-text-muted` darkened
+  (`#6b736e` → `#646c67`) so muted text passes WCAG AA on bg AND subtle-bg
+  (4.96:1 / 4.58:1 via `apps/web/contrast-check.py`; dark untouched, passing).
+- **Dark mode** — no-flash inline script in `app.html` `<head>` BEFORE all
+  stylesheets (localStorage `prepass-theme` → prefers-color-scheme → light;
+  plain inline JS, CSP-hashed by the API like the boot script). Runtime owner
+  `#lib/theme.ts` (store + `toggle`/`set`; persists explicit choices; follows
+  OS changes while none stored); nav sun/moon `ThemeToggle` (aria-label names
+  the target theme). Verified live: built index.html carries the theme script
+  before the stylesheet link, and the served CSP has a sha256 for EVERY inline
+  script (theme + SvelteKit boot — hashes match independent recomputation), no
+  `'unsafe-inline'` in script-src. DEPLOY.md §headers updated (two hashed
+  scripts as of Phase 13).
+- **UI kit** (`src/lib/components/ui/`, 13) — Button, Input, Textarea, Select,
+  Card, Badge, Tabs, Table (generic `generics="T"`), Modal, Alert, EmptyState,
+  Skeleton, Pagination + `cn`/`uniqueId`/`types`/barrel. Svelte 5 idioms:
+  `children` snippets, `$bindable` values, rest-props pass-through, scoped
+  token-driven styles (`pp-` prefix). Tabs: roving tabindex + Arrow/Home/End
+  auto-activation, disabled skipping; mount-time default selection sets `value`
+  directly (no `onchange` — review fix, avoids consumer double-fetch). Modal:
+  Escape + backdrop close, document-level keydown, Tab-trap, focus-in/out
+  (Phase 10 admin-modal pattern continued); review fix: `onclose` now fires on
+  EVERY true→false transition of `open`, including caller-driven external
+  closes (pinned by `Modal.mount.test.ts`). Not yet imported by routes —
+  Phase 14 migrates onto them.
+- **Markdown** — `#lib/markdown.ts` (marked GFM → DOMPurify: FORBID_TAGS
+  script/style/iframe/object/embed/form/controls/meta/link/base; hooks strip
+  ALL `on*` attrs and `javascript:`/`vbscript:`/`data:` URIs on URL-bearing
+  attrs; links get `rel="noopener noreferrer"`, external ones `target="_blank"`;
+  safety contract documented; no eval/Function — CSP-safe). `Markdown.svelte`
+  renders it via {@html}; `.markdown` typography in app.css (global — {@html}
+  carries no scope classes). `/statements/[slug]` renders markdown instead of
+  raw pre-wrapped text.
+- **vitest gate** — `make web-test` (vitest 5 + jsdom), wired into `make check`,
+  `.githooks/pre-push`, CI `web` job. **60 tests**: 10 sanitization + 10 theme
+  (original) + **34 adversarial sanitizer vectors (reviewer)** + 3 Modal mount
+  (jsdom `mount()`, needs the svelte plugin + browser resolve condition in
+  vitest.config.ts) + 3 theme-script sync (app.html inline script ↔ theme.ts:
+  same storage key, same stored→OS→light order, script before
+  `%sveltekit.head%`). jsdom, NOT happy-dom: happy-dom's DOMParser is
+  incompatible with DOMPurify (tags get unwrapped, scripts survive — caught by
+  the tests). Reviewer's `apps/web/contrast-check.py` (WCAG token-pair ratios,
+  both themes) kept for Phase 14's a11y pass.
+- **Deps** (audited via `make audit`, clean): marked 18.4.0, dompurify 3.5.1,
+  vitest 5.1.2, jsdom 31.0.1.
+
+**Key files**: `apps/web/src/app.css`, `apps/web/src/app.html`,
+`apps/web/src/lib/{theme,markdown}.ts` (+ `theme-script.test.ts`,
+`markdown.test.ts`, `markdown.adversarial.test.ts`),
+`apps/web/src/lib/components/{ThemeToggle,Markdown}.svelte`,
+`apps/web/src/lib/components/ui/*` (incl. `Modal.mount.test.ts` +
+`Modal.test-fixture.svelte`), `apps/web/src/routes/+layout.svelte`,
+`apps/web/src/routes/statements/[slug]/+page.svelte`,
+`apps/web/vitest.config.ts`, `apps/web/contrast-check.py`,
+`apps/web/package.json`, `Makefile`, `.githooks/pre-push`,
+`.github/workflows/ci.yml`, `README.md`, `AGENTS.md` §4/§5, `docs/DEPLOY.md`
+
+**Verify by**:
+```sh
+make web-check && make web-test    # svelte-check 0/0 + build; 60 vitest tests
+make check                         # full gate incl. web-test
+python3 apps/web/contrast-check.py # WCAG token ratios, both themes (Phase 14 re-run)
+# CSP/no-flash live check: make web-check →
+#   set -a; . ./.env; set +a
+#   STATIC_DIR=$PWD/apps/web/build API_PORT=18099 cargo run -q -p prepass-api
+#   curl -sI http://127.0.0.1:18099/ | grep -i content-security-policy
+#   (script-src: two 'sha256-…' — theme + boot — and NO 'unsafe-inline';
+#    served HTML: theme script appears before the stylesheet link)
+```
+
+**Notes / gotchas**
+- **The inline theme script and `#lib/theme.ts` deliberately duplicate the
+  resolution logic** (stored → OS → light): the inline script cannot import
+  modules pre-boot and must stay tiny/plain for CSP hashing. Changing one
+  requires changing the other — `theme-script.test.ts` now pins the sync
+  (key + order + head placement); `theme.test.ts` pins the runtime behaviour.
+- **DOMPurify blocks ALL `data:` URIs** (including `data:image`) — statements
+  don't embed images; strictness chosen deliberately. Relax only with review.
+- **The UI kit is not yet in the build bundle** — no route imports it until
+  Phase 14 (tree-shaken); svelte-check covers it now, Phase 15 E2E exercises it.
+- **Legacy `.btn`/`.badge`/`.card`/… classes stay in app.css** (token-driven,
+  dark-mode safe) alongside the kit until Phase 14 migrates routes — the dual
+  system is intentional and temporary.
+- **Modal assumes one modal at a time** (nested modals would both trap Tab).
+- **Deferred to Phase 14 (review findings, not done here)**: curation review
+  page (`routes/curation/[id]/+page.svelte`) still renders raw `statement_md`
+  — switch to `<Markdown>` during route migration; form-control borders →
+  `--color-border-strong` in the a11y pass; undefined `.cards` wrapper class
+  cleanup (curation/author/statements browse pages).
+- **`contrast-check.py` still flags `--color-border` on `--color-surface`**
+  (~1.3:1 vs the tool's 3:1 UI threshold) — decorative card/input borders,
+  not required component boundaries (WCAG 1.4.11 scope); kept as-is, revisit
+  in the Phase 14 a11y pass.
+- **Rust gates in this workspace need `CARGO_HOME=$PWD/.cargo-home`** (global
+  `~/.cargo` lacks lockfile-pinned serde_core 1.0.230; sandbox blocks
+  `~/.cargo` writes). Pre-existing environment quirk, not Phase 13.
+- `make audit`'s cargo side reports the pre-existing allowed chrono-unmaintained
+  warning (RUSTSEC-2026-0543) — unchanged by this phase.

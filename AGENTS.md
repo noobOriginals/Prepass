@@ -143,7 +143,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: additive migration extending the `language` enum (`rust`, `c`, `go`); data-driven language registry in the worker (image, extension, compile cmd, run cmd, binary name); pipelines + digest-pinned images (Rust `rustc -O` on `rust:1-alpine`; C `gcc -O2 -std=c11` reusing the pinned `gcc:14` image; Go staged minimal `go.mod` + `go build` on pinned `golang:*-alpine`); pins propagated to worker defaults, Makefile, compose, `.env.example`s, DEPLOY.md pin table; API upload extension map (`.rs`, `.c`, `.go`) + validation + DTOs; frontend language select + submit extension check; curation auto-check parity; per-language judging tests (trivial → 100%, compile failure → `compile_error`).
   - Acceptance: all three languages score 100% in `make test-judging`; authorable + submittable end-to-end; docs updated.
 
-- [ ] **Phase 13 — Design system, dark mode & rich-text foundations**
+- [x] **Phase 13 — Design system, dark mode & rich-text foundations**
   - Goal: consistent UI foundation for all upcoming features.
   - Deliverables: design tokens in `app.css` (palette, type scale, spacing, shadows, focus-visible, reduced-motion) + dark mode (`[data-theme]`, nav toggle, localStorage + `prefers-color-scheme`, no-flash inline script); UI component library in `src/lib/components/ui/` (Button, Input, Textarea, Select, Card, Badge, Tabs, Table, Modal, Alert, EmptyState, Skeleton, Pagination); markdown renderer + sanitizer as shared infrastructure (`Markdown.svelte` + `#lib/markdown.ts`; marked + DOMPurify; strips scripts/event handlers/`javascript:` URLs; links `rel="noopener noreferrer"`); statement page renders markdown; vitest gate (`make web-test`) wired into `check`/pre-push/CI with sanitization unit tests.
   - Acceptance: `make web-check` + `make web-test` green; dark mode persists without flash; sanitizer tests prove script/event/`javascript:` stripping.
@@ -265,7 +265,7 @@ The full local gate is `make check` (fmt + clippy + tests + frontend check);
   so tests that need Postgres have it, locally and in CI (CI calls `make test` too)
 - `make test-judging` — judging-engine integration tests (Docker sandbox; images pulled on demand)
 - `make check` — fmt + clippy + `make test` + frontend check (and `make web-check` for build)
-- Frontend: `make web-check` (svelte-check + build)
+- Frontend: `make web-check` (svelte-check + build); `make web-test` (vitest unit tests — markdown sanitization, theme logic)
 - DB migrations apply cleanly on a fresh database (validated by every test's throwaway DB and `make db-migrate`)
 - No secrets in the repo; `.env` is gitignored
 - No hidden submission/subtask data exposed to the frontend (grep/assert endpoints if in doubt)

@@ -4,6 +4,21 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Prepass</title>
+    <script>
+      // No-flash theme bootstrap (Phase 13). Mirrors #lib/theme.ts: stored
+      // preference → prefers-color-scheme → light. Plain inline JS on
+      // purpose — it runs before any module/stylesheet, and the API
+      // CSP-hashes every inline script (apps/api/src/csp.rs).
+      (function () {
+        var theme = null;
+        try { theme = localStorage.getItem('prepass-theme'); } catch (e) {}
+        if (theme !== 'light' && theme !== 'dark') {
+          var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          theme = dark ? 'dark' : 'light';
+        }
+        document.documentElement.setAttribute('data-theme', theme);
+      })();
+    </script>
     %sveltekit.head%
   </head>
   <body>

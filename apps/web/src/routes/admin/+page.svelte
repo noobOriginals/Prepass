@@ -588,8 +588,8 @@
           </p>
           <div style="display:flex; gap: 8px; align-items: center; margin: 12px 0;">
             <code
-              style="flex: 1; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius);
-                     font-size: 1rem; word-break: break-all; background: var(--bg-muted, #f4f4f5);"
+              style="flex: 1; padding: 10px 12px; border: 1px solid var(--color-border); border-radius: var(--radius-xl);
+                     font-size: 1rem; word-break: break-all; background: var(--color-subtle-bg); color: var(--color-text);"
             >{resetResult.temp_password}</code>
             <button class="btn secondary btn-sm" type="button" onclick={copyTempPassword}>
               {resetCopied ? 'Copied ✓' : 'Copy'}

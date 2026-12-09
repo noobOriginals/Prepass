@@ -9,3 +9,5 @@ echo "pre-push: make test"
 make test
 echo "pre-push: frontend build"
 pnpm --dir apps/web build
+echo "pre-push: frontend tests"
+make web-test

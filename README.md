@@ -18,6 +18,25 @@ performance, and memory usage.
 | Queue | Redis (list-based; `prepass:judge`) |
 | Storage | Postgres (metadata) + local disk / S3-compatible (Phase 8) |
 
+## Frontend design system
+
+The UI foundation (Phase 13) lives in the web app:
+
+- **Design tokens** — `apps/web/src/app.css`: CSS custom properties for the
+  palette (light + dark via `[data-theme]`), type/spacing scales, radii,
+  shadows, focus ring, and transitions; `prefers-reduced-motion` is honored
+  globally. Dark mode persists in `localStorage` (`prepass-theme`), follows
+  `prefers-color-scheme` by default, and is applied before first paint by a
+  CSP-hashed inline script in `src/app.html` (no flash). Runtime store:
+  `src/lib/theme.ts`; nav toggle: `src/lib/components/ThemeToggle.svelte`.
+- **Component kit** — `apps/web/src/lib/components/ui/` (Button, Input,
+  Textarea, Select, Card, Badge, Tabs, Table, Modal, Alert, EmptyState,
+  Skeleton, Pagination): token-driven, accessible, snippet-based.
+- **Markdown** — `src/lib/components/Markdown.svelte` + `src/lib/markdown.ts`
+  (marked + DOMPurify; strips scripts/event handlers/`javascript:`-style
+  URLs; hardens links). Rendered on statement pages. Unit-tested
+  (`make web-test`).
+
 ## Repository layout
 
 ```
@@ -177,7 +196,9 @@ docs/PROGRESS.md.
 
 `make help` lists all targets. `make test` runs the full suite
 (unit + schema + API + curation + judge-integration tests, Postgres via make).
-`make check` runs the full gate (fmt + clippy + `make test` + frontend check).
+`make check` runs the full gate (fmt + clippy + `make test` + frontend tests +
+frontend check). `make web-test` runs the frontend unit tests (vitest:
+markdown sanitization, theme logic).
 `make test-judging` adds the Docker-sandbox scoring + containment tests
 (images pulled on demand). `make audit` runs the dependency vulnerability
 gate (`cargo audit` + `pnpm audit`; also a CI job). `make test-schema` was

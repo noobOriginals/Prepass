@@ -4,6 +4,7 @@
   import { afterNavigate } from '$app/navigation';
   import type { AuthUser } from '#lib/types';
   import { getToken, me, signOut } from '#lib/auth';
+  import ThemeToggle from '#lib/components/ThemeToggle.svelte';
 
   let { children } = $props();
 
@@ -54,10 +55,12 @@
       {/if}
       <a class="nav-link" class:active={active('/statements/new')} href="/statements/new">New statement</a>
       <span class="spacer"></span>
+      <ThemeToggle />
       <span class="handle">{user!.handle}</span>
       <button class="btn secondary btn-sm" onclick={logout}>Sign out</button>
     {:else}
       <span class="spacer"></span>
+      <ThemeToggle />
       {#if !loading}
         <a class="btn secondary btn-sm" href="/login">Sign in</a>
         <a class="btn btn-sm" href="/login?mode=register">Create account</a>
