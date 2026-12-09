@@ -39,7 +39,7 @@ use prepass_storage::Storage;
 
 const STATEMENT_REF_SELECT: &str = "
     SELECT s.id, s.slug, s.title, s.category, s.curation_status, s.status, s.language, s.io_mode,
-           u.handle AS author_handle
+           u.handle AS author_handle, s.closed_at, s.closed_reason
     FROM statements s
     JOIN users u ON u.id = s.author_id
 ";
@@ -55,6 +55,9 @@ struct StatementMetaRow {
     language: Language,
     io_mode: IoMode,
     author_handle: String,
+    /// Phase 18 close lifecycle: non-null means the statement is closed.
+    closed_at: Option<DateTime<Utc>>,
+    closed_reason: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -108,18 +111,28 @@ const RESULT_SELECT: &str = "
 
 // ---------------------------------------------------------------- helpers
 
+/// Load a statement by slug for the submission paths. Phase 18: the
+/// published check stays a 404 (drafts/unpublished statements keep their
+/// existence hidden), but a CLOSED statement — which keeps
+/// `status = 'published'` — must be told apart so the submit path can answer
+/// a clear 409 ("statement is closed") instead of accepting the upload.
 async fn load_published_statement(
     state: &AppState,
     slug: &str,
 ) -> Result<StatementMetaRow, ApiError> {
-    sqlx::query_as::<_, StatementMetaRow>(&format!(
-        "{STATEMENT_REF_SELECT} WHERE s.slug = $1 AND s.status = 'published'"
-    ))
-    .bind(slug)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(ApiError::internal)?
-    .ok_or_else(|| ApiError::NotFound("statement not found".to_string()))
+    let row =
+        sqlx::query_as::<_, StatementMetaRow>(&format!("{STATEMENT_REF_SELECT} WHERE s.slug = $1"))
+            .bind(slug)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::NotFound("statement not found".to_string()))?;
+
+    if row.status != StatementStatus::Published {
+        return Err(ApiError::NotFound("statement not found".to_string()));
+    }
+
+    Ok(row)
 }
 
 fn statement_ref(row: &StatementMetaRow) -> SubmissionStatementRef {
@@ -132,6 +145,8 @@ fn statement_ref(row: &StatementMetaRow) -> SubmissionStatementRef {
         language: row.language,
         io_mode: row.io_mode,
         author_handle: row.author_handle.clone(),
+        closed_at: row.closed_at,
+        closed_reason: row.closed_reason.clone(),
     }
 }
 
@@ -226,6 +241,16 @@ pub async fn submit_submission(
 ) -> Result<(StatusCode, Json<SubmissionCreated>), ApiError> {
     let caller = AuthUser::from_headers(&state, &headers).await?;
     let statement = load_published_statement(&state, &slug).await?;
+
+    // Phase 18: a closed statement accepts no new submissions — a clear 409
+    // (not the 404 used for drafts: a closed statement was published, so
+    // its existence is not hidden, and the author deserves to know WHY the
+    // upload was refused). Checked before any upload parsing.
+    if statement.closed_at.is_some() {
+        return Err(ApiError::Conflict(
+            "statement is closed — it no longer accepts new submissions".to_string(),
+        ));
+    }
 
     // ---- parse + validate the multipart body ----
     let mut filename: Option<String> = None;
@@ -473,12 +498,16 @@ pub async fn get_submission_detail(
 /// a published statement. PUBLIC, but only ever returned when the user asks
 /// explicitly — the frontend shows it behind a spoiler-warning prompt and
 /// never renders it by default.
+///
+/// Phase 18: closed statements are excluded — the takedown removes the
+/// statement from the public surface (the owner still has the solutions in
+/// their author view).
 pub async fn get_reference_solution(
     State(state): State<AppState>,
     Path(slug): Path<String>,
 ) -> Result<Json<ReferenceSolutionResponse>, ApiError> {
     let row = sqlx::query_as::<_, (Value,)>(
-        "SELECT reference_solutions FROM statements WHERE slug = $1 AND status = 'published'",
+        "SELECT reference_solutions FROM statements WHERE slug = $1 AND status = 'published' AND closed_at IS NULL",
     )
     .bind(&slug)
     .fetch_optional(&state.pool)

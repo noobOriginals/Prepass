@@ -66,6 +66,19 @@ pub fn router(state: AppState) -> Router {
             "/api/admin/users/{id}/reset-password",
             post(handlers::admin::reset_user_password),
         )
+        // Statement moderation tooling (Phase 18): admin + moderator.
+        .route(
+            "/api/admin/statements",
+            get(handlers::admin::list_admin_statements),
+        )
+        .route(
+            "/api/admin/statements/{id}/close",
+            post(handlers::admin::close_statement),
+        )
+        .route(
+            "/api/admin/statements/{id}/reopen",
+            post(handlers::admin::reopen_statement),
+        )
         // Submissions & results (Phase 5).
         .route(
             "/api/statements/{slug}/submissions",
@@ -127,6 +140,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/author/statements/{slug}/publish",
             post(handlers::statements::publish_my_statement),
+        )
+        .route(
+            "/api/author/statements/{slug}/unpublish",
+            post(handlers::statements::unpublish_my_statement),
         )
         // Every unknown /api path still answers with a JSON error.
         .route("/api/{*rest}", any(api_not_found));

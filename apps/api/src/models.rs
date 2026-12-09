@@ -336,6 +336,12 @@ pub struct CreateStatementRequest {
 // ---------------------------------------------------------------- public responses
 
 /// Summary card for browse lists. Contains no hidden subtask data.
+///
+/// `closed_at` (Phase 18): the close lifecycle is represented by
+/// `closed_at IS NOT NULL`, NOT by a `status` value — a closed statement was
+/// published when it was closed and keeps `status = 'published'`. Browse
+/// lists never contain closed statements (the field is always null there);
+/// the author list uses it to render the "Closed" chip.
 #[derive(Debug, Clone, Serialize)]
 pub struct StatementSummary {
     pub slug: String,
@@ -348,6 +354,7 @@ pub struct StatementSummary {
     pub author_handle: String,
     pub created_at: DateTime<Utc>,
     pub hidden_subtask_count: i64,
+    pub closed_at: Option<DateTime<Utc>>,
 }
 
 /// The one visible subtask — the example. Shown in public, exactly per
@@ -369,6 +376,11 @@ pub struct PublicExampleSubtask {
 /// Public statement detail — the ONLY shape that reaches unauthenticated
 /// users. Hidden subtasks, evaluator source, and reference solutions are
 /// never included.
+///
+/// Closed statements (Phase 18) are 404 for everyone EXCEPT the owner: the
+/// endpoint authenticates best-effort and serves a closed statement to its
+/// author with `closed_at`/`closed_reason` set (the "closed" indication on
+/// the owner's statement page). For every other caller the fields are null.
 #[derive(Debug, Clone, Serialize)]
 pub struct StatementDetail {
     pub slug: String,
@@ -383,6 +395,8 @@ pub struct StatementDetail {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub example: PublicExampleSubtask,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub closed_reason: Option<String>,
 }
 
 // ---------------------------------------------------------------- author responses
@@ -410,7 +424,10 @@ pub struct SubtaskAuthor {
 }
 
 /// Author-only statement detail: everything, including hidden subtasks,
-/// evaluator sources and reference solutions.
+/// evaluator sources and reference solutions. `closed_at`/`closed_reason`
+/// (Phase 18) carry the close lifecycle — the owner's views (author list,
+/// edit page, curation review payload) render the closed indication from
+/// them.
 #[derive(Debug, Clone, Serialize)]
 pub struct AuthorStatement {
     pub id: Uuid,
@@ -428,6 +445,8 @@ pub struct AuthorStatement {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub subtasks: Vec<SubtaskAuthor>,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub closed_reason: Option<String>,
 }
 
 // ---------------------------------------------------------------- submissions
@@ -521,6 +540,9 @@ pub struct SubtaskResultDto {
 
 /// The statement metadata embedded in submission responses — everything
 /// needed to render the results page chrome (never hidden subtask data).
+/// `closed_at`/`closed_reason` (Phase 18) drive the results-page closed
+/// banner: the owner keeps results access while a statement is closed (or
+/// unpublished) — the page renders, with the banner.
 #[derive(Debug, Clone, Serialize)]
 pub struct SubmissionStatementRef {
     pub slug: String,
@@ -531,6 +553,8 @@ pub struct SubmissionStatementRef {
     pub language: Language,
     pub io_mode: IoMode,
     pub author_handle: String,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub closed_reason: Option<String>,
 }
 
 /// Submission detail — the results page's data source.
@@ -659,6 +683,45 @@ pub struct CurationRequestDetail {
 #[serde(deny_unknown_fields)]
 pub struct UpdateUserRoleRequest {
     pub role: String,
+}
+
+// ---------------------------------------------------------------- admin statement tooling (Phase 18)
+
+/// Body for POST /api/admin/statements/{id}/close. The reason is required —
+/// a takedown is recorded for the audit trail and shown back to whoever
+/// looks at the statement. Optional at the transport boundary so a missing
+/// or blank reason produces the handler's clear 400 (not a deserialization
+/// rejection).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseStatementRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// One statement row for the admin/moderator "Statements" tooling (Phase
+/// 18). Carries the full moderation-relevant state: the raw lifecycle
+/// `status` PLUS the close fields (`closed_at IS NOT NULL` means closed —
+/// a closed statement keeps its `status` value; it was published when it
+/// was closed). No hidden subtask data.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminStatementSummary {
+    pub id: Uuid,
+    pub slug: String,
+    pub title: String,
+    pub status: StatementStatus,
+    pub category: StatementCategory,
+    pub curation_status: CurationStatus,
+    pub author_handle: String,
+    /// Close lifecycle (Phase 18): non-null means the statement is closed.
+    pub closed_at: Option<DateTime<Utc>>,
+    pub closed_reason: Option<String>,
+    /// Resolved moderator/admin who closed it (null when never closed or
+    /// the closer's account was deleted — the FK is ON DELETE SET NULL).
+    pub closed_by_handle: Option<String>,
+    /// Cheap correlated count — enough to spot hot statements at a glance.
+    pub submission_count: i64,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Body for PUT /api/admin/rate-limit.

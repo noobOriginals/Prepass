@@ -14,6 +14,10 @@
   let loading = $state(true);
 
   const isPublished = $derived(statement.status === 'published');
+  // Phase 18: closed is carried by closed_at, not the status value — a
+  // closed statement keeps status = 'published' but cannot enter curation
+  // (the API answers 409); only a moderator can reopen it.
+  const isClosed = $derived(!!statement.closed_at);
   const isCurated = $derived(statement.category === 'curated');
   const latest = $derived(requests && requests.length > 0 ? requests[0] : null);
   const noSolutions = $derived(statement.reference_solutions.length === 0);
@@ -51,7 +55,11 @@
 <Card>
   <h2>Curation</h2>
 
-  {#if !isPublished}
+  {#if isClosed}
+    <p class="muted panel-note">
+      This statement is closed — it cannot be submitted for curation until a moderator reopens it.
+    </p>
+  {:else if !isPublished}
     <p class="muted panel-note">
       Publish this statement first — curation review happens on published statements.
     </p>

@@ -50,8 +50,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 15 — E2E harness & CI | ✅ Done | `44aa0d4` |
 | 16 — Operational readiness | ✅ Done | `6ebd70b` |
 | 17 — Statement integrity & edit policy | ✅ Done | `38f4cec` |
+| 18 — Moderation & statement lifecycle | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 18 — Moderation & statement lifecycle**
+**Next up: Phase 19 — Revision history & diffs**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -1589,3 +1590,155 @@ make smoke                   # register → statement → publish → upload →
   nothing else assumed one row per position.
 - **Submissions-test queues are unique per harness** — leftover keys self-
   expire (Redis drops empty lists).
+
+### Phase 18 — Moderation & statement lifecycle — ✅ Done
+
+**Scope**: full lifecycle (draft → published → closed) with takedown tools —
+author unpublish lever (curation untouched), admin+moderator statement
+tooling (searchable list, close/reopen + audit events), closed visibility
+rules (browse/detail/submissions/reference-solutions), curation interplay
+(approve 409s on unpublished/closed + review banners; reject stays open),
+frontend surfaces (author status chips + unpublish, admin "Statements" tab,
+results/detail/curation closed banners), e2e lifecycle spec.
+
+**Done**
+- **Closed representation (design decision)** — closed = `closed_at IS NOT
+  NULL` (migration 0007's planted columns); a closed statement KEEPS
+  `status='published'` (it was published when closed). NO new enum value,
+  NO migration. The unused `statement_status.closed` enum value stays
+  (additive-only). Admin list `?status=`: `published` = published AND open,
+  `closed` = closed_at IS NOT NULL (cuts across the status column).
+- **Unpublish** — `POST /api/author/statements/{slug}/unpublish` (owner;
+  404 non-owners per the existence-hiding convention): published → draft,
+  **curation untouched** (pending requests survive; curated+approved keeps
+  its fields); 409 when already draft or closed. Publish doubles as
+  republish (draft → published; verified) and now answers a clear 409 for
+  closed statements ("a moderator must reopen it…") instead of the
+  misleading "already published".
+- **Admin/moderator tooling** (`handlers/admin.rs`; admin + moderator;
+  plain user 403, curator 403 — tested):
+  `GET /api/admin/statements?q=&status=&page=&per_page=` (paginated; `q` =
+  title ILIKE with `\`/`%`/`_` escaped + `ESCAPE '\'`; newest-first; DTO:
+  id/slug/title/status/category/curation/author/closed fields/submission
+  count), `POST …/{id}/close` (reason required, trimmed, ≤500 chars; sets
+  closed_by/closed_at/closed_reason; audit `statement_closed`
+  `{reason}`; 409 already closed), `POST …/{id}/reopen` (clears the fields;
+  audit `statement_reopened` `{closed_reason}`; 409 not closed).
+- **Visibility** — browse excludes closed; public detail: closed → 404 for
+  everyone except the owner (best-effort auth — new
+  `AuthUser::optional_from_headers`; owner gets the detail with
+  closed_at/closed_reason); new submissions → 409 "statement is closed"
+  (before upload parsing; drafts still 404); reference-solution endpoint
+  excludes closed; owner results access intact (endpoint unchanged +
+  closed fields on `SubmissionStatementRef` → results-page banner).
+- **Curation interplay** — approve pre-checks the statement lifecycle:
+  unpublished → 409 "statement is unpublished — the author must republish
+  it…"; closed → 409 "statement is closed…"; the guarded UPDATE stays as
+  the race backstop (extended with `closed_at IS NULL`). **Reject is
+  deliberately NOT blocked** on unpublished/closed (feedback loop, never a
+  public act) — the reject guard's `status='published'` condition was
+  removed (it previously 409'd rejects on unpublished statements). Curation
+  SUBMIT rejects closed statements (409) — reviewers must never see a
+  closed statement. Review page: closed/unpublished banners + Approve
+  disabled in those states; CurationPanel shows a closed notice.
+- **Frontend** — author list: status chips (draft/published/**closed** —
+  closed_at-based, warning tone) + Unpublish (published-only, confirm) +
+  closed note; admin page: new **Statements** section (search + status
+  filter + kit Table + Close-via-Modal-with-required-reason + Reopen +
+  pagination; moderator+admin; audit labels/details wired into Recent
+  activity); results page: closed banner (warning Alert) + "Submit again"
+  hidden; statement detail: Closed badge + banner, submit/reference hidden;
+  edit page: closed badge + banner. Kit components + existing tokens, both
+  themes, Phase 13/14 patterns intact. No new deps.
+- **Moderator admin-page lockout fix** (scope-adjacent) — `loadAll` called
+  the admin-only audit-events endpoint for moderators → 403 →
+  `unauthorized=true` → moderators were locked out of the WHOLE admin page
+  (latent since Phase 10; never exercised — e2e only uses curators/admins).
+  Audit now loads admin-only; the Recent activity section is admin-only.
+  Required because the Statements tab is moderator-gated.
+- **Phase 17 demote matrix — confirmed, no rule change**: the demote rule
+  is content-based, so editing the draft+curated+approved state that
+  unpublish creates still demotes to user_uploaded/none (the edit
+  invalidates the attestation). Pinned by
+  `edit_still_demotes_the_draft_curated_approved_state_created_by_unpublish`.
+- **Tests** — `tests/moderation.rs` (**25**: 22 in-phase + 3 reviewer-added
+  — guard-order pin, close-on-draft round-trip, best-effort-auth
+  fail-closed): authz matrix (moderator list/close/reopen OK; plain user
+  403 ×3; curator 403 ×3; owner unpublish OK; non-owner 404); unpublish
+  (curation-untouched ×2, republish + browse restore, 409s); close/reopen
+  (fields + audit rows + reason validation + 409s/404s); visibility
+  (browse, detail owner-only, submission 409 + no row, results access +
+  stranger 404, reference-solution); curation (approve-unpublished 409 →
+  works after republish, approve-closed 409, reject-works, submit-closed
+  409); admin list (escaped ILIKE, filters, pagination); demote revisit.
+  API suite 180, workspace **294**, 0 failed.
+- **E2E** — `tests/lifecycle.spec.ts`: register → author → publish →
+  browse → unpublish (confirm dialog) → chip flips → vanishes from browse
+  → republish → back → still submittable (real upload judged to scored).
+  Lean (4 s) + isolated (`lifecycleIdentity`). `make e2e` **8/8**.
+
+**Key files**: `apps/api/src/handlers/{statements,admin,curation,submissions}.rs`,
+`apps/api/src/{models,audit,lib}.rs`, `apps/api/src/auth/mod.rs`,
+`apps/api/tests/moderation.rs`, `apps/web/src/routes/admin/+page.svelte`,
+`apps/web/src/routes/author/statements/+page.svelte`,
+`apps/web/src/routes/{statements/[slug],submissions/[id],curation/[id]}/+page.svelte`,
+`apps/web/src/routes/author/statements/[slug]/edit/+page.svelte`,
+`apps/web/src/lib/{types.ts,components/CurationPanel.svelte}`,
+`apps/e2e/tests/{lifecycle.spec.ts,helpers.ts}`
+
+**Verify by**:
+```sh
+make lint && make test          # 294 cargo tests (moderation 25)
+make web-check && make web-test # svelte-check 0/0 + build; 70 vitest
+make e2e                        # 8/8 incl. the lifecycle spec
+make smoke                      # register → publish → upload → 100%
+cargo test -p prepass-api --test moderation   # the phase suite alone
+```
+
+**Notes / gotchas**
+- **Closed is orthogonal to `status`** — every closed-aware query must
+  check `closed_at`, not `status='closed'` (the enum value is unused). The
+  publish handler's `StatementStatus::Closed` branch is a defensive
+  legacy-row guard only.
+- **Non-owner unpublish is 404, not 403** — deliberate: existence-hiding is
+  the convention on every author endpoint (Phase 3 pins it). A 403 would
+  leak existence.
+- **Reject-on-unpublished/closed is allowed by design** (approval is the
+  state-changing act and is guarded; rejection returns feedback). If a
+  future phase wants reject blocked on closed statements, it's a guard
+  addition in `reject_curation_request` + a test flip.
+- **The admin-page moderator lockout was a real latent bug** (Phase 10
+  regression): moderators got `unauthorized=true` from the audit 403. Fixed
+  here because the Statements tab is moderator-gated; the Recent activity
+  section is now admin-only (matching the endpoint's authz).
+- **Close works on any status** (drafts included — the close fields are
+  status-independent; the reviewer's round-trip test pins it); reopen
+  restores the prior state exactly. Editing a closed statement remains
+  allowed (close is a visibility control, not an ownership transfer) —
+  revisit if moderation ever needs edit locks.
+- **Public-detail owner view uses best-effort auth**
+  (`AuthUser::optional_from_headers` — missing/invalid/stale tokens are
+  simply anonymous, and the reviewer's fail-closed test pins that a closed
+  statement never leaks to a non-owner): the first public endpoint that
+  refines its response by caller identity. Keep it best-effort only — never
+  let it 401 a public page.
+- **Close reason cap is 500 chars** (`MAX_CLOSE_REASON_LEN`); the reason is
+  trimmed, stored, shown in the admin table and recorded in the audit event.
+- **The e2e lifecycle spec asserts a real judged score** (120 s budget) —
+  "still submittable" means accepted AND judgeable; the python sandbox
+  image is warm by then (curation/golden specs run first).
+- **Admin list ordering is `created_at DESC`** (consistent with every other
+  list) — if moderation ever wants "recently closed first", it's an ORDER BY
+  change, not a contract change.
+- **Phase 19 handoff (reviewer)** — the lifecycle fields (`status`,
+  `closed_*`) are NOT revision-snapshotted, and unpublish/close/reopen
+  create NO revisions (close/reopen are audited; unpublish is not —
+  consistent with publish never having been audited). Consequence: an edit
+  made while a statement is closed persists through a reopen, and Phase 19
+  diffs will show it. **State this explicitly in Phase 19's design so a
+  lifecycle transition never lands in a content diff.**
+- **Deferred cosmetic items (reviewer)** — (1) curation inbox rows carry no
+  closed/unpublished indication (the spec only required the review-page
+  banner); (2) the e2e lifecycle spec's page-1 browse assumption (a run
+  creates few statements, so page-1 presence/absence is decisive) — revisit
+  if Phase 22 reshapes browse pagination.

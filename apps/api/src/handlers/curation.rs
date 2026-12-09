@@ -50,6 +50,29 @@ struct StatementRow {
     status: StatementStatus,
     author_id: Uuid,
     reference_solutions: sqlx::types::Json<Vec<ReferenceSolution>>,
+    /// Phase 18 close lifecycle: non-null means the statement is closed.
+    closed_at: Option<DateTime<Utc>>,
+}
+
+/// Lightweight statement lifecycle probe for the approve/reject paths
+/// (Phase 18) — status + close fields only, no subtask/reference loading.
+#[derive(sqlx::FromRow)]
+struct StatementLifecycle {
+    status: StatementStatus,
+    closed_at: Option<DateTime<Utc>>,
+}
+
+async fn load_statement_lifecycle(
+    state: &AppState,
+    statement_id: Uuid,
+) -> Result<Option<StatementLifecycle>, ApiError> {
+    sqlx::query_as::<_, StatementLifecycle>(
+        "SELECT status, closed_at FROM statements WHERE id = $1",
+    )
+    .bind(statement_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)
 }
 
 #[derive(sqlx::FromRow)]
@@ -77,7 +100,7 @@ async fn load_statement_by_slug(
     slug: &str,
 ) -> Result<Option<StatementRow>, ApiError> {
     sqlx::query_as::<_, StatementRow>(
-        "SELECT id, language, category, curation_status, status, author_id, reference_solutions \
+        "SELECT id, language, category, curation_status, status, author_id, reference_solutions, closed_at \
          FROM statements WHERE slug = $1",
     )
     .bind(slug)
@@ -167,6 +190,16 @@ pub async fn submit_curation_request(
     if row.status != StatementStatus::Published {
         return Err(ApiError::BadRequest(
             "only published statements can be submitted for curation".to_string(),
+        ));
+    }
+
+    // Phase 18: a closed statement must not enter the review queue — the
+    // takedown removed it from the public surface; reviewers should never
+    // see it. (A closed statement keeps status = 'published', so the check
+    // above does not catch it.)
+    if row.closed_at.is_some() {
+        return Err(ApiError::Conflict(
+            "statement is closed — it cannot be submitted for curation".to_string(),
         ));
     }
 
@@ -433,6 +466,16 @@ async fn load_pending_request_for_review(
 }
 
 /// POST /api/curation/requests/{id}/approve — curator/admin.
+///
+/// Phase 18: approving requires the statement to be PUBLISHED and OPEN. The
+/// reachable case: the author unpublished the statement (or a moderator
+/// closed it) while the request was pending — unpublish deliberately leaves
+/// curation untouched, so the request is still pending but the statement is
+/// no longer approvable. The curator gets a clear 409 naming the blocker
+/// ("statement is unpublished — the author must republish it"); the guarded
+/// UPDATE below stays as the race backstop. Rejection is NOT blocked in
+/// these states — a rejection is feedback to the author, never a public act
+/// (see reject_curation_request).
 pub async fn approve_curation_request(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -441,6 +484,22 @@ pub async fn approve_curation_request(
 ) -> Result<Json<CurationRequestDetail>, ApiError> {
     let caller = AuthUser::from_headers(&state, &headers).await?;
     let row = load_pending_request_for_review(&state, &caller, id).await?;
+
+    // Statement lifecycle pre-check (Phase 18) — clear 409s for the
+    // unpublished/closed cases instead of the generic guarded-UPDATE conflict.
+    if let Some(lifecycle) = load_statement_lifecycle(&state, row.statement_id).await? {
+        if lifecycle.status != StatementStatus::Published {
+            return Err(ApiError::Conflict(
+                "statement is unpublished — the author must republish it before this request can be approved"
+                    .to_string(),
+            ));
+        }
+        if lifecycle.closed_at.is_some() {
+            return Err(ApiError::Conflict(
+                "statement is closed — it cannot be approved".to_string(),
+            ));
+        }
+    }
 
     // The auto-check must have passed before a curator can approve.
     if row.reference_solution_passed != Some(true) {
@@ -456,13 +515,15 @@ pub async fn approve_curation_request(
         .filter(|s| !s.is_empty());
 
     // Flip the statement to Curated and close the request in one transaction
-    // — only if the statement is still a user-uploaded published statement
-    // awaiting review.
+    // — only if the statement is still a user-uploaded published, OPEN
+    // statement awaiting review. The status/closed guards are the race
+    // backstop for the lifecycle pre-check above (the author could
+    // unpublish, or a moderator close, between the check and the commit).
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
 
     let updated = sqlx::query(
         "UPDATE statements SET category = 'curated', curation_status = 'approved' \
-         WHERE id = $1 AND status = 'published' AND category = 'user_uploaded' AND curation_status = 'pending'",
+         WHERE id = $1 AND status = 'published' AND closed_at IS NULL AND category = 'user_uploaded' AND curation_status = 'pending'",
     )
     .bind(row.statement_id)
     .execute(&mut *tx)
@@ -496,6 +557,12 @@ pub async fn approve_curation_request(
 
 /// POST /api/curation/requests/{id}/reject — curator/admin. The note is
 /// required; it is the feedback the author will see.
+///
+/// Phase 18: rejection deliberately does NOT require the statement to be
+/// published (or open). The reachable case: the author unpublished the
+/// statement while the request was pending — the rejection is the feedback
+/// loop closing, not a public act, so it must not be blocked. (Approval is
+/// the state-changing act and IS guarded — see approve_curation_request.)
 pub async fn reject_curation_request(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -519,9 +586,12 @@ pub async fn reject_curation_request(
 
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
 
+    // No `status = 'published'` guard here (Phase 18): a rejection works
+    // even if the author unpublished the statement mid-review — the guard
+    // keeps only the curation-state conditions.
     let updated = sqlx::query(
         "UPDATE statements SET curation_status = 'rejected' \
-         WHERE id = $1 AND status = 'published' AND category = 'user_uploaded' AND curation_status = 'pending'",
+         WHERE id = $1 AND category = 'user_uploaded' AND curation_status = 'pending'",
     )
     .bind(row.statement_id)
     .execute(&mut *tx)

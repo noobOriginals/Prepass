@@ -75,6 +75,15 @@ impl AuthUser {
         }))
     }
 
+    /// Best-effort authentication for PUBLIC endpoints: returns `None` for a
+    /// missing, invalid, expired or stale token instead of an error. Used
+    /// where the caller's identity only refines an otherwise-public response
+    /// (Phase 18: a closed statement's public detail is served to its owner
+    /// only — everyone else gets the same 404 as a missing statement).
+    pub async fn optional_from_headers(state: &AppState, headers: &HeaderMap) -> Option<Self> {
+        Self::from_headers(state, headers).await.ok()
+    }
+
     /// Reject the caller unless their role is in the allowed set.
     pub fn require_role(&self, allowed: &[Role]) -> Result<(), ApiError> {
         if allowed.contains(&self.0.role) {

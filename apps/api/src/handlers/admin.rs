@@ -13,14 +13,16 @@ use axum::{
 };
 use chrono::DateTime;
 use rand::Rng;
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::audit;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
-    AdminPasswordResetResponse, AdminStats, AuditActor, AuditEventView, JudgeRunStats,
-    ListAuditEventsQuery, RateLimitView, Role, SubmissionStats, UpdateRateLimitRequest,
+    AdminPasswordResetResponse, AdminStatementSummary, AdminStats, AuditActor, AuditEventView,
+    CloseStatementRequest, CurationStatus, JudgeRunStats, ListAuditEventsQuery, RateLimitView,
+    Role, StatementCategory, StatementStatus, SubmissionStats, UpdateRateLimitRequest,
     UpdateUserRoleRequest, User,
 };
 use crate::pagination::{Page, Pagination};
@@ -41,6 +43,12 @@ const TEMP_PASSWORD_LEN: usize = 20;
 /// Unambiguous alphabet: no `0/O`, `1/l/I` — admins read this off a screen
 /// and type it into a login form once.
 const TEMP_PASSWORD_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+
+/// Length cap for a statement close reason (Phase 18). Moderators record
+/// WHY a statement is taken down; the reason is shown back in the admin
+/// tooling and recorded in the audit event. 500 chars is generous for a
+/// moderation note and bounds the stored/audited payload.
+const MAX_CLOSE_REASON_LEN: usize = 500;
 
 // ---------------------------------------------------------------- stats
 
@@ -505,4 +513,314 @@ pub async fn update_user_role(
     );
 
     Ok(Json(user))
+}
+
+// ---------------------------------------------------------------- statement tooling (Phase 18)
+
+/// The `?status=` filter for GET /api/admin/statements.
+///
+/// Closed representation (Phase 18 design decision): closed =
+/// `closed_at IS NOT NULL` — a closed statement keeps its `status` value
+/// (it was published when it was closed), so "published" as a filter means
+/// published AND open, and "closed" cuts across the status column. No new
+/// enum value and no migration are needed (the close columns were planted
+/// by migration 0007).
+#[derive(Debug, Clone, Copy)]
+enum AdminStatusFilter {
+    Draft,
+    Published,
+    Closed,
+}
+
+fn parse_status_filter(raw: Option<&str>) -> Result<Option<AdminStatusFilter>, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "draft" => Ok(Some(AdminStatusFilter::Draft)),
+        "published" => Ok(Some(AdminStatusFilter::Published)),
+        "closed" => Ok(Some(AdminStatusFilter::Closed)),
+        _ => Err(ApiError::BadRequest(format!(
+            "invalid status filter: {raw} (expected draft|published|closed)"
+        ))),
+    }
+}
+
+/// Escape a user-supplied string for use inside an ILIKE pattern: the LIKE
+/// meta-characters (`%`, `_`) and the escape character itself (`\`) are
+/// backslash-escaped, and the query pins `ESCAPE '\'`. Without this a
+/// search for "100%" or "a_b" would silently match far more than intended.
+fn escape_ilike_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[derive(sqlx::FromRow)]
+struct AdminStatementRow {
+    id: Uuid,
+    slug: String,
+    title: String,
+    status: StatementStatus,
+    category: StatementCategory,
+    curation_status: CurationStatus,
+    author_handle: String,
+    closed_at: Option<DateTime<chrono::Utc>>,
+    closed_reason: Option<String>,
+    closed_by_handle: Option<String>,
+    submission_count: i64,
+    created_at: DateTime<chrono::Utc>,
+}
+
+impl AdminStatementRow {
+    fn into_view(self) -> AdminStatementSummary {
+        AdminStatementSummary {
+            id: self.id,
+            slug: self.slug,
+            title: self.title,
+            status: self.status,
+            category: self.category,
+            curation_status: self.curation_status,
+            author_handle: self.author_handle,
+            closed_at: self.closed_at,
+            closed_reason: self.closed_reason,
+            closed_by_handle: self.closed_by_handle,
+            submission_count: self.submission_count,
+            created_at: self.created_at,
+        }
+    }
+}
+
+const ADMIN_STATEMENT_SELECT: &str = "
+    SELECT s.id, s.slug, s.title, s.status, s.category, s.curation_status,
+           u.handle AS author_handle, s.closed_at, s.closed_reason,
+           cb.handle AS closed_by_handle,
+           (SELECT COUNT(*)::bigint FROM submissions sub WHERE sub.statement_id = s.id) AS submission_count,
+           s.created_at
+    FROM statements s
+    JOIN users u ON u.id = s.author_id
+    LEFT JOIN users cb ON cb.id = s.closed_by
+";
+
+/// Load one statement for the close/reopen responses (the row just mutated —
+/// a missing row here would mean the statement was deleted mid-request,
+/// which the FK graph does not allow for statements).
+async fn admin_statement_view(
+    state: &AppState,
+    id: Uuid,
+) -> Result<AdminStatementSummary, ApiError> {
+    sqlx::query_as::<_, AdminStatementRow>(&format!("{ADMIN_STATEMENT_SELECT} WHERE s.id = $1"))
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(AdminStatementRow::into_view)
+        .ok_or_else(|| ApiError::Internal("statement vanished after mutation".to_string()))
+}
+
+/// GET /api/admin/statements — the moderation statement list (admin +
+/// moderator).
+///
+/// `?q=` searches the title (case-insensitive, LIKE-meta-characters escaped);
+/// `?status=` filters by lifecycle state — `draft`, `published` (published
+/// AND open) or `closed` (closed_at IS NOT NULL, cutting across the status
+/// column). Newest first. Paginated like every other list endpoint.
+pub async fn list_admin_statements(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListAdminStatementsQuery>,
+) -> Result<Json<Page<AdminStatementSummary>>, ApiError> {
+    let caller = AuthUser::from_headers(&state, &headers).await?;
+    caller.require_role(&[Role::Admin, Role::Moderator])?;
+
+    let pagination = Pagination::new(query.page, query.per_page)?;
+    let status_filter = parse_status_filter(query.status.as_deref())?;
+
+    // The `q` predicate is always present (placeholder $1): an empty search
+    // term compiles to `ILIKE '%%'`, which matches every (non-null) title —
+    // so the limit/offset placeholders stay fixed at $2/$3.
+    let pattern = escape_ilike_pattern(query.q.as_deref().unwrap_or(""));
+    let mut conditions = vec!["s.title ILIKE '%' || $1 || '%' ESCAPE '\\'"];
+    if let Some(filter) = status_filter {
+        conditions.push(match filter {
+            AdminStatusFilter::Draft => "s.status = 'draft'",
+            AdminStatusFilter::Published => "s.status = 'published' AND s.closed_at IS NULL",
+            AdminStatusFilter::Closed => "s.closed_at IS NOT NULL",
+        });
+    }
+    let where_sql = format!(" WHERE {}", conditions.join(" AND "));
+
+    let items = sqlx::query_as::<_, AdminStatementRow>(&format!(
+        "{ADMIN_STATEMENT_SELECT}{where_sql} ORDER BY s.created_at DESC, s.id DESC LIMIT $2 OFFSET $3"
+    ))
+    .bind(&pattern)
+    .bind(pagination.limit())
+    .bind(pagination.offset())
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let total =
+        sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM statements s{where_sql}"))
+            .bind(&pattern)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(ApiError::internal)?;
+
+    Ok(Json(Page {
+        items: items
+            .into_iter()
+            .map(AdminStatementRow::into_view)
+            .collect(),
+        page: pagination.page,
+        per_page: pagination.per_page,
+        total,
+    }))
+}
+
+/// POST /api/admin/statements/{id}/close — take a statement down (admin +
+/// moderator).
+///
+/// Sets `closed_by`/`closed_at`/`closed_reason` (the Phase 17 columns,
+/// planted inert). The statement KEEPS its `status` value — closed is
+/// represented by `closed_at IS NOT NULL`, not by a status transition (see
+/// [`AdminStatusFilter`]). Effects: the statement vanishes from browse,
+/// public detail (non-owners), new submissions and reference solutions;
+/// owners keep their views + results. The reason is required (it is the
+/// moderation record) and the action is audited (`statement_closed`).
+pub async fn close_statement(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<CloseStatementRequest>,
+) -> Result<Json<AdminStatementSummary>, ApiError> {
+    let caller = AuthUser::from_headers(&state, &headers).await?;
+    caller.require_role(&[Role::Admin, Role::Moderator])?;
+
+    let reason = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "a close reason is required — it is the moderation record for the takedown"
+                    .to_string(),
+            )
+        })?;
+    if reason.chars().count() > MAX_CLOSE_REASON_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "close reason must be at most {MAX_CLOSE_REASON_LEN} characters"
+        )));
+    }
+
+    let current: Option<(Option<DateTime<chrono::Utc>>,)> =
+        sqlx::query_as("SELECT closed_at FROM statements WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(ApiError::internal)?;
+    let Some((closed_at,)) = current else {
+        return Err(ApiError::NotFound("statement not found".to_string()));
+    };
+    if closed_at.is_some() {
+        return Err(ApiError::Conflict(
+            "statement is already closed".to_string(),
+        ));
+    }
+
+    sqlx::query(
+        "UPDATE statements SET closed_by = $2, closed_at = now(), closed_reason = $3 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(caller.id())
+    .bind(reason)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    audit::record(
+        &state.pool,
+        Some(caller.id()),
+        audit::ACTION_STATEMENT_CLOSED,
+        Some("statement"),
+        Some(id),
+        serde_json::json!({ "reason": reason }),
+    )
+    .await;
+
+    tracing::info!(admin_id = %caller.id(), statement_id = %id, "statement closed");
+
+    Ok(Json(admin_statement_view(&state, id).await?))
+}
+
+/// POST /api/admin/statements/{id}/reopen — clear a takedown (admin +
+/// moderator). Clears `closed_by`/`closed_at`/`closed_reason`; the statement
+/// returns to exactly the state it was closed from (it keeps its `status`,
+/// which was `published` at close time). Audited (`statement_reopened`,
+/// carrying the reason that was cleared).
+pub async fn reopen_statement(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<AdminStatementSummary>, ApiError> {
+    let caller = AuthUser::from_headers(&state, &headers).await?;
+    caller.require_role(&[Role::Admin, Role::Moderator])?;
+
+    let current: Option<(Option<DateTime<chrono::Utc>>, Option<String>)> =
+        sqlx::query_as("SELECT closed_at, closed_reason FROM statements WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(ApiError::internal)?;
+    let Some((closed_at, closed_reason)) = current else {
+        return Err(ApiError::NotFound("statement not found".to_string()));
+    };
+    if closed_at.is_none() {
+        return Err(ApiError::Conflict("statement is not closed".to_string()));
+    }
+
+    sqlx::query(
+        "UPDATE statements SET closed_by = NULL, closed_at = NULL, closed_reason = NULL WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    audit::record(
+        &state.pool,
+        Some(caller.id()),
+        audit::ACTION_STATEMENT_REOPENED,
+        Some("statement"),
+        Some(id),
+        serde_json::json!({ "closed_reason": closed_reason }),
+    )
+    .await;
+
+    tracing::info!(admin_id = %caller.id(), statement_id = %id, "statement reopened");
+
+    Ok(Json(admin_statement_view(&state, id).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListAdminStatementsQuery {
+    /// Title search (case-insensitive, ILIKE with escaped meta-characters).
+    #[serde(default)]
+    pub q: Option<String>,
+    /// `draft` | `published` (published AND open) | `closed`.
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub page: Option<i64>,
+    #[serde(default)]
+    pub per_page: Option<i64>,
 }

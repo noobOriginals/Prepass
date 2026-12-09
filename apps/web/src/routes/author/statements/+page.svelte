@@ -51,6 +51,29 @@
     }
   }
 
+  // Phase 18: the author's takedown lever — published → draft. Curation is
+  // untouched (a pending review stays pending; the API 409s the curator's
+  // approve until the statement is republished).
+  async function unpublish(slug: string) {
+    if (
+      !confirm(
+        'Unpublish this statement?\n\nIt leaves the browse until you republish it. Curation is not affected — a pending review stays pending.'
+      )
+    ) {
+      return;
+    }
+    busyId = slug;
+    error = null;
+    try {
+      await api(`/author/statements/${slug}/unpublish`, { method: 'POST' });
+      await load();
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Unpublish failed';
+    } finally {
+      busyId = null;
+    }
+  }
+
   async function remove(slug: string) {
     if (!confirm('Delete this draft? This cannot be undone.')) return;
     busyId = slug;
@@ -113,7 +136,11 @@
             </p>
           </div>
           <span class="stmt-badges">
-            <Badge tone={stmt.status === 'published' ? 'success' : 'neutral'}>{stmt.status}</Badge>
+            {#if stmt.closed_at}
+              <Badge tone="warning">Closed</Badge>
+            {:else}
+              <Badge tone={stmt.status === 'published' ? 'success' : 'neutral'}>{stmt.status}</Badge>
+            {/if}
             {#if curationLabel(stmt.curation_status)}
               <Badge tone={curationTone(stmt.curation_status)}>{curationLabel(stmt.curation_status)}</Badge>
             {/if}
@@ -121,7 +148,7 @@
         </div>
         <div class="stmt-actions">
           <Button variant="secondary" size="sm" href={`/author/statements/${stmt.slug}/edit`}>Edit</Button>
-          {#if stmt.status === 'draft'}
+          {#if stmt.status === 'draft' && !stmt.closed_at}
             <Button size="sm" disabled={busyId === stmt.slug} onclick={() => publish(stmt.slug)}>
               Publish
             </Button>
@@ -131,6 +158,21 @@
           {/if}
           {#if stmt.status === 'published'}
             <Button variant="ghost" size="sm" href={`/statements/${stmt.slug}`}>View</Button>
+            {#if !stmt.closed_at}
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={busyId === stmt.slug}
+                onclick={() => unpublish(stmt.slug)}
+              >
+                Unpublish
+              </Button>
+            {/if}
+          {/if}
+          {#if stmt.closed_at}
+            <span class="muted closed-note">
+              Closed by a moderator — only a reopen brings it back (you cannot unpublish or republish a closed statement).
+            </span>
           {/if}
         </div>
       </Card>
@@ -180,5 +222,9 @@
     display: flex;
     gap: var(--space-2);
     flex-wrap: wrap;
+    align-items: center;
+  }
+  .closed-note {
+    font-size: 0.8rem;
   }
 </style>

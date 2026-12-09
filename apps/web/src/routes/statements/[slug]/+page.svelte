@@ -71,6 +71,9 @@
   }
 
   const isAuthor = $derived(!!currentUser && stmt !== null && currentUser.handle === stmt.author_handle);
+  // Phase 18: a closed statement is served to its owner only (the API 404s
+  // everyone else) — the owner sees the closed indication here.
+  const isClosed = $derived(!!stmt?.closed_at);
 
   function formatDate(iso: string): string {
     return new Date(iso).toLocaleDateString();
@@ -107,12 +110,27 @@
     <Badge tone={stmt.category === 'curated' ? 'success' : 'warning'}>
       {stmt.category === 'curated' ? 'Curator-verified' : 'Not curator-verified'}
     </Badge>
-    <Badge tone="success">Published</Badge>
+    {#if isClosed}
+      <Badge tone="warning">Closed</Badge>
+    {:else}
+      <Badge tone="success">Published</Badge>
+    {/if}
   </div>
 
   <p class="muted stmt-meta">
     {stmt.language.toUpperCase()} · {stmt.io_mode} I/O · by {stmt.author_handle} · published {formatDate(stmt.created_at)}
   </p>
+
+  {#if isClosed}
+    <Alert tone="warning" title="This statement is closed">
+      A moderator took it down: it no longer appears in browse and does not accept new
+      submissions{stmt.closed_reason ? ` — reason: ${stmt.closed_reason}` : ''}. Your
+      existing results stay available.
+      {#if isAuthor}
+        {' '}<a href={`/author/statements/${stmt.slug}/edit`}>Edit it here</a>.
+      {/if}
+    </Alert>
+  {/if}
 
   {#if stmt.category === 'user_uploaded'}
     <Alert tone="warning">
@@ -168,7 +186,13 @@
     </Alert>
   {/if}
 
-  {#if currentUser}
+  {#if isClosed}
+    {#if mySubmissionCount !== null}
+      <div class="stmt-actions">
+        <a class="muted" href="/submissions?statement_slug={stmt.slug}">Your submissions: {mySubmissionCount}</a>
+      </div>
+    {/if}
+  {:else if currentUser}
     <div class="stmt-actions">
       <Button href={`/statements/${stmt.slug}/submit`}>Submit code</Button>
       {#if mySubmissionCount !== null}
@@ -181,6 +205,7 @@
     </div>
   {/if}
 
+  {#if !isClosed}
   <div class="stmt-card">
   <Card>
     <h2>Reference solution</h2>
@@ -214,6 +239,7 @@
     {/if}
   </Card>
   </div>
+  {/if}
 {/if}
 
 <style>

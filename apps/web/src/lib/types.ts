@@ -66,6 +66,10 @@ export interface StatementSummary {
   author_handle: string;
   created_at: string;
   hidden_subtask_count: number;
+  /** Phase 18 close lifecycle: non-null means the statement is closed.
+   * Browse lists never contain closed statements (always null there); the
+   * author list renders the "Closed" chip from it. */
+  closed_at: string | null;
 }
 
 export interface PublicExampleSubtask {
@@ -94,6 +98,10 @@ export interface StatementDetail {
   created_at: string;
   updated_at: string;
   example: PublicExampleSubtask;
+  /** Phase 18: closed statements are served to their OWNER only (everyone
+   * else gets 404) — these fields carry the closed indication. */
+  closed_at: string | null;
+  closed_reason: string | null;
 }
 
 export interface SubtaskAuthor {
@@ -131,6 +139,9 @@ export interface AuthorStatement {
   created_at: string;
   updated_at: string;
   subtasks: SubtaskAuthor[];
+  /** Phase 18 close lifecycle: non-null means the statement is closed. */
+  closed_at: string | null;
+  closed_reason: string | null;
 }
 
 export interface Page<T> {
@@ -196,6 +207,10 @@ export interface SubmissionStatementRef {
   language: Language;
   io_mode: IoMode;
   author_handle: string;
+  /** Phase 18: the owner keeps results access while a statement is closed —
+   * these fields drive the results-page closed banner. */
+  closed_at: string | null;
+  closed_reason: string | null;
 }
 
 /** The results page's data source. */
@@ -280,6 +295,27 @@ export interface RateLimitView {
   value: number;
   updated_by: AuditActor | null;
   updated_at: string;
+}
+
+// ---------------------------------------------------------------- admin statement tooling (Phase 18)
+
+/** One statement row for the admin/moderator "Statements" tooling. Carries
+ * the raw lifecycle `status` PLUS the close fields — closed is represented
+ * by `closed_at !== null` (a closed statement keeps its status value; it was
+ * published when it was closed). */
+export interface AdminStatementSummary {
+  id: string;
+  slug: string;
+  title: string;
+  status: StatementStatus;
+  category: StatementCategory;
+  curation_status: CurationStatus;
+  author_handle: string;
+  closed_at: string | null;
+  closed_reason: string | null;
+  closed_by_handle: string | null;
+  submission_count: number;
+  created_at: string;
 }
 
 // ---------------------------------------------------------------- audit (Phase 10)

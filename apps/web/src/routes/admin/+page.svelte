@@ -14,11 +14,14 @@
     Select,
     Tabs,
     Table,
+    Textarea,
     type TableColumn,
-    type TabItem
+    type TabItem,
+    type Tone
   } from '#lib/components/ui';
   import type {
     AdminPasswordResetResponse,
+    AdminStatementSummary,
     AdminStats,
     AuditEvent,
     AuthUser,
@@ -56,6 +59,24 @@
     { key: 'detail', label: 'detail' }
   ];
 
+  const STATEMENTS_COLUMNS: TableColumn[] = [
+    { key: 'title', label: 'title' },
+    { key: 'status', label: 'status' },
+    { key: 'author', label: 'author' },
+    { key: 'subs', label: 'subs', align: 'right' },
+    { key: 'closed', label: 'closed' },
+    { key: 'actions', label: 'actions' }
+  ];
+
+  // Status filter for the Statements tooling — the API's `status` param:
+  // draft | published (published AND open) | closed (closed_at IS NOT NULL).
+  const STMT_STATUS_FILTERS = [
+    { value: 'all', label: 'All statuses' },
+    { value: 'draft', label: 'Draft' },
+    { value: 'published', label: 'Published' },
+    { value: 'closed', label: 'Closed' }
+  ];
+
   let user = $state<AuthUser | null>(null);
   let unauthorized = $state(false);
   let stats = $state<AdminStats | null>(null);
@@ -84,6 +105,23 @@
   let auditActionFilter = $state('');
   const auditPerPage = 20;
 
+  // Statements tooling state (Phase 18 — admin + moderator).
+  let statements = $state<Page<AdminStatementSummary> | null>(null);
+  let stmtPage = $state(1);
+  const stmtPerPage = 20;
+  // Input value vs applied value — the search applies on Enter/Apply.
+  let stmtSearchInput = $state('');
+  let stmtSearch = $state('');
+  let stmtStatusFilter = $state('all');
+  let stmtBusyId = $state<string | null>(null);
+
+  // Close-statement modal state.
+  let closeTarget = $state<AdminStatementSummary | null>(null);
+  let closeOpen = $state(false);
+  let closeReason = $state('');
+  let closeBusy = $state(false);
+  let closeError = $state<string | null>(null);
+
   // Admin password-reset modal state.
   let resetTarget = $state<AuthUser | null>(null);
   let resetOpen = $state(false);
@@ -109,14 +147,20 @@
       const [statsRes, rateLimitRes, usersRes] = await Promise.all([
         api<AdminStats>('/admin/stats'),
         api<RateLimitView[]>('/admin/rate-limit'),
-        loadUsers()
+        loadUsers(),
+        // Phase 18: the statements tooling is admin + moderator.
+        loadStatements()
       ]);
       stats = statsRes;
       rateLimits = rateLimitRes;
       rateLimitDrafts = Object.fromEntries(rateLimitRes.map((r) => [r.key, String(r.value)]));
       users = usersRes;
       roleDrafts = Object.fromEntries(usersRes.items.map((u) => [u.id, u.role]));
-      await loadAuditEvents();
+      // The audit trail is admin-only — a moderator loading it would 403
+      // and (via the catch below) lock them out of the whole page.
+      if (isAdmin) {
+        await loadAuditEvents();
+      }
     } catch (e) {
       if (e instanceof ApiError && e.status === 403) {
         unauthorized = true;
@@ -287,7 +331,9 @@
     role_changed: 'Role change',
     rate_limit_updated: 'Rate limit updated',
     admin_password_reset: 'Password reset (admin)',
-    password_changed: 'Password changed'
+    password_changed: 'Password changed',
+    statement_closed: 'Statement closed',
+    statement_reopened: 'Statement reopened'
   };
 
   function actionLabel(action: string): string {
@@ -305,6 +351,10 @@
         return 'temporary password issued (shown once)';
       case 'password_changed':
         return String(d.method ?? 'changed');
+      case 'statement_closed':
+        return String(d.reason ?? '?');
+      case 'statement_reopened':
+        return d.closed_reason ? `cleared: ${String(d.closed_reason)}` : '—';
       default: {
         const text = JSON.stringify(d);
         return text === '{}' || text === 'null' ? '—' : text;
@@ -343,6 +393,109 @@
     reloadAudit();
   }
 
+  // ---------------------------------------------------------------- statements tooling (Phase 18)
+
+  async function loadStatements(): Promise<Page<AdminStatementSummary>> {
+    const params = new URLSearchParams({ page: String(stmtPage), per_page: String(stmtPerPage) });
+    if (stmtSearch.trim()) params.set('q', stmtSearch.trim());
+    if (stmtStatusFilter !== 'all') params.set('status', stmtStatusFilter);
+    return api<Page<AdminStatementSummary>>(`/admin/statements?${params.toString()}`);
+  }
+
+  async function reloadStatements() {
+    try {
+      statements = await loadStatements();
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Failed to load statements';
+    }
+  }
+
+  function applyStmtFilter() {
+    stmtSearch = stmtSearchInput;
+    stmtPage = 1;
+    reloadStatements();
+  }
+
+  function onStmtStatusFilterChange(): void {
+    stmtPage = 1;
+    reloadStatements();
+  }
+
+  function onStmtPageChange(n: number) {
+    stmtPage = n;
+    reloadStatements();
+  }
+
+  function openClose(target: AdminStatementSummary) {
+    closeTarget = target;
+    closeReason = '';
+    closeError = null;
+    closeOpen = true;
+  }
+
+  function closeCloseModal() {
+    closeTarget = null;
+    closeReason = '';
+    closeError = null;
+    closeOpen = false;
+  }
+
+  async function doClose() {
+    if (!closeTarget || closeBusy) return;
+    const reason = closeReason.trim();
+    if (!reason) {
+      closeError = 'A reason is required — it is the moderation record for the takedown.';
+      return;
+    }
+    if (reason.length > 500) {
+      closeError = 'Reason must be at most 500 characters.';
+      return;
+    }
+    closeBusy = true;
+    closeError = null;
+    try {
+      await api(`/admin/statements/${closeTarget.id}/close`, {
+        method: 'POST',
+        body: { reason }
+      });
+      notice = `Statement “${closeTarget.title}” closed.`;
+      closeCloseModal();
+      await Promise.all([reloadStatements(), isAdmin ? reloadAudit() : Promise.resolve()]);
+    } catch (e) {
+      closeError = e instanceof Error ? e.message : 'Failed to close the statement';
+    } finally {
+      closeBusy = false;
+    }
+  }
+
+  async function reopen(target: AdminStatementSummary) {
+    if (!confirm(`Reopen “${target.title}”? It returns to the public surface immediately.`)) {
+      return;
+    }
+    stmtBusyId = target.id;
+    error = null;
+    notice = null;
+    try {
+      await api(`/admin/statements/${target.id}/reopen`, { method: 'POST' });
+      notice = `Statement “${target.title}” reopened.`;
+      await Promise.all([reloadStatements(), isAdmin ? reloadAudit() : Promise.resolve()]);
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Failed to reopen the statement';
+    } finally {
+      stmtBusyId = null;
+    }
+  }
+
+  function stmtStatusTone(row: AdminStatementSummary): Tone {
+    if (row.closed_at) return 'warning';
+    return row.status === 'published' ? 'success' : 'neutral';
+  }
+
+  function stmtStatusLabel(row: AdminStatementSummary): string {
+    if (row.closed_at) return 'Closed';
+    return row.status;
+  }
+
   const usersTotalPages = $derived(users ? Math.max(1, Math.ceil(users.total / users.per_page)) : 1);
   const auditTotalPages = $derived(
     auditEvents ? Math.max(1, Math.ceil(auditEvents.total / auditEvents.per_page)) : 1
@@ -351,6 +504,10 @@
   // Users table columns depend on the role (password actions are admin-only).
   const visibleUserColumns = $derived(
     isAdmin ? USERS_COLUMNS : USERS_COLUMNS.filter((c) => c.key !== 'password')
+  );
+
+  const stmtTotalPages = $derived(
+    statements ? Math.max(1, Math.ceil(statements.total / statements.per_page)) : 1
   );
 </script>
 
@@ -366,8 +523,8 @@
 {:else}
   <h1>Admin</h1>
   <p class="muted">
-    Jobs/submissions overview, rate limits (audited), role management, password resets, and the
-    recent-activity trail.
+    Jobs/submissions overview, rate limits (audited), role management, password resets, statement
+    moderation, and the recent-activity trail.
     {#if isModerator}Read-only — admin-only actions are hidden.{/if}
   </p>
 
@@ -528,9 +685,104 @@
       <Pagination bind:page={usersPage} pageCount={usersTotalPages} onchange={onUsersPageChange} label="User pages" />
     {/if}
 
+    <h2>Statements</h2>
+    <p class="muted audit-intro">
+      Moderation tooling: search, close (takedown) and reopen statements. Closing removes a
+      statement from the public surface — owners keep their views and results. Every close/reopen
+      is audited.
+    </p>
+    <div class="stmt-filter">
+      <div class="stmt-filter-field">
+        <Input
+          bind:value={stmtSearchInput}
+          label="Search by title"
+          type="text"
+          placeholder="e.g. two sums"
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              applyStmtFilter();
+            }
+          }}
+        />
+      </div>
+      <div class="stmt-filter-field stmt-filter-status">
+        <Select
+          options={STMT_STATUS_FILTERS}
+          bind:value={stmtStatusFilter}
+          label="Status filter"
+          onchange={onStmtStatusFilterChange}
+        />
+      </div>
+      <Button variant="secondary" size="sm" onclick={applyStmtFilter}>Apply</Button>
+    </div>
+
+    {#if statements && statements.items.length === 0}
+      <Card><p class="muted empty-note">No statements match this search/filter.</p></Card>
+    {:else if statements}
+      <Card>
+        <div class="table-scroll">
+          <Table columns={STATEMENTS_COLUMNS} rows={statements.items} rowKey={(s) => s.id}>
+            {#snippet cell(s)}
+              <td>
+                {#if s.closed_at}
+                  {s.title}
+                  <div class="muted rate-key">{s.slug}</div>
+                {:else}
+                  <a href={`/statements/${s.slug}`}>{s.title}</a>
+                  <div class="muted rate-key">{s.slug}</div>
+                {/if}
+              </td>
+              <td>
+                <span class="stmt-status-cell">
+                  <Badge tone={stmtStatusTone(s)}>{stmtStatusLabel(s)}</Badge>
+                  {#if s.curation_status === 'approved'}
+                    <Badge tone="success">Curated</Badge>
+                  {:else if s.curation_status === 'pending'}
+                    <Badge tone="info">Pending</Badge>
+                  {:else if s.curation_status === 'rejected'}
+                    <Badge tone="danger">Rejected</Badge>
+                  {/if}
+                </span>
+              </td>
+              <td class="muted">{s.author_handle}</td>
+              <td class="subs-cell">{s.submission_count}</td>
+              <td class="muted small-cell">
+                {#if s.closed_at}
+                  {new Date(s.closed_at).toLocaleString()}
+                  {#if s.closed_by_handle}· by {s.closed_by_handle}{/if}
+                  {#if s.closed_reason}<div class="closed-reason">{s.closed_reason}</div>{/if}
+                {:else}
+                  —
+                {/if}
+              </td>
+              <td>
+                {#if s.closed_at}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={stmtBusyId === s.id}
+                    onclick={() => reopen(s)}
+                  >
+                    {stmtBusyId === s.id ? 'Reopening…' : 'Reopen'}
+                  </Button>
+                {:else}
+                  <Button variant="danger" size="sm" onclick={() => openClose(s)}>Close</Button>
+                {/if}
+              </td>
+            {/snippet}
+          </Table>
+        </div>
+      </Card>
+
+      <Pagination bind:page={stmtPage} pageCount={stmtTotalPages} onchange={onStmtPageChange} label="Statement pages" />
+    {/if}
+
+    {#if isAdmin}
     <h2>Recent activity</h2>
     <p class="muted audit-intro">
-      Privileged mutations: role changes, rate-limit edits, password resets.
+      Privileged mutations: role changes, rate-limit edits, password resets, statement
+      closes/reopens.
     </p>
     <div class="audit-filter">
       <div class="audit-filter-field">
@@ -571,6 +823,7 @@
 
       <Pagination bind:page={auditPage} pageCount={auditTotalPages} onchange={onAuditPageChange} label="Audit event pages" />
     {/if}
+    {/if}
   {/if}
 
   {#if resetTarget}
@@ -609,6 +862,37 @@
           <Button onclick={closeReset}>Done</Button>
         </div>
       {/if}
+    </Modal>
+  {/if}
+
+  {#if closeTarget}
+    <Modal
+      bind:open={closeOpen}
+      title={`Close “${closeTarget.title}”?`}
+      dismissible={!closeBusy}
+      onclose={closeCloseModal}
+    >
+      <p class="muted reset-copy">
+        The statement disappears from browse, public detail and new submissions — the owner
+        keeps their views and results. A moderator can reopen it at any time. This action is
+        audited.
+      </p>
+      <Textarea
+        bind:value={closeReason}
+        label="Reason (required — recorded in the audit trail)"
+        rows={3}
+        placeholder="Why is this statement being taken down?"
+        disabled={closeBusy}
+      />
+      {#if closeError}
+        <Alert tone="danger">{closeError}</Alert>
+      {/if}
+      <div class="reset-actions">
+        <Button variant="secondary" onclick={closeCloseModal} disabled={closeBusy}>Cancel</Button>
+        <Button variant="danger" onclick={doClose} disabled={closeBusy}>
+          {closeBusy ? 'Closing…' : 'Close statement'}
+        </Button>
+      </div>
     </Modal>
   {/if}
 {/if}
@@ -675,6 +959,33 @@
   .audit-filter-field {
     max-width: 220px;
     flex: 1;
+  }
+  .stmt-filter {
+    display: flex;
+    gap: var(--space-2);
+    align-items: flex-end;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .stmt-filter-field {
+    max-width: 220px;
+    flex: 1;
+  }
+  .stmt-filter-status {
+    max-width: 180px;
+  }
+  .stmt-status-cell {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .closed-reason {
+    margin-top: 2px;
+    max-width: 260px;
+  }
+  .subs-cell {
+    text-align: right;
   }
   .time-cell {
     font-size: 0.82rem;

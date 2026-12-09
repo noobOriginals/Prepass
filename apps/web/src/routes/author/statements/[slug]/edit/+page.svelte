@@ -26,6 +26,9 @@
   const curatedApproved = $derived(
     stmt?.category === 'curated' && stmt?.curation_status === 'approved'
   );
+  // Phase 18: closed is carried by closed_at, not by the status value —
+  // a closed statement keeps status = 'published'.
+  const stmtClosed = $derived(!!stmt?.closed_at);
 
   onMount(async () => {
     if (!getToken()) {
@@ -87,7 +90,11 @@
     <div>
       <h1 class="edit-title">{stmt.title}</h1>
       <p class="edit-badges">
-        <Badge tone={stmt.status === 'published' ? 'success' : 'neutral'}>{stmt.status}</Badge>
+        {#if stmt.closed_at}
+          <Badge tone="warning">Closed</Badge>
+        {:else}
+          <Badge tone={stmt.status === 'published' ? 'success' : 'neutral'}>{stmt.status}</Badge>
+        {/if}
         <Badge tone={stmt.category === 'curated' ? 'success' : 'warning'}>
           {stmt.category === 'curated' ? 'Curator-verified' : 'Not curator-verified'}
         </Badge>
@@ -108,9 +115,19 @@
         </Button>
       </div>
     {:else}
-      <Button variant="secondary" href={`/statements/${stmt.slug}`}>View published</Button>
+      <Button variant="secondary" href={`/statements/${stmt.slug}`}>
+        {stmtClosed ? 'View' : 'View published'}
+      </Button>
     {/if}
   </div>
+
+  {#if stmtClosed}
+    <Alert tone="warning" title="This statement is closed">
+      A moderator took it down: it no longer appears in browse and does not accept new
+      submissions{stmt?.closed_reason ? ` — reason: ${stmt.closed_reason}` : ''}. You keep
+      access to it (and to your results); only a moderator can reopen it.
+    </Alert>
+  {/if}
 
   {#if curationPending}
     <Alert tone="info" title="Curation in progress">

@@ -5,6 +5,15 @@
 //! Author views include everything and are owner-only; the slug that
 //! identifies a statement is never guessable enough to be safe anyway, and
 //! a non-owner receives the same 404 as a missing statement.
+//!
+//! Lifecycle (Phase 18): draft → published → closed. **Closed is NOT a
+//! `status` value** — it is represented by `statements.closed_at IS NOT NULL`
+//! (the columns were planted inert by migration 0007; no migration is
+//! needed). A closed statement was published when it was closed, so it keeps
+//! `status = 'published'` and the close fields carry the moderation state.
+//! Closed statements vanish from the public surfaces (browse, public detail,
+//! new submissions, reference solutions) while the OWNER keeps access
+//! (author views, results, and the public detail served owner-only).
 
 use axum::{
     extract::{Path, Query, State},
@@ -48,6 +57,10 @@ struct StatementRow {
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     author_handle: String,
+    /// Phase 18 close lifecycle: `closed_at IS NOT NULL` means closed (the
+    /// statement keeps its `status` value — see the module docs).
+    closed_at: Option<DateTime<Utc>>,
+    closed_reason: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -62,6 +75,7 @@ struct SummaryRow {
     author_handle: String,
     created_at: DateTime<Utc>,
     hidden_subtask_count: i64,
+    closed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -88,7 +102,7 @@ struct SubtaskRow {
 
 const SUMMARY_SELECT: &str = "
     SELECT s.slug, s.title, s.language, s.io_mode, s.category, s.curation_status, s.status,
-           u.handle AS author_handle, s.created_at,
+           u.handle AS author_handle, s.created_at, s.closed_at,
            (SELECT COUNT(*)::bigint FROM subtasks st WHERE st.statement_id = s.id AND st.hidden AND st.is_current) AS hidden_subtask_count
     FROM statements s
     JOIN users u ON u.id = s.author_id
@@ -97,7 +111,8 @@ const SUMMARY_SELECT: &str = "
 const DETAIL_SELECT: &str = "
     SELECT s.id, s.slug, s.title, s.statement_md, s.language, s.io_mode, s.category,
            s.curation_status, s.status, s.author_id, s.reference_solutions,
-           s.created_at, s.updated_at, u.handle AS author_handle
+           s.created_at, s.updated_at, u.handle AS author_handle,
+           s.closed_at, s.closed_reason
     FROM statements s
     JOIN users u ON u.id = s.author_id
 ";
@@ -161,6 +176,7 @@ fn summary_dto(row: &SummaryRow) -> StatementSummary {
         author_handle: row.author_handle.clone(),
         created_at: row.created_at,
         hidden_subtask_count: row.hidden_subtask_count,
+        closed_at: row.closed_at,
     }
 }
 
@@ -202,6 +218,8 @@ fn author_dto(row: &StatementRow, subtasks: Vec<SubtaskRow>) -> Result<AuthorSta
         created_at: row.created_at,
         updated_at: row.updated_at,
         subtasks,
+        closed_at: row.closed_at,
+        closed_reason: row.closed_reason.clone(),
     })
 }
 
@@ -271,6 +289,10 @@ pub struct ListQuery {
 }
 
 /// GET /api/statements — public browse list of published statements.
+///
+/// Phase 18: closed statements are excluded — a takedown removes the
+/// statement from the public surface entirely (the owner still sees it in
+/// their author list, with the closed indication).
 pub async fn list_statements(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
@@ -278,7 +300,7 @@ pub async fn list_statements(
     let pagination = Pagination::new(query.page, query.per_page)?;
 
     let items = sqlx::query_as::<_, SummaryRow>(&format!(
-        "{SUMMARY_SELECT} WHERE s.status = 'published' AND ($1::statement_category IS NULL OR s.category = $1) ORDER BY s.created_at DESC, s.id DESC LIMIT $2 OFFSET $3"
+        "{SUMMARY_SELECT} WHERE s.status = 'published' AND s.closed_at IS NULL AND ($1::statement_category IS NULL OR s.category = $1) ORDER BY s.created_at DESC, s.id DESC LIMIT $2 OFFSET $3"
     ))
     .bind(query.category)
     .bind(pagination.limit())
@@ -288,7 +310,7 @@ pub async fn list_statements(
     .map_err(ApiError::internal)?;
 
     let total = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM statements s WHERE s.status = 'published' AND ($1::statement_category IS NULL OR s.category = $1)",
+        "SELECT COUNT(*) FROM statements s WHERE s.status = 'published' AND s.closed_at IS NULL AND ($1::statement_category IS NULL OR s.category = $1)",
     )
     .bind(query.category)
     .fetch_one(&state.pool)
@@ -307,18 +329,37 @@ pub async fn list_statements(
 ///
 /// Built explicitly from the public DTO: hidden subtasks, evaluator sources
 /// and reference solutions never leave the server on this path.
+///
+/// Phase 18 close rule: a CLOSED statement vanishes from the public surface
+/// — 404 for everyone except its owner. The endpoint authenticates
+/// best-effort (a missing/invalid token is simply anonymous): the owner gets
+/// the detail with `closed_at`/`closed_reason` set (the closed indication on
+/// their statement page); any other caller gets the same 404 as a missing
+/// statement (existence is not leaked). Drafts stay hidden as before.
 pub async fn get_statement(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(slug): Path<String>,
 ) -> Result<Json<StatementDetail>, ApiError> {
-    let row = sqlx::query_as::<_, StatementRow>(&format!(
-        "{DETAIL_SELECT} WHERE s.slug = $1 AND s.status = 'published'"
-    ))
-    .bind(&slug)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(ApiError::internal)?
-    .ok_or_else(|| ApiError::NotFound("statement not found".to_string()))?;
+    let row = sqlx::query_as::<_, StatementRow>(&format!("{DETAIL_SELECT} WHERE s.slug = $1"))
+        .bind(&slug)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::NotFound("statement not found".to_string()))?;
+
+    if row.status != StatementStatus::Published {
+        return Err(ApiError::NotFound("statement not found".to_string()));
+    }
+
+    if row.closed_at.is_some() {
+        let is_owner = crate::auth::AuthUser::optional_from_headers(&state, &headers)
+            .await
+            .is_some_and(|caller| caller.id() == row.author_id);
+        if !is_owner {
+            return Err(ApiError::NotFound("statement not found".to_string()));
+        }
+    }
 
     let example_row = sqlx::query_as::<_, SubtaskRow>(&format!(
         "{SUBTASK_SELECT} AND statement_id = $1 AND is_example = true"
@@ -357,6 +398,8 @@ pub async fn get_statement(
         created_at: row.created_at,
         updated_at: row.updated_at,
         example,
+        closed_at: row.closed_at,
+        closed_reason: row.closed_reason,
     }))
 }
 
@@ -634,6 +677,10 @@ pub async fn update_my_statement(
 }
 
 /// POST /api/author/statements/{slug}/publish — draft → published (owner only).
+///
+/// Phase 18: this is also the REPUBLISH path after an unpublish (draft →
+/// published again). A closed statement cannot be republished by its owner —
+/// only a moderator can reopen it (clearing the close fields).
 pub async fn publish_my_statement(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -642,12 +689,25 @@ pub async fn publish_my_statement(
     let caller = AuthUser::from_headers(&state, &headers).await?;
     let row = load_own_statement(&state, &caller, &slug).await?;
 
+    // Closed check first: a closed statement keeps `status = 'published'`
+    // (the close is carried by closed_at), so the status match below would
+    // otherwise report the misleading "already published".
+    if row.closed_at.is_some() {
+        return Err(ApiError::Conflict(
+            "statement is closed — a moderator must reopen it before it can be published"
+                .to_string(),
+        ));
+    }
+
     match row.status {
         StatementStatus::Published => {
             return Err(ApiError::Conflict(
                 "statement is already published".to_string(),
             ));
         }
+        // Defensive: no code path writes status = 'closed' (the close
+        // lifecycle is closed_at-based since Phase 18), but the enum value
+        // exists in the DB and legacy rows could carry it.
         StatementStatus::Closed => {
             return Err(ApiError::Conflict(
                 "closed statements cannot be published".to_string(),
@@ -661,6 +721,54 @@ pub async fn publish_my_statement(
                 .map_err(ApiError::internal)?;
         }
     }
+
+    let row = load_own_statement(&state, &caller, &slug).await?;
+    author_view(&state, &row).await.map(Json)
+}
+
+/// POST /api/author/statements/{slug}/unpublish — published → draft (owner
+/// only). The inverse of publish; this is the author's takedown lever.
+///
+/// Phase 18 rules:
+///   * **Curation is untouched.** Pending curation requests stay pending
+///     (the curator's approve then answers a clear 409 — "statement is
+///     unpublished — the author must republish it"); a curated + approved
+///     statement keeps its curation fields. The Phase 17 demote rule stays
+///     content-based: editing the resulting draft+curated+approved statement
+///     still demotes it (the edit invalidates the attestation).
+///   * 409 when the statement is already a draft (nothing to unpublish) or
+///     closed (a closed statement is a moderator decision — the author
+///     cannot unpublish it; only a reopen can bring it back to unpublishable).
+///   * Non-owners get 404 — the same existence-hiding convention as every
+///     other author endpoint (publish/delete/edit).
+pub async fn unpublish_my_statement(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+) -> Result<Json<AuthorStatement>, ApiError> {
+    let caller = AuthUser::from_headers(&state, &headers).await?;
+    let row = load_own_statement(&state, &caller, &slug).await?;
+
+    if row.closed_at.is_some() {
+        return Err(ApiError::Conflict(
+            "statement is closed — a moderator must reopen it before it can be unpublished"
+                .to_string(),
+        ));
+    }
+
+    if row.status != StatementStatus::Published {
+        return Err(ApiError::Conflict(
+            "statement is not published — nothing to unpublish".to_string(),
+        ));
+    }
+
+    // Only the lifecycle status flips — category/curation_status are
+    // deliberately untouched (see the doc comment above).
+    sqlx::query("UPDATE statements SET status = 'draft' WHERE id = $1")
+        .bind(row.id)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
 
     let row = load_own_statement(&state, &caller, &slug).await?;
     author_view(&state, &row).await.map(Json)

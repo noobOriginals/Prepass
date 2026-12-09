@@ -44,3 +44,8 @@ pub const ACTION_ROLE_CHANGED: &str = "role_changed";
 pub const ACTION_RATE_LIMIT_UPDATED: &str = "rate_limit_updated";
 pub const ACTION_ADMIN_PASSWORD_RESET: &str = "admin_password_reset";
 pub const ACTION_PASSWORD_CHANGED: &str = "password_changed";
+// Phase 18 — statement takedown tooling (target_type "statement";
+// statement_closed carries `{reason}`, statement_reopened the
+// `{closed_reason}` that was cleared).
+pub const ACTION_STATEMENT_CLOSED: &str = "statement_closed";
+pub const ACTION_STATEMENT_REOPENED: &str = "statement_reopened";

@@ -161,6 +161,15 @@
     <a href={`/statements/${submission.statement.slug}`}>{submission.statement.title}</a> · {submission.language.toUpperCase()} · submitted {formatDate(submission.created_at)}
   </p>
 
+  {#if submission.statement.closed_at}
+    <Alert tone="warning" title="This statement is closed">
+      A moderator took it down — it no longer appears in browse and does not accept new
+      submissions{submission.statement.closed_reason
+        ? ` — reason: ${submission.statement.closed_reason}`
+        : ''}. Your results remain available here.
+    </Alert>
+  {/if}
+
   {#if submission.statement.category === 'user_uploaded'}
     <Alert tone="warning">
       <strong>Not curator-verified.</strong> This statement was created by <strong>{submission.statement.author_handle}</strong> and has not been reviewed by a curator. Prepass and curators assume no liability for its content, scoring, or outcomes.
@@ -279,7 +288,9 @@
   </div>
 
   <div class="results-actions">
-    <Button href={`/statements/${submission.statement.slug}/submit`}>Submit again</Button>
+    {#if !submission.statement.closed_at}
+      <Button href={`/statements/${submission.statement.slug}/submit`}>Submit again</Button>
+    {/if}
     <Button variant="secondary" href="/submissions">My submissions</Button>
     <Button variant="ghost" href={`/statements/${submission.statement.slug}`}>View statement</Button>
   </div>

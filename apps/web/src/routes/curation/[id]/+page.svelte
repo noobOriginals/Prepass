@@ -109,6 +109,15 @@
 
   const example = $derived(stmt ? stmt.subtasks.find((s) => s.is_example) : null);
   const hidden = $derived(stmt ? stmt.subtasks.filter((s) => !s.is_example) : []);
+
+  // Phase 18: the author can unpublish (or a moderator can close) a
+  // statement while its request is pending — unpublish deliberately leaves
+  // curation untouched. Approval then 409s until the statement is
+  // published + open again; rejection stays open (it is feedback, not a
+  // public act). The banners below mirror those API rules.
+  const stmtClosed = $derived(!!stmt?.closed_at);
+  const stmtUnpublished = $derived(!!stmt && stmt.status !== 'published');
+  const approveBlocked = $derived(stmtClosed || stmtUnpublished);
 </script>
 
 <svelte:head><title>{stmt?.title ?? 'Curation request'} — Prepass</title></svelte:head>
@@ -143,6 +152,19 @@
   <p class="muted req-meta">
     by {stmt.author_handle} · {stmt.language.toUpperCase()} · {stmt.io_mode} I/O · submitted {formatDate(detail.request.created_at)}
   </p>
+
+  {#if stmtClosed}
+    <Alert tone="warning" title="This statement is closed">
+      A moderator took it down while this request was pending — it cannot be approved in
+      this state{stmt?.closed_reason ? ` (reason: ${stmt.closed_reason})` : ''}. A
+      reopening would bring the approve path back; rejecting with feedback still works.
+    </Alert>
+  {:else if stmtUnpublished}
+    <Alert tone="warning" title="Statement unpublished since review">
+      The author unpublished this statement while the request was pending — republish
+      required to approve. Rejecting with feedback still works.
+    </Alert>
+  {/if}
 
   {#if stmt.category === 'user_uploaded'}
     <Alert tone="warning">
@@ -273,10 +295,15 @@
           <Alert tone="danger">{formError}</Alert>
         {/if}
         <p class="muted decision-help">
-          Rejection requires a note — it is the feedback the author sees. Approval is blocked until the auto-check passes.
+          Rejection requires a note — it is the feedback the author sees. Approval is blocked until the auto-check passes{approveBlocked
+            ? ' — and until the statement is published and open again'
+            : ''}.
         </p>
         <div class="decision-actions">
-          <Button disabled={busy || detail.request.reference_solution_passed !== true} onclick={() => decide('approve')}>
+          <Button
+            disabled={busy || detail.request.reference_solution_passed !== true || approveBlocked}
+            onclick={() => decide('approve')}
+          >
             Approve — promote to Curated
           </Button>
           <Button variant="danger" disabled={busy} onclick={() => decide('reject')}>

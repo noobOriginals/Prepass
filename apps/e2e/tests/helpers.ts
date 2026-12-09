@@ -44,6 +44,16 @@ export function curationIdentity(suffix: string): RunIdentity {
   };
 }
 
+export function lifecycleIdentity(suffix: string): RunIdentity {
+  return {
+    email: `e2e.lifecycle.${suffix}@example.com`,
+    handle: `e2elifecycle_${suffix}`,
+    password: `e2e-password-${suffix}`,
+    slug: `e2e-lifecycle-${suffix}`,
+    title: `E2E Lifecycle ${suffix}`
+  };
+}
+
 // The seeded e2e admin (scripts/e2e.sh seeds it with SEED_ADMIN_EMAIL /
 // SEED_ADMIN_PASSWORD — defaults MUST match the script). A dedicated email
 // keeps the suite off any "real" admin account on a long-lived stack.
