@@ -22,7 +22,9 @@
 //! None of these need a real Docker daemon or Postgres — they run in every
 //! `make test` / `make test-judging` invocation.
 
-use prepass_worker::docker::{dir_size_bytes, run_sandbox, SandboxParams};
+use prepass_worker::docker::{
+    dir_size_bytes, run_sandbox, SandboxError, SandboxOutcome, SandboxParams,
+};
 use prepass_worker::runtime::{
     is_available, probe, registered_runtimes, RUNTIME_RUNC, RUNTIME_RUNSC,
 };
@@ -50,6 +52,68 @@ fn make_executable(path: &Path) {
     }
 }
 
+/// Write an executable script ATOMICALLY: to a temp name in the same dir,
+/// chmod 755, then rename to the final path. On overlayfs (GitHub runners)
+/// a freshly written file can transiently return ETXTBSY ("Text file busy")
+/// when exec'd; a file that is never written under its final name removes
+/// that race entirely (CI run 48193156710 flaked this way).
+fn write_executable_script(dir: &Path, name: &str, content: &str) {
+    let tmp = dir.join(format!("{name}.tmp.{}", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&tmp, content).unwrap();
+    make_executable(&tmp);
+    std::fs::rename(&tmp, dir.join(name)).unwrap();
+}
+
+/// True for the transient exec failures seen on overlayfs right after a
+/// file is created: ETXTBSY (os error 26, "Text file busy") and EACCES
+/// (os error 13, "Permission denied").
+fn is_transient_exec_err(msg: &str) -> bool {
+    msg.contains("Text file busy")
+        || msg.contains("os error 26")
+        || msg.contains("Permission denied")
+        || msg.contains("os error 13")
+}
+
+/// Belt-and-suspenders retry around a read-only fake-docker call (the
+/// primary fix is the write-then-rename in `write_executable_script`):
+/// exec of a freshly created script can transiently fail with
+/// ETXTBSY/EACCES on overlayfs. Bounded — 5 attempts, 20 ms apart.
+fn retry_transient_exec<T>(op: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt < 5 && is_transient_exec_err(&e) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `run_sandbox` with the same bounded transient-exec retry for the
+/// async spawn sites. ONLY spawn-phase errors carrying the ETXTBSY/EACCES
+/// markers are retried (no container exists after such a failure, so the
+/// retry is safe); anything else propagates immediately.
+async fn run_sandbox_de_flaked(
+    docker_bin: &str,
+    params: &SandboxParams<'_>,
+) -> Result<SandboxOutcome, SandboxError> {
+    let mut attempt = 0;
+    loop {
+        match run_sandbox(docker_bin, params).await {
+            Err(e @ SandboxError::Spawn(_))
+                if attempt < 5 && is_transient_exec_err(&e.to_string()) =>
+            {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// A fake docker CLI whose `info --format {{json .Runtimes}}` prints
 /// `runtimes_json` and exits with `info_rc` (stderr = `info_stderr`).
 struct FakeInfoDocker {
@@ -59,10 +123,10 @@ struct FakeInfoDocker {
 impl FakeInfoDocker {
     fn new(runtimes_json: &str, info_rc: i32, info_stderr: &str) -> FakeInfoDocker {
         let dir = tmpdir("info");
-        let script = dir.join("docker");
-        std::fs::write(
-            &script,
-            format!(
+        write_executable_script(
+            &dir,
+            "docker",
+            &format!(
                 r#"#!/bin/sh
 if [ "$1" = "info" ]; then
   printf '%s' '{runtimes}'
@@ -77,14 +141,27 @@ exit 0
                 rc = info_rc,
                 stderr = info_stderr,
             ),
-        )
-        .unwrap();
-        make_executable(&script);
+        );
         FakeInfoDocker { dir }
     }
 
     fn bin(&self) -> String {
         self.dir.join("docker").to_string_lossy().to_string()
+    }
+
+    // The retry-wrapped call sites (see `retry_transient_exec`): identical
+    // semantics, bounded retry on the overlayfs ETXTBSY/EACCES exec race.
+
+    fn registered(&self) -> Result<Vec<String>, String> {
+        retry_transient_exec(|| registered_runtimes(&self.bin()))
+    }
+
+    fn probe(&self, runtime: &str) -> Result<(), String> {
+        retry_transient_exec(|| probe(&self.bin(), runtime))
+    }
+
+    fn is_available(&self, runtime: &str) -> Result<bool, String> {
+        retry_transient_exec(|| is_available(&self.bin(), runtime))
     }
 }
 
@@ -109,10 +186,10 @@ impl FakeRunDocker {
         let dir = tmpdir("run");
         let log = dir.join("calls.log");
         let kill_marker = dir.join("killed.flag");
-        let script = dir.join("docker");
-        std::fs::write(
-            &script,
-            format!(
+        write_executable_script(
+            &dir,
+            "docker",
+            &format!(
                 r#"#!/bin/sh
 printf '%s\n' "$@" >> {log}
 printf '===CALL===\n' >> {log}
@@ -150,9 +227,7 @@ esac
                 ticks = wait_max_ticks,
                 marker = kill_marker.display(),
             ),
-        )
-        .unwrap();
-        make_executable(&script);
+        );
         FakeRunDocker {
             dir,
             log,
@@ -202,12 +277,16 @@ const RUNTIMES_RUNC_ONLY: &str =
 #[test]
 fn probe_accepts_every_registered_runtime() {
     let docker = FakeInfoDocker::new(RUNTIMES_BOTH, 0, "");
-    let registered = registered_runtimes(&docker.bin()).expect("info must succeed");
+    let registered = docker.registered().expect("info must succeed");
     assert!(registered.iter().any(|r| r == RUNTIME_RUNC));
     assert!(registered.iter().any(|r| r == RUNTIME_RUNSC));
-    probe(&docker.bin(), RUNTIME_RUNC).expect("runc is registered — probe must pass");
-    probe(&docker.bin(), RUNTIME_RUNSC).expect("runsc is registered — probe must pass");
-    assert!(is_available(&docker.bin(), RUNTIME_RUNSC).unwrap());
+    docker
+        .probe(RUNTIME_RUNC)
+        .expect("runc is registered — probe must pass");
+    docker
+        .probe(RUNTIME_RUNSC)
+        .expect("runsc is registered — probe must pass");
+    assert!(docker.is_available(RUNTIME_RUNSC).unwrap());
 }
 
 #[test]
@@ -215,8 +294,9 @@ fn probe_runsc_missing_fails_fast_with_install_guidance() {
     // The security-critical path: runsc configured but NOT registered.
     // The worker must refuse to start — never fall back to runc silently.
     let docker = FakeInfoDocker::new(RUNTIMES_RUNC_ONLY, 0, "");
-    let err =
-        probe(&docker.bin(), RUNTIME_RUNSC).expect_err("runsc is NOT registered — probe must fail");
+    let err = docker
+        .probe(RUNTIME_RUNSC)
+        .expect_err("runsc is NOT registered — probe must fail");
     assert!(
         err.contains("no silent fallback"),
         "guidance must state the no-fallback contract: {err}"
@@ -234,8 +314,10 @@ fn probe_runsc_missing_fails_fast_with_install_guidance() {
         "guidance must name what IS registered: {err}"
     );
     // runc itself is fine; only the configured runtime matters.
-    probe(&docker.bin(), RUNTIME_RUNC).expect("runc is registered — probe must pass");
-    assert!(!is_available(&docker.bin(), RUNTIME_RUNSC).unwrap());
+    docker
+        .probe(RUNTIME_RUNC)
+        .expect("runc is registered — probe must pass");
+    assert!(!docker.is_available(RUNTIME_RUNSC).unwrap());
 }
 
 #[test]
@@ -244,12 +326,13 @@ fn probe_daemon_reporting_no_runtimes_says_so() {
     // the fail-fast message must not misreport the registry contents.
     for payload in ["null", ""] {
         let docker = FakeInfoDocker::new(payload, 0, "");
-        let registered = registered_runtimes(&docker.bin()).expect("info must succeed");
+        let registered = docker.registered().expect("info must succeed");
         assert!(
             registered.is_empty(),
             "payload {payload:?} must yield no runtimes"
         );
-        let err = probe(&docker.bin(), RUNTIME_RUNC)
+        let err = docker
+            .probe(RUNTIME_RUNC)
             .expect_err("no runtimes registered — probe must fail");
         assert!(
             err.contains("(daemon reported none)"),
@@ -265,7 +348,9 @@ fn probe_daemon_unreachable_is_a_loud_error() {
         1,
         "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.",
     );
-    let err = probe(&docker.bin(), RUNTIME_RUNC).expect_err("daemon unreachable — probe must fail");
+    let err = docker
+        .probe(RUNTIME_RUNC)
+        .expect_err("daemon unreachable — probe must fail");
     assert!(err.contains("cannot probe"), "got: {err}");
     assert!(
         err.contains("Cannot connect to the Docker daemon"),
@@ -276,7 +361,9 @@ fn probe_daemon_unreachable_is_a_loud_error() {
 #[test]
 fn probe_malformed_runtimes_output_is_an_error() {
     let docker = FakeInfoDocker::new("this-is-not-json", 0, "");
-    let err = probe(&docker.bin(), RUNTIME_RUNC).expect_err("malformed output must fail");
+    let err = docker
+        .probe(RUNTIME_RUNC)
+        .expect_err("malformed output must fail");
     assert!(err.contains("cannot parse"), "got: {err}");
 }
 
@@ -322,7 +409,7 @@ async fn watchdog_kills_the_run_when_staging_exceeds_the_cap() {
     assert_eq!(expected, cap + overshoot);
 
     let start = Instant::now();
-    let outcome = run_sandbox(
+    let outcome = run_sandbox_de_flaked(
         &docker.bin(),
         &watchdog_params(&staging, &watch, cap, 20_000),
     )
@@ -376,7 +463,7 @@ async fn watchdog_does_not_fire_at_exactly_the_cap() {
     let cap = 64 * 1024u64;
     std::fs::write(watch.join("exact.bin"), vec![b'x'; cap as usize]).unwrap();
 
-    let outcome = run_sandbox(
+    let outcome = run_sandbox_de_flaked(
         &docker.bin(),
         &watchdog_params(&staging, &watch, cap, 20_000),
     )
@@ -402,9 +489,10 @@ async fn watchdog_is_disabled_when_the_cap_is_zero() {
     let watch = tmpdir("wd-watch3");
     std::fs::write(watch.join("big.bin"), vec![b'x'; 1024 * 1024]).unwrap();
 
-    let outcome = run_sandbox(&docker.bin(), &watchdog_params(&staging, &watch, 0, 20_000))
-        .await
-        .expect("run must complete");
+    let outcome =
+        run_sandbox_de_flaked(&docker.bin(), &watchdog_params(&staging, &watch, 0, 20_000))
+            .await
+            .expect("run must complete");
 
     assert_eq!(outcome.disk_exceeded, None, "cap 0 disables the watchdog");
     assert!(!docker.was_killed(), "cap 0 must never kill");
