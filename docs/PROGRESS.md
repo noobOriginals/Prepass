@@ -44,7 +44,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 9 — Sandbox hardening, gVisor support & containment | ✅ Done | `01ed51c` (+ CI fixes `48072ca`, `a4998ef`; CI-verified run `48192429116`) |
 | 10 — Sessions, throttles & admin security tooling | ✅ Done | `664df8c` |
 | 11 — Reliable queue, retries, worker scale & accurate timing | ✅ Done | `49a8010` |
-| 12 — Languages: Rust, C, Go | ✅ Done | _(this commit)_ |
+| 12 — Languages: Rust, C, Go | ✅ Done | `8fe9873` |
 
 **Next up: Phase 13 — Design system, dark mode & rich-text foundations**
 
