@@ -732,6 +732,14 @@ pub async fn publish_my_statement(
             ));
         }
         StatementStatus::Draft => {
+            // Phase 20 quality-lint gate — "surfaced before publish": bad
+            // shapes must not publish. Error-severity findings 400 with the
+            // structured findings (ApiError::LintRejected); warnings pass
+            // (documented split). Runs immediately before the flip — only
+            // statements that are actually about to publish are linted.
+            let findings = crate::lint::lint_stored_statement(&state, row.id).await?;
+            crate::lint::reject_if_blocked(&findings)?;
+
             sqlx::query("UPDATE statements SET status = 'published' WHERE id = $1")
                 .bind(row.id)
                 .execute(&state.pool)

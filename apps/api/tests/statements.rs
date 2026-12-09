@@ -102,9 +102,16 @@ async fn register_user(db: &TestDb) -> (String, String) {
 }
 
 /// A minimal valid stdin-mode statement body with one example + one hidden subtask.
+/// The title carries a unique suffix — Phase 20's quality lint BLOCKS
+/// publishing a statement whose title duplicates an existing one
+/// (case-insensitive), and several tests publish a second statement in one
+/// DB (the delete-rule tests, the edit tests).
 fn valid_statement_body() -> Value {
     json!({
-        "title": "Add two numbers",
+        "title": format!(
+            "Add two numbers-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ),
         "statement_md": "Read two integers and print their sum.",
         "language": "python",
         "io_mode": "stdin",
@@ -477,11 +484,16 @@ async fn create_generates_slug_and_dedupes() {
     };
     let (token, _handle) = register_user(&db).await;
 
-    let (s1, b1) = create_statement(&db, &token, valid_statement_body()).await;
+    // ONE body for both creates — the slug-dedupe rule keys off the same
+    // title (slug1, slug1-2, ...). Duplicate TITLES are fine at CREATE
+    // (the Phase 20 lint blocks them at PUBLISH, not at authoring).
+    let body = valid_statement_body();
+
+    let (s1, b1) = create_statement(&db, &token, body.clone()).await;
     assert_eq!(s1, StatusCode::CREATED, "body: {b1}");
     let slug1 = b1["slug"].as_str().unwrap().to_string();
 
-    let (s2, b2) = create_statement(&db, &token, valid_statement_body()).await;
+    let (s2, b2) = create_statement(&db, &token, body).await;
     assert_eq!(s2, StatusCode::CREATED, "body: {b2}");
     let slug2 = b2["slug"].as_str().unwrap().to_string();
 

@@ -450,15 +450,17 @@ async fn rate_limit_list_returns_all_seeded_keys() {
         .expect("GET /api/admin/rate-limit returns an array");
 
     // Every key seeded by the migrations is listed, with the documented
-    // defaults, sorted by key.
+    // defaults, sorted by key. (Phase 20 added the on-demand validation
+    // budget — migration 0009.)
     let by_key: serde_json::Map<String, Value> = items
         .iter()
         .map(|item| (item["key"].as_str().unwrap().to_string(), item.clone()))
         .collect();
-    assert_eq!(by_key.len(), 3, "expected the 3 seeded keys: {body}");
+    assert_eq!(by_key.len(), 4, "expected the 4 seeded keys: {body}");
     assert_eq!(by_key["submission_per_user_hour"]["value"], 15);
     assert_eq!(by_key["statement_create_per_user_hour"]["value"], 10);
     assert_eq!(by_key["curation_submit_per_user_hour"]["value"], 5);
+    assert_eq!(by_key["statement_validate_per_user_hour"]["value"], 10);
     for item in items {
         assert!(item["updated_by"].is_null(), "never modified yet: {body}");
         assert!(item["updated_at"].is_string());

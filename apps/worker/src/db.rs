@@ -394,6 +394,76 @@ pub async fn finalize_curation_check(
     Ok(())
 }
 
+// Statement validations (Phase 20) -------------------------------------------
+
+/// Finalize a validation row — the check-completed path (passed/failed).
+///
+/// FINALIZE-OWN-ROW semantics (Phase 20 review): the update targets the
+/// job's OWN row (`row_id` from the payload), NOT "the newest running row
+/// of the statement" — a requeued/recovered job finalizes the row it was
+/// enqueued for, and a stale job can never clobber a newer validation's
+/// row. Deliberately NO status guard: a startup recovery requeues the job
+/// BEFORE the Phase 8 reaper runs, and the reaper errors the rows it cannot
+/// see a job for — the requeued job then OVERWRITES the error with the real
+/// results (a worker crash mid-validation no longer loses the run).
+/// Last-writer-wins on the documented double-processing overlap window
+/// (the Phase 11 judge-run model). `detail`/`per_subtask` are the typed
+/// jsonb shapes the API decodes (check.rs `build_validation_detail` /
+/// `build_validation_per_subtask`). Returns the rows affected (0 = the row
+/// is gone — e.g. a cascade delete; not an error).
+pub async fn finalize_statement_validation(
+    pool: &sqlx::PgPool,
+    row_id: Uuid,
+    passed: bool,
+    detail: &serde_json::Value,
+    per_subtask: &serde_json::Value,
+) -> Result<u64, sqlx::Error> {
+    let status = if passed { "passed" } else { "failed" };
+    let result = sqlx::query(
+        "UPDATE statement_validations SET status = $2::statement_validation_status, \
+         passed = $3, detail = $4, per_subtask = $5, completed_at = now() \
+         WHERE id = $1",
+    )
+    .bind(row_id)
+    .bind(status)
+    .bind(passed)
+    .bind(detail)
+    .bind(per_subtask)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Fail a validation row with a reason — the queue's terminal-failure path
+/// (exhausted attempts) and the startup recovery drive it (the Phase 8
+/// reaper has its own bulk statement-status update for the
+/// queue-unaccounted class). The row reaches a terminal state with a reason
+/// (`status = 'error'`, `passed = false`, `detail.reason`) — a lost
+/// validation job fails the row, never crashes the worker, never leaves the
+/// row stuck in `running`.
+///
+/// The `status = 'running'` guard does NOT clobber a terminal result: if a
+/// duplicate job's failure path races a completed finalize (the documented
+/// double-processing overlap window), the completed result stands. Returns
+/// the rows affected (0 = the row is already terminal or gone).
+pub async fn fail_validation_row(
+    pool: &sqlx::PgPool,
+    row_id: Uuid,
+    reason: &str,
+) -> Result<u64, sqlx::Error> {
+    let detail = serde_json::json!({ "failures": [], "reason": reason });
+    let result = sqlx::query(
+        "UPDATE statement_validations SET status = 'error', passed = false, \
+         detail = $2, completed_at = now() \
+         WHERE id = $1 AND status = 'running'",
+    )
+    .bind(row_id)
+    .bind(&detail)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Resolve a relative source_file storage key into the local path, refusing
 /// absolute paths and traversal.
 ///

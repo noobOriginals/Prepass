@@ -6,10 +6,17 @@
   // Numeric draft fields are stored as STRINGS (what <input> editing produces
   // and what the kit Input binds); validate()/buildPayload() coerce with
   // Number() exactly as before, so validation messages are identical.
+  //
+  // Phase 20: (1) reference solutions are a 0..5 LIST (add/remove rows,
+  // prefilled on edit — the API already stored them; the form showed one);
+  // (2) the client lint mirror (#lib/lint.ts) runs over the draft for
+  // instant feedback — errors block the save (the server owns the real
+  // gates), warnings inform. The server remains the authority.
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { api } from '#lib/api';
   import { Alert, Badge, Button, Input, Select, Textarea, type SelectOption } from '#lib/components/ui';
+  import { lintStatementDraft, MAX_REFERENCE_SOLUTIONS, type LintDraftInput } from '#lib/lint';
   import type {
     AuthorStatement,
     ComparisonType,
@@ -34,6 +41,12 @@
     input_text: string;
     expected_output: string;
     evaluator_source: string;
+  }
+
+  /** One reference-solution draft row (Phase 20: 0..5 of them). */
+  interface RefSolutionDraft {
+    language: Language;
+    source: string;
   }
 
   const LANGUAGE_OPTIONS: SelectOption[] = [
@@ -68,13 +81,16 @@
     // lock in the UI instead of letting the author hit the 409.
     locked = false,
     // Phase 19: fired after a successful edit-mode save — the edit page
-    // bumps its revision-history refresh counter from it.
+    // bumps its revision-history refresh counter from it. Phase 20: the
+    // callback carries the UPDATED statement (the PUT response) so the
+    // page's sibling panels (validation, curation) stop rendering stale
+    // state — e.g. the Validate button's "no reference solutions" gate.
     onSaved = undefined
   }: {
     mode: 'create' | 'edit';
     statement?: AuthorStatement | null;
     locked?: boolean;
-    onSaved?: () => void;
+    onSaved?: (updated: AuthorStatement) => void;
   } = $props();
 
   let title = $state('');
@@ -82,8 +98,9 @@
   let statement_md = $state('');
   let language = $state<Language>('python');
   let io_mode = $state<IoMode>('stdin');
-  let refSolutionLang = $state<Language>('python');
-  let refSource = $state('');
+  // Phase 20: 0..5 reference solutions (the API shape already supported
+  // them; the form showed a single solution before).
+  let refSolutions = $state<RefSolutionDraft[]>([]);
   let subtasks = $state<SubtaskDraft[]>([]);
   let error = $state<string | null>(null);
   let saved = $state(false);
@@ -127,8 +144,11 @@
       statement_md = statement.statement_md;
       language = statement.language;
       io_mode = statement.io_mode;
-      refSolutionLang = statement.reference_solutions?.[0]?.language ?? statement.language;
-      refSource = statement.reference_solutions?.[0]?.source ?? '';
+      // Phase 20: prefill ALL reference solutions (the API stored up to 5).
+      refSolutions = (statement.reference_solutions ?? []).map((s) => ({
+        language: s.language,
+        source: s.source
+      }));
       subtasks = statement.subtasks.map(draftFromSubtask);
     } else {
       subtasks = [draftFor({ is_example: true }), draftFor()];
@@ -141,6 +161,18 @@
 
   function removeSubtask(i: number) {
     subtasks = subtasks.filter((_, idx) => idx !== i);
+  }
+
+  // Phase 20: reference-solution rows — new rows default to the statement
+  // language (the auto-check/validation contract: every solution runs in
+  // the statement's language; the lint flags mismatches).
+  function addRefSolution() {
+    if (refSolutions.length >= MAX_REFERENCE_SOLUTIONS) return;
+    refSolutions = [...refSolutions, { language, source: '' }];
+  }
+
+  function removeRefSolution(i: number) {
+    refSolutions = refSolutions.filter((_, idx) => idx !== i);
   }
 
   function validate(): string | null {
@@ -185,6 +217,35 @@
     return null;
   }
 
+  // Phase 20: the client lint mirror runs over the draft for instant
+  // feedback (the same rules the server checks — #lib/lint.ts). The lint
+  // input mirrors the payload: trimmed md, the draft's reference solutions,
+  // and the subtask drafts coerced with Number() exactly as buildPayload
+  // does. The server remains the authority (publish/curation gates).
+  const lintInput = $derived<LintDraftInput>({
+    statement_md: statement_md.trim(),
+    language,
+    io_mode,
+    reference_solutions: refSolutions.map((r) => ({ language: r.language, source: r.source })),
+    subtasks: subtasks.map((s, i) => ({
+      position: i,
+      is_example: s.is_example,
+      weight: Number(s.weight),
+      io_mode: null,
+      input_text: s.input_text,
+      input_files: null,
+      expected_output: s.expected_output,
+      expected_files: null,
+      time_target_ms: Number(s.time_target_ms),
+      time_limit_ms: Number(s.time_limit_ms),
+      memory_limit_mb: Number(s.memory_limit_mb),
+      comparison: s.comparison
+    }))
+  });
+  const lintFindings = $derived(lintStatementDraft(lintInput));
+  const lintErrors = $derived(lintFindings.filter((f) => f.severity === 'error'));
+  const lintWarnings = $derived(lintFindings.filter((f) => f.severity === 'warning'));
+
   function buildPayload(): CreateStatementRequest {
     const body: CreateStatementRequest = {
       title: title.trim(),
@@ -208,8 +269,13 @@
       })
     };
     if (mode === 'create' && slug.trim()) body.slug = slug.trim();
-    if (refSource.trim()) {
-      body.reference_solutions = [{ language: refSolutionLang, source: refSource }];
+    // Phase 20: every row goes (the lint blocks empty sources — the API
+    // rejects them anyway); zero rows → the field is omitted as before.
+    if (refSolutions.length > 0) {
+      body.reference_solutions = refSolutions.map((r) => ({
+        language: r.language,
+        source: r.source
+      }));
     }
     return body;
   }
@@ -223,6 +289,13 @@
       error = v;
       return;
     }
+    // Phase 20: client lint errors block the save (the mirrored rules use
+    // the same data + bounds as the server, so a client error is a server
+    // 400 — blocking here saves a round trip). Warnings never block.
+    if (lintErrors.length > 0) {
+      error = `quality lint: ${lintErrors.length} issue(s) must be fixed before saving (see the findings below)`;
+      return;
+    }
     busy = true;
     try {
       const payload = buildPayload();
@@ -230,13 +303,13 @@
         const created = await api<AuthorStatement>('/statements', { method: 'POST', body: payload });
         goto(`/author/statements/${created.slug}/edit`);
       } else if (statement) {
-        await api<AuthorStatement>(`/author/statements/${statement.slug}`, {
+        const updated = await api<AuthorStatement>(`/author/statements/${statement.slug}`, {
           method: 'PUT',
           body: payload
         });
         saved = true;
         setTimeout(() => (saved = false), 4000);
-        onSaved?.();
+        onSaved?.(updated);
       }
     } catch (e) {
       error = e instanceof Error ? e.message : 'Submission failed';
@@ -283,15 +356,35 @@
   </div>
 
   <details class="ref-details">
-    <summary>Reference solutions (optional)</summary>
+    <summary>Reference solutions (optional — up to {MAX_REFERENCE_SOLUTIONS})</summary>
     <p class="muted field-help">
-      Used by the curation auto-check. Never shown to users, even in the example subtask.
+      Used by validation and the curation auto-check (run against every subtask,
+      the example included). Never shown to users, even in the example subtask.
+      Every solution must use the statement's language.
     </p>
-    <div class="row">
-      <Select bind:value={refSolutionLang} options={LANGUAGE_OPTIONS} label="Language" />
-    </div>
-    <div class="form-field">
-      <Textarea bind:value={refSource} label="Source" rows={5} placeholder="# reference implementation" />
+    {#each refSolutions as ref, i (i)}
+      <div class="ref-row">
+        <div class="sub-head">
+          <span class="ref-label">Solution {i + 1}</span>
+          <Button variant="ghost" size="sm" onclick={() => removeRefSolution(i)}>Remove</Button>
+        </div>
+        <div class="row">
+          <Select bind:value={ref.language} options={LANGUAGE_OPTIONS} label="Language" />
+        </div>
+        <div class="form-field">
+          <Textarea bind:value={ref.source} label="Source" rows={5} placeholder="# reference implementation" />
+        </div>
+      </div>
+    {/each}
+    <div class="add-subtask">
+      <Button
+        variant="secondary"
+        size="sm"
+        disabled={refSolutions.length >= MAX_REFERENCE_SOLUTIONS}
+        onclick={addRefSolution}
+      >
+        + Add reference solution
+      </Button>
     </div>
   </details>
 
@@ -347,6 +440,27 @@
   <div class="add-subtask">
     <Button variant="secondary" onclick={addSubtask}>+ Add subtask</Button>
   </div>
+
+  {#if lintFindings.length > 0}
+    {#if lintErrors.length > 0}
+      <Alert tone="danger" title="Quality lint — {lintErrors.length} issue(s) must be fixed">
+        <ul class="lint-list">
+          {#each lintErrors as f, fi (fi)}
+            <li><code>{f.code}</code> — {f.message}</li>
+          {/each}
+        </ul>
+      </Alert>
+    {/if}
+    {#if lintWarnings.length > 0}
+      <Alert tone="warning" title="Quality lint — {lintWarnings.length} warning(s)">
+        <ul class="lint-list">
+          {#each lintWarnings as f, fi (fi)}
+            <li><code>{f.code}</code> — {f.message}</li>
+          {/each}
+        </ul>
+      </Alert>
+    {/if}
+  {/if}
 
   <div class="form-submit">
     <Button type="submit" disabled={busy || locked}>
@@ -426,5 +540,26 @@
     margin-top: 22px;
     display: flex;
     gap: 10px;
+  }
+
+  /* Phase 20: reference-solution rows + lint findings. */
+  .ref-row {
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-xl);
+    padding: var(--space-3) var(--space-4);
+    margin-top: var(--space-3);
+    background: var(--color-surface);
+  }
+  .ref-label {
+    font-size: 0.95rem;
+    font-weight: 600;
+  }
+  .lint-list {
+    margin: 6px 0 0;
+    padding-left: 18px;
+    font-size: 0.85rem;
+  }
+  .lint-list code {
+    font-size: 0.8rem;
   }
 </style>

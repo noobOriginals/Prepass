@@ -751,11 +751,13 @@ pub enum ReferenceSolutionChangeKind {
     Changed,
 }
 
-/// A reference-solution change. Solutions carry no stable id, so they are
-/// paired by LANGUAGE (first occurrence per language — the auto-check
-/// contract runs one language per statement in practice): an unpaired old
-/// solution is removed, an unpaired new one is added, a paired one with a
-/// different source is changed (see the revisions module docs).
+/// A reference-solution change. Solutions carry no stable id, so pairing is
+/// content-aware (Phase 20): solutions with the SAME language AND source on
+/// both sides pair first (a verbatim solution is the same solution —
+/// reordering or editing OTHER solutions must not mis-pair it), and the
+/// remainder pair by language (first occurrence per language): an unpaired
+/// old solution is removed, an unpaired new one is added, a paired one with
+/// a different source is changed (see the revisions module docs).
 #[derive(Debug, Clone, Serialize)]
 pub struct ReferenceSolutionChange {
     pub kind: ReferenceSolutionChangeKind,
@@ -862,6 +864,164 @@ pub struct RevisionDetail {
     /// The revision the change summary was computed against (`null` when
     /// there is none).
     pub compared_against: Option<i32>,
+}
+
+// ---------------------------------------------------------------- statement validation (Phase 20)
+
+/// Validation run status (migrations/0009 `statement_validation_status`).
+/// Postgres enum — the repo's status-column convention (submission_status,
+/// curation_decision, ...), bound as a typed sqlx value.
+///
+/// Semantics: `Running` = the job is queued/processing (`passed` is NULL);
+/// `Passed`/`Failed` = the check ran (every reference solution vs ALL
+/// subtasks); `Error` = the check could NOT complete (exhausted attempts,
+/// lost job, worker restart) — terminal and negative (`passed` is false,
+/// `detail.reason` carries why).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "statement_validation_status", rename_all = "lowercase")]
+pub enum ValidationStatus {
+    Running,
+    Passed,
+    Failed,
+    Error,
+}
+
+impl ValidationStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ValidationStatus::Running => "running",
+            ValidationStatus::Passed => "passed",
+            ValidationStatus::Failed => "failed",
+            ValidationStatus::Error => "error",
+        }
+    }
+}
+
+impl std::fmt::Display for ValidationStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One (reference solution × subtask) execution result inside
+/// `per_subtask` — the reference TIMING for one subtask by one solution.
+/// Contains no subtask inputs/expected outputs (the author authored both
+/// sides; the endpoint is owner-gated regardless).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidationSolutionRun {
+    /// 0-based index into the statement's reference_solutions list.
+    pub solution_index: i32,
+    pub language: Language,
+    pub verdict: SubtaskVerdict,
+    /// Measured in-container program time (the Phase 11 basis) — null only
+    /// when the run never executed (e.g. a compile failure).
+    pub time_ms: Option<i32>,
+    pub memory_kb: Option<i64>,
+    /// true when the reference run exceeded the subtask's time_target_ms —
+    /// a WARNING signal (the reference is slower than the target) even when
+    /// the verdict is `correct` and the validation passed.
+    pub exceeds_time_target: bool,
+}
+
+/// One subtask's validation record — position + the per-solution runs.
+/// `time_target_ms` is the subtask's target AT VALIDATION TIME (the
+/// comparison basis for `exceeds_time_target` — recorded so the result
+/// stays correct even if the statement is edited later).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidationSubtaskResult {
+    pub position: i32,
+    pub is_example: bool,
+    pub time_target_ms: i32,
+    pub results: Vec<ValidationSolutionRun>,
+}
+
+/// One failure inside `detail.failures` — which subtask, which solution,
+/// why (the verdict + the judge's diff summary).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidationFailure {
+    pub solution_index: i32,
+    pub language: Language,
+    pub position: i32,
+    pub is_example: bool,
+    pub verdict: SubtaskVerdict,
+    /// The judge's reason (diff summary / compile tail) — null when absent.
+    pub reason: Option<String>,
+}
+
+/// The structured `detail` payload of a validation run.
+///
+/// Check-completed states (passed/failed) carry `failures` (empty when
+/// passed) and `reason: null`. The error state (the check could not
+/// complete) carries an empty `failures` and the `reason` — what failed
+/// (exhausted attempts, lost job, worker restart).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidationDetail {
+    pub failures: Vec<ValidationFailure>,
+    pub reason: Option<String>,
+}
+
+/// One validation run — `GET /api/author/statements/{slug}/validation`
+/// (latest) and the `POST .../validate` response. Owner-gated ONLY (the
+/// per-subtask data is the author's own; no public endpoint reads the
+/// table). `detail`/`per_subtask` are null while running.
+#[derive(Debug, Clone, Serialize)]
+pub struct StatementValidation {
+    pub id: Uuid,
+    pub statement_id: Uuid,
+    pub status: ValidationStatus,
+    /// NULL while running; false on error (see the ValidationStatus docs).
+    pub passed: Option<bool>,
+    pub detail: Option<ValidationDetail>,
+    pub per_subtask: Option<Vec<ValidationSubtaskResult>>,
+    pub requested_by: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+// ---------------------------------------------------------------- quality lint (Phase 20)
+
+/// Lint finding severity. `Error` blocks publish and curation-submit
+/// (400 with the findings); `Warning` is advisory — surfaced, never
+/// blocking. The split is deliberate: errors are shapes that break the
+/// statement (incoherent limits, malformed files payloads, language
+/// mismatches, duplicate titles); warnings are quality signals (no
+/// reference solution yet, duplicate solutions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LintSeverity {
+    Error,
+    Warning,
+}
+
+impl LintSeverity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LintSeverity::Error => "error",
+            LintSeverity::Warning => "warning",
+        }
+    }
+}
+
+/// One quality-lint finding. `code` is a STABLE identifier mirrored by the
+/// client lint engine (apps/web/src/lib/lint.ts) — the two implementations
+/// must agree on the code vocabulary; the message is human-readable and
+/// free to evolve. `subtask_position` addresses a per-subtask finding
+/// (null for statement-level findings).
+#[derive(Debug, Clone, Serialize)]
+pub struct LintFinding {
+    pub severity: LintSeverity,
+    pub code: String,
+    pub message: String,
+    pub subtask_position: Option<i32>,
+}
+
+/// The lint report — `GET /api/author/statements/{slug}/lint` (on demand).
+/// The blocking publish/curation-submit paths 400 with the same findings
+/// (error severity only gates; see `LintSeverity`).
+#[derive(Debug, Clone, Serialize)]
+pub struct LintReport {
+    pub findings: Vec<LintFinding>,
 }
 
 // ---------------------------------------------------------------- admin (Phase 7)

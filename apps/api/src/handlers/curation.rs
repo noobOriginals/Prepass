@@ -257,6 +257,13 @@ pub async fn submit_curation_request(
         ));
     }
 
+    // Phase 20 quality-lint gate — "surfaced before curation": a bad shape
+    // must not enter the review queue (duplicate titles, incoherent limits,
+    // malformed files payloads, reference-language mismatches...). Error-
+    // severity findings 400 with the structured findings; warnings pass.
+    let findings = crate::lint::lint_stored_statement(&state, row.id).await?;
+    crate::lint::reject_if_blocked(&findings)?;
+
     // Per-user hourly submission budget (Phase 10) — each submission triggers
     // a sandbox auto-check, so the budget is tight. Checked after the
     // business rules (a 409/400 costs the caller nothing) and before the

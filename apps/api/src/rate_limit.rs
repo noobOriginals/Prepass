@@ -35,6 +35,13 @@ pub const DEFAULT_STATEMENT_CREATE: i32 = 10;
 pub const KEY_CURATION_SUBMIT: &str = "curation_submit_per_user_hour";
 pub const DEFAULT_CURATION_SUBMIT: i32 = 5;
 
+/// Config key + seeded default for on-demand statement validation (Phase
+/// 20): every validation runs the reference solutions against all subtasks
+/// in the sandbox — the same cost class as a curation submit. Seeded in
+/// migration 0009; admin-editable via the same surface.
+pub const KEY_STATEMENT_VALIDATE: &str = "statement_validate_per_user_hour";
+pub const DEFAULT_STATEMENT_VALIDATE: i32 = 10;
+
 /// Reject the caller with 429 when their hourly budget for `key` is
 /// exhausted. The limit is read from `rate_limit_configs` per check; a
 /// missing row (should not happen — migrations seed every key) falls back to
@@ -78,6 +85,7 @@ fn seeded_default(key: &str) -> i32 {
     match key {
         KEY_STATEMENT_CREATE => DEFAULT_STATEMENT_CREATE,
         KEY_CURATION_SUBMIT => DEFAULT_CURATION_SUBMIT,
+        KEY_STATEMENT_VALIDATE => DEFAULT_STATEMENT_VALIDATE,
         other => {
             tracing::error!(key = other, "no seeded default for rate-limit key");
             1

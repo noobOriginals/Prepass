@@ -52,8 +52,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 17 — Statement integrity & edit policy | ✅ Done | `38f4cec` |
 | 18 — Moderation & statement lifecycle | ✅ Done | `e51b6eb` |
 | 19 — Revision history & diffs | ✅ Done | `f1abe5e` |
+| 20 — Statement validation, quality lint & reference solutions | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 20 — Statement validation, quality lint & reference solutions**
+**Next up: Phase 21 — File-mode authoring & display**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -1905,3 +1906,220 @@ cargo test -p prepass-api --test revisions   # the phase suite alone
   makes the language pairing worth revisiting (first-to-first may mis-pair
   same-language edits); (3) the no-op-save "No content changes" headline is
   the pattern for any future "recorded but unchanged" event.
+
+### Phase 20 — Statement validation, quality lint & reference solutions — ✅ Done
+
+**Scope**: authors validate statements before curation (roadmap 2) — on-demand
+validation reusing the auto-check pipeline (reference solutions vs ALL
+subtasks, no curation request); `statement_validations` (migration 0009) +
+author polling UI; quality lint (server + client mirror) blocking
+publish/curation-submit; 0..5 reference-solution authoring UI; content-aware
+revision pairing (the Phase 19 handoff).
+
+**Done**
+- **Migration 0009 (additive)** — `statement_validations` (statement_id FK
+  CASCADE; `status` = Postgres enum `statement_validation_status`
+  running/passed/failed/error — the repo's typed-status convention;
+  `passed` NULL while running / false on error — terminal and negative;
+  `detail` + `per_subtask` jsonb; requested_by FK RESTRICT;
+  created_at/completed_at). Partial unique index `(statement_id) WHERE
+  status='running'` — one running validation per statement (the API 409
+  pre-check + the race backstop); composite `(statement_id, created_at
+  DESC)` index — the "latest per statement" polling pattern; seeds
+  `statement_validate_per_user_hour` (10). Proven staged-on-data (0001–0008
+  → rows → 0009: enum labels, index, constraint rejection, cascade) AND a
+  SQL↔Rust contract pin (the worker-shaped jsonb decodes into the API DTOs
+  — `schema.rs`).
+- **On-demand validation** — `POST /api/author/statements/{slug}/validate`
+  (owner; ≥1 reference solution or 400; 409 while one is running;
+  rate-limited — every validation is sandbox work, the Phase 6
+  curation-submit rationale; the row is created in `running` BEFORE the
+  enqueue and rolled back on enqueue failure → 503, the curation-submit
+  rollback pattern). `GET .../validation` — the LATEST row (the polling
+  endpoint; owner-only; 404 when never run). Same Redis queue, additive
+  `job_type` discriminator: the validation payload carries BOTH ids —
+  `validate_statement_id` + `validate_row_id` (the row the job
+  finalizes). **Finalize-own-row** (review fix): a requeued/recovered job
+  (recovery preserves the payload + attempt) finalizes ITS OWN row — even
+  if the startup reaper errored it first (error → real-results overwrite;
+  a worker crash mid-validation no longer loses the run) — and a stale job
+  can never clobber the author's NEWER row. Both ids are REQUIRED on the
+  validation shape (no compat fallback — validation jobs are brand-new this
+  phase; a half-shaped payload is Malformed → discard, consistent with the
+  dispatch matrix). Submission/curation payloads are byte-identical; legacy
+  payloads (no `job_type`) default to the id-field meaning (new worker +
+  old jobs work); the worker's `JobPayload::dispatch` is the full matrix
+  (unknown/mismatched combinations → discard + ack).
+- **Worker pipeline** — reuses `check.rs` (`run_reference_solutions`):
+  every solution vs ALL subtasks (**the example included** — the spec is
+  explicit), per-subtask reference timings + verdicts + `exceeds_time_target`
+  (recorded even on `correct` — the time curve is a score curve, not a
+  fairness failure; Phase 6 semantics kept), `time_target_ms` recorded per
+  subtask AT VALIDATION TIME (self-contained — correct even if the
+  statement is edited later). The row: running → passed/failed; the queue's
+  failure paths (exhausted attempts, lost job) drive `error` + reason — a
+  lost validation job fails the row, never crashes, never stays `running`.
+  Phase 11 classification kept (transient → requeue, type + both ids
+  preserved; exhausted → row fails naming the attempts). The Phase 8 reaper
+  extended to the queue-unaccounted class (validation rows stuck `running`
+  at worker start → failed with reason — the polling UI never waits on a
+  job that will never come). Staging dirs are keyed by the validation ROW
+  (unique per run — a re-validation restarts at attempt 1 on a fresh row, so
+  a crashed attempt's leftover files are never inherited); container names
+  stay seeded by the STATEMENT id (deterministic per statement — the Phase
+  11 orphan-container cleanup survives across validations).
+- **Validation UI** — `ValidationPanel` on the edit page (kit Card/Alert/
+  Badge/Button/Table + tokens, both themes): the "Validate" button
+  (disabled while running / no solutions / busy) → POST → bounded 1.5 s
+  polling of the status endpoint → status badge, passed/failed/error
+  alerts, the **failure detail** (which subtask, which solution, verdict,
+  reason — from `detail.failures`), and the **per-subtask reference-timings
+  table** (timing vs `time_target_ms`; the **"over target" warning badge +
+  summary alert even when the check passes**). `StatementForm.onSaved` now
+  carries the updated statement — the sibling panels stop rendering stale
+  state after a save (and the header badges follow demote-on-edit without a
+  reload).
+- **Quality lint (server + client)** — `apps/api/src/lint.rs`: pure engine
+  + DB loader. Checks: limits coherence (target ≤ limit, positive limits,
+  ≤ harness memory max, weight bounds, exactly-one example), files-mode
+  shape (payload present/non-empty, path rules via the SHARED
+  `validation::file_path_violation` predicate — no drift, ≤16 files, ≤64
+  KiB/file, ≤256 KiB/side, comparison restriction, text-in-files /
+  files-in-stdin cross-checks), reference-language match, duplicate-title,
+  md bounds (centralized `MAX_MD_LEN`), reference-solution checks (≤5,
+  missing source, duplicate warning, no-solutions warning).
+  `GET /api/author/statements/{slug}/lint` (owner) returns
+  `{findings:[{severity,code,message,subtask_position?}]}`. **Errors block
+  publish + curation-submit** (400 `lint_failed` + a top-level `findings`
+  array — additive to the unchanged `error` envelope; the client's
+  `ApiError.findings` parses them, and the edit page + CurationPanel render
+  them); **warnings pass** (the documented split: errors are shapes that
+  break the statement, warnings are quality signals). The blocking runs sit
+  immediately before the state change (publish: inside the Draft arm;
+  curation-submit: after the business rules, before the request row).
+  Client mirror `#lib/lint.ts` — the same codes/bounds for instant feedback
+  in StatementForm (errors block the save — the mirrored rules use the same
+  data + bounds, so a client error is a server 400; warnings inform) + 25
+  vitest tests. The one rule the client cannot mirror is `duplicate_title`
+  (needs the DB — documented).
+- **Multi-solution authoring (0..5)** — the StatementForm reference-solutions
+  section is add/remove ROWS (language + source), prefilled on edit from
+  the existing API shape (which already stored 0..5 — the UI showed one);
+  new rows default to the statement language. **Duplicates are allowed**
+  (documented rule — solutions carry no identity; the
+  `duplicate_reference_solution` lint warning + the content-aware pairing
+  cover the copy-paste-slip case).
+- **Pairing fix (the Phase 19 handoff)** — `diff_reference_solutions` is
+  now CONTENT-AWARE: pass 1 pairs verbatim-identical (language + source)
+  solutions as unchanged, pass 2 pairs the remainder by language (first
+  occurrence). Old=[A,B] → new=[B] now correctly reports "removed A, B
+  unchanged" (the first-occurrence-per-language heuristic reported "changed
+  A→B + removed B"); reorders and edit-in-place no longer mis-pair
+  same-language duplicates. Stable solution identity (an id column) was
+  rejected — it needs a model + migration change, and content pairing fixes
+  the mis-pairing cases without one.
+- **Auto-check parity** — the curation auto-check has run ALL reference
+  solutions since Phase 6; validation reuses the SAME
+  `run_reference_solutions` pipeline (pinned by a two-solution × two-
+  subtask worker test); the revision diff consumes the same
+  `reference_solutions` list from snapshots. All three agree on the list
+  and on "every solution runs in the statement's language pipeline" (the
+  lint rule guarantees the two never disagree).
+- **Tests** — API `validation.rs` **18** (authz owner-only ×3 endpoints,
+  400-no-solutions, 409-while-running, running→completed polling incl. the
+  typed jsonb decode + the BOTH-ids queue-payload assertion, error-status
+  reason, rollback-on-503, rate-limit 429, lint endpoint findings/warnings/
+  authz, publish gate blocked-by-errors + passes-with-warnings,
+  curation-submit gate duplicate-title + files-shape, 0..5 authoring +
+  prefill + duplicates-allowed); worker `statement_validation.rs` **6**
+  (real judging: timings + ALL-solutions + example-included, failed +
+  structured detail, over-target warning, lost-job failure paths, recovery
+  type-preserving + exhausted-fails-row, **the finalize-own-row
+  reaper-error overwrite**); lint unit 10 + JobPayload dispatch matrix 4 +
+  check.rs validation-builder unit 2 + revision pairing unit 1 + schema 0009
+  2; vitest +25 (95 total). Updated: admin.rs (the 4 seeded rate-limit
+  keys), moderation.rs/statements.rs (unique titles — the duplicate-title
+  gate blocks publishing a second same-title statement; the slug-dedupe
+  test keeps one shared body), e2e helper (the multi-row ref-solution
+  flow), admin UI (the new key's label).
+- **E2E** — lifecycle spec extended (cheap + valuable): authors WITH a
+  reference solution → after the revision step, **Validate → passed badge +
+  the per-subtask timing rows (example included)** through the real stack
+  (real worker + sandbox). `make e2e` **8/8** (spec count unchanged).
+
+**Key files**: `migrations/0009_statement_validations.sql`,
+`apps/api/src/{lint,revisions,validation}.rs` (crate-root authoring
+validation — the shared path predicate),
+`apps/api/src/handlers/{validation,statements,curation}.rs`,
+`apps/api/src/{models,queue,error,rate_limit,lib}.rs`,
+`apps/worker/src/{check,queue,db,models}.rs`,
+`apps/web/src/lib/{lint.ts,types.ts,api.ts}`,
+`apps/web/src/lib/components/{StatementForm,ValidationPanel,CurationPanel}.svelte`,
+`apps/web/src/routes/author/statements/[slug]/edit/+page.svelte`,
+`apps/web/src/routes/admin/+page.svelte`,
+`apps/api/tests/{validation,schema,admin,moderation,statements}.rs`,
+`apps/worker/tests/statement_validation.rs`,
+`apps/e2e/tests/{helpers.ts,lifecycle.spec.ts}`
+
+**Verify by**:
+```sh
+make lint && make test          # 358 cargo tests (validation 18, schema 12)
+make test-judging               # 113 worker tests incl. the 6 validation tests (real judging)
+make web-check && make web-test # svelte-check 0/0 + build; 95 vitest (lint mirror 25)
+make e2e                        # 8/8 incl. the lifecycle Validate step
+```
+
+**Notes / gotchas**
+- **Queue discriminator + finalize-own-row**: the validation payload carries
+  `job_type` + BOTH `validate_statement_id` and `validate_row_id` (both
+  REQUIRED — no compat fallback; validation jobs are brand-new this phase).
+  Legacy payloads (no `job_type`) default to the id-field meaning — new
+  worker + old jobs work; submission/curation payloads are byte-identical.
+  Pre-Phase-20 workers discard validation jobs (`deny_unknown_fields`) — the
+  documented don't-mix-worker-revisions caveat (Phases 6/11 precedent). The
+  job finalizes its OWN row: recovery requeues it with the payload +
+  attempt preserved, the startup reaper may error the row first, and the
+  requeued job OVERWRITES the error with the real results (pinned by
+  `requeued_validation_overwrites_a_reaper_error_on_its_own_row`) — a crash
+  mid-validation no longer loses the run, and a stale job can never clobber
+  a newer validation's row.
+- **Redis-loss window (the established Phase 8 model)**: a validation job
+  lost OUTSIDE the processing list's reach (Redis flush/data loss) leaves
+  the row `running` until the NEXT worker startup, when the reaper fails it
+  with a reason — the same residual class submissions have always had
+  (Phase 8/11: the reaper only sees queue-unaccounted work). No new
+  exposure; the row always reaches a terminal state with a reason.
+- **The client lint mirror vs payload coercion (ultra-edge)**: StatementForm
+  lints the DRAFT (Number()-coerced strings) while the server lints the
+  STORED (coerced at create/update) values — a value the client coerces
+  differently from the server's parse (e.g. exotic numeric formats) could
+  in principle diverge. The SERVER REMAINS THE AUTHORITY (the gates are
+  server-side); the mirror is instant feedback, not a decision point.
+- **Pre-Phase-20 duplicate titles**: the gate blocks PUBLISH/curation-submit
+  only — legacy statements that already share a title cannot republish until
+  one is renamed (the lint message names the code `duplicate_title` and is
+  rendered on the edit page + CurationPanel — actionable, no migration).
+  Duplicate titles remain ALLOWED at create/edit (authoring flexibility).
+- **`subtask_time_coherence` (target > limit) is DB-enforced since Phase 1**
+  (`subtasks_time_window_chk`) — server-side it is defense-in-depth (it
+  cannot fire on this DB's data); it is a LIVE check in the client mirror
+  (drafts) — covered by unit tests + vitest, not by raw-SQL API tests.
+- **Hidden-data rule**: per_subtask/detail hold reference timings/verdicts/
+  targets — data the author authored (subtasks AND reference solutions);
+  all three endpoints are owner-only (strangers get 404, existence hidden);
+  no public endpoint reads the table (grep-pinned + the non-owner 404
+  tests). `CheckError::StatementNotFound` is context-neutral ("statement not
+  found" — both check consumers can hit it; review nit).
+- **Reference-language rule**: every solution's language must equal the
+  statement language (ERROR) — the auto-check/validation pipeline runs every
+  solution through the STATEMENT's language pipeline, and curation submit
+  has rejected mismatches since Phase 6. No multi-language allowance exists
+  in the current model.
+- **File modes matter**: 0009 + all new sources landed 644 (the Phase 17/19
+  gotcha — the editor's default umask produced 600; chmod'd).
+- **Phase 21 handoff** — the files-mode lint checks (payload/path/count/
+  size/comparison) are in place server- AND client-side; the Phase 21 file
+  editor should build its rows into `LintSubtaskInput` (the client mirror is
+  already tested for files-mode drafts). **Phase 24 handoff** — the quality
+  panel can reuse: the lint endpoint, the validation DTOs (self-contained
+  timings), `RevisionDiffView` + the `?from=` diff.

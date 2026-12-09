@@ -1137,3 +1137,325 @@ async fn migration_0008_backfilled_snapshot_deserializes_into_the_rust_dto() {
         .await;
     }
 }
+
+// ---------------------------------------------------------------- Phase 20 (migration 0009)
+
+#[tokio::test]
+async fn migration_0009_applies_on_a_database_with_data_and_enforces_its_rules() {
+    dotenvy::dotenv().ok();
+    let Some(base_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    let database = format!(
+        "prepass_schema_0009_test_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before UNIX epoch")
+            .as_nanos()
+    );
+    let admin = sqlx::PgPool::connect(&with_database(&base_url, "postgres"))
+        .await
+        .expect("connect to maintenance db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{database}""#))
+        .execute(&admin)
+        .await
+        .expect("create throwaway db");
+    drop(admin);
+
+    let url = with_database(&base_url, &database);
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to throwaway db");
+
+    // --- stage 1: apply migrations 0001–0008 only (the pre-Phase-20 schema).
+    let staged_dir = std::env::temp_dir().join(format!(
+        "prepass-schema-staged-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&staged_dir).expect("create staged migrations dir");
+    for name in [
+        "0001_init.sql",
+        "0002_judging.sql",
+        "0003_curation.sql",
+        "0004_submissions_failure_reason.sql",
+        "0005_sessions_audit_rate_limits.sql",
+        "0006_languages_rust_c_go.sql",
+        "0007_statement_integrity.sql",
+        "0008_revisions.sql",
+    ] {
+        std::fs::copy(migrations_dir().join(name), staged_dir.join(name))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    sqlx::migrate::Migrator::new(staged_dir.clone())
+        .await
+        .expect("load staged migrations")
+        .run(&pool)
+        .await
+        .expect("apply migrations 0001-0008");
+
+    // --- stage 2: pre-Phase-20 data (a statement that 0009 must not touch).
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v20@example.com', 'hash', 'v20', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert user");
+    let statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v20-target', 't20', '# t20', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v20@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert statement");
+
+    // --- stage 3: apply the full migration set — only 0009 runs.
+    sqlx::migrate::Migrator::new(migrations_dir())
+        .await
+        .expect("load migrations")
+        .run(&pool)
+        .await
+        .expect("apply migration 0009 on a database with data");
+
+    // The enum exists with exactly the four documented labels.
+    let labels: Vec<String> = sqlx::query_scalar(
+        "SELECT e.enumlabel FROM pg_enum e \
+         JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'statement_validation_status' \
+         ORDER BY e.enumsortorder",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read enum labels");
+    assert_eq!(labels, vec!["running", "passed", "failed", "error"]);
+
+    // The rate-limit key is seeded (the validate endpoint's budget).
+    let limit: Option<i32> = sqlx::query_scalar(
+        "SELECT value FROM rate_limit_configs WHERE key = 'statement_validate_per_user_hour'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read rate-limit key");
+    assert_eq!(limit, Some(10));
+
+    // A running row inserts fine...
+    sqlx::query(
+        "INSERT INTO statement_validations (statement_id, status, requested_by)
+         VALUES ($1, 'running', (SELECT id FROM users WHERE email = 'v20@example.com'))",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert running validation");
+
+    // ...but a SECOND running row for the same statement violates the
+    // partial unique index (the API's 409 race backstop).
+    let dup = sqlx::query(
+        "INSERT INTO statement_validations (statement_id, status, requested_by)
+         VALUES ($1, 'running', (SELECT id FROM users WHERE email = 'v20@example.com'))",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        dup.is_err(),
+        "the one-running-per-statement index must reject the second row"
+    );
+
+    // ...while a terminal row alongside a running one is fine (the index
+    // only covers status = 'running').
+    sqlx::query(
+        "INSERT INTO statement_validations (statement_id, status, passed, requested_by)
+         VALUES ($1, 'passed', true, (SELECT id FROM users WHERE email = 'v20@example.com'))",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert passed validation alongside running");
+
+    // The "latest per statement" index exists (the polling endpoint's
+    // ORDER BY created_at DESC LIMIT 1 is an index scan).
+    let idx: Option<String> = sqlx::query_scalar(
+        "SELECT indexname FROM pg_indexes \
+         WHERE tablename = 'statement_validations' AND indexname = 'statement_validations_statement_created_idx'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    assert!(
+        idx.is_some(),
+        "the (statement_id, created_at DESC) index must exist"
+    );
+
+    // The statement cascade removes the validation rows (no orphans).
+    sqlx::query("DELETE FROM statements WHERE id = $1")
+        .bind(statement_id)
+        .execute(&pool)
+        .await
+        .expect("delete statement");
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM statement_validations")
+        .fetch_one(&pool)
+        .await
+        .expect("count validations");
+    assert_eq!(remaining, 0);
+
+    let _ = std::fs::remove_dir_all(&staged_dir);
+    if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {
+        let _ = sqlx::query(&format!(
+            r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
+        ))
+        .execute(&admin)
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn migration_0009_validation_jsonb_deserializes_into_the_rust_dto() {
+    use prepass_api::models::{SubtaskVerdict, ValidationDetail, ValidationSubtaskResult};
+
+    dotenvy::dotenv().ok();
+    let Some(base_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    let database = format!(
+        "prepass_schema_0009_dto_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before UNIX epoch")
+            .as_nanos()
+    );
+    let admin = sqlx::PgPool::connect(&with_database(&base_url, "postgres"))
+        .await
+        .expect("connect to maintenance db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{database}""#))
+        .execute(&admin)
+        .await
+        .expect("create throwaway db");
+    drop(admin);
+
+    let url = with_database(&base_url, &database);
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to throwaway db");
+
+    sqlx::migrate::Migrator::new(migrations_dir())
+        .await
+        .expect("load migrations")
+        .run(&pool)
+        .await
+        .expect("apply migrations");
+
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v20dto@example.com', 'hash', 'v20dto', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert user");
+    let statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v20dto-target', 't20-dto', '# t20', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v20dto@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert statement");
+
+    // A validation row carrying the SQL-built jsonb in the EXACT shapes the
+    // worker persists (check.rs build_validation_detail /
+    // build_validation_per_subtask) — the SQL-built ↔ Rust-contract seam
+    // that protects every validation row from a key rename.
+    sqlx::query(
+        r#"INSERT INTO statement_validations (statement_id, status, passed, detail, per_subtask, requested_by)
+           VALUES (
+             $1, 'failed', false,
+             '{
+                "failures": [
+                  {
+                    "solution_index": 0,
+                    "language": "python",
+                    "position": 1,
+                    "is_example": false,
+                    "verdict": "wrong_answer",
+                    "reason": "output mismatch (expected 3 bytes, got 5)"
+                  }
+                ],
+                "reason": null
+              }'::jsonb,
+             '[
+                {
+                  "position": 0,
+                  "is_example": true,
+                  "time_target_ms": 100,
+                  "results": [
+                    {
+                      "solution_index": 0,
+                      "language": "python",
+                      "verdict": "correct",
+                      "time_ms": 42,
+                      "memory_kb": 1024,
+                      "exceeds_time_target": false
+                    }
+                  ]
+                }
+              ]'::jsonb,
+             (SELECT id FROM users WHERE email = 'v20dto@example.com')
+           )"#,
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert validation row");
+
+    let detail_json: serde_json::Value =
+        sqlx::query_scalar("SELECT detail FROM statement_validations WHERE statement_id = $1")
+            .bind(statement_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read detail json");
+
+    let detail: ValidationDetail =
+        serde_json::from_value(detail_json.clone()).unwrap_or_else(|e| {
+            panic!("the worker-shaped detail jsonb must deserialize into ValidationDetail: {e}\n{detail_json}")
+        });
+    assert_eq!(detail.failures.len(), 1);
+    assert_eq!(detail.failures[0].solution_index, 0);
+    assert_eq!(detail.failures[0].position, 1);
+    assert_eq!(detail.failures[0].verdict, SubtaskVerdict::WrongAnswer);
+    assert!(detail.reason.is_none());
+
+    let per_subtask_json: serde_json::Value =
+        sqlx::query_scalar("SELECT per_subtask FROM statement_validations WHERE statement_id = $1")
+            .bind(statement_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read per_subtask json");
+
+    let per_subtask: Vec<ValidationSubtaskResult> =
+        serde_json::from_value(per_subtask_json.clone()).unwrap_or_else(|e| {
+            panic!(
+                "the worker-shaped per_subtask jsonb must deserialize into the DTOs: {e}\n{per_subtask_json}"
+            )
+        });
+    assert_eq!(per_subtask.len(), 1);
+    assert_eq!(per_subtask[0].position, 0);
+    assert_eq!(per_subtask[0].time_target_ms, 100);
+    assert_eq!(per_subtask[0].results.len(), 1);
+    assert_eq!(per_subtask[0].results[0].time_ms, Some(42));
+    assert_eq!(per_subtask[0].results[0].memory_kb, Some(1024));
+    assert!(!per_subtask[0].results[0].exceeds_time_target);
+
+    if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {
+        let _ = sqlx::query(&format!(
+            r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
+        ))
+        .execute(&admin)
+        .await;
+    }
+}

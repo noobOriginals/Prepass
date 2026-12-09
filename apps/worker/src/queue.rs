@@ -4,9 +4,15 @@
 //! ## The queue
 //!
 //! The API pushes JSON onto `prepass:judge` — `{"submission_id": "<uuid>"}`
-//! for uploads and `{"curation_request_id": "<uuid>"}` for curation
-//! auto-checks (pre-Phase-11 producers omit `attempt`; a missing attempt
-//! means 1). This worker CLAIMS a job with
+//! for uploads, `{"curation_request_id": "<uuid>"}` for curation
+//! auto-checks, and (Phase 20)
+//! `{"job_type": "validate_statement", "validate_statement_id": "<uuid>"}`
+//! for on-demand statement validations. The `job_type` field is the
+//! discriminator for the new shape; LEGACY payloads carry no `job_type` and
+//! dispatch on their id field (the discriminator defaults to submission —
+//! see [`JobPayload::dispatch`] for the full matrix; new worker + old jobs
+//! work). Pre-Phase-11 producers omit `attempt`; a missing attempt means 1.
+//! This worker CLAIMS a job with
 //! `BLMOVE prepass:judge prepass:judge:processing RIGHT RIGHT <timeout>`
 //! (Redis ≥ 6.2; the `redis` 0.32 crate supports BLMOVE natively — no
 //! BRPOPLPUSH fallback needed). The claim pops the TAIL, matching the API's
@@ -20,7 +26,8 @@
 //!
 //! Payloads carry `attempt` (1-based). Transient [`JudgeError`]s requeue the
 //! job with attempt+1 until `JUDGE_MAX_ATTEMPTS` (default 3), then fail the
-//! submission / reject the curation request with a reason naming the
+//! submission / reject the curation request / fail the validation row
+//! (`statement_validations` → `error`, Phase 20) with a reason naming the
 //! attempts. Permanent errors (not found, malformed payload, program-caused
 //! staging failures) fail immediately — see [`JudgeError::is_transient`].
 //!
@@ -32,8 +39,12 @@
 //! is a second worker starting while an older one is still alive — the
 //! documented overlap window, docs/DEPLOY.md §"Horizontal scaling"). Entries
 //! with `attempt < max` are requeued with attempt+1 (their submissions go
-//! back to `queued`, stale judge runs ended); exhausted entries are
-//! failed/rejected with a reason.
+//! back to `queued`, stale judge runs ended; Phase 20 validation jobs carry
+//! BOTH ids — the requeued job finalizes its OWN row, overwriting a reaper
+//! 'error' with the real results, so a crash mid-validation never loses the
+//! run); exhausted entries are failed/rejected/failed-with-reason with a
+//! reason (submission failed, curation request rejected, validation row →
+//! 'error').
 //!
 //! BOTH requeue paths do the same DB reset — the in-loop transient-failure
 //! requeue (`requeue_job`) mirrors the recovery one — so "requeued jobs are
@@ -68,7 +79,7 @@ use tokio::sync::watch;
 use crate::check::{self, CheckError};
 use crate::config::WorkerConfig;
 use crate::db;
-use crate::models::JobPayload;
+use crate::models::{JobDispatch, JobPayload};
 use crate::runner::{self, JudgeError, JudgeOutcome};
 
 /// Suffix the worker appends to the queue key for the processing list
@@ -253,28 +264,47 @@ async fn process_claimed_job(
     let attempt = job.attempt_no();
     let max_attempts = config.judge_max_attempts.max(1);
 
-    let failure = if let Some(submission_id) = job.submission_id {
-        match run_submission_job(pool, config, submission_id, attempt).await {
+    // Phase 20: dispatch on the job-type discriminator (legacy payloads
+    // default to the id-field meaning — see JobPayload::dispatch). An
+    // unknown/inconsistent combination is discarded like a malformed
+    // payload: it can never be processed safely.
+    let failure = match job.dispatch() {
+        JobDispatch::Submission(submission_id) => {
+            match run_submission_job(pool, config, submission_id, attempt).await {
+                Ok(()) => None,
+                Err(e) => Some(JobFailure {
+                    kind: JobKind::Submission(submission_id),
+                    is_transient: e.is_transient(),
+                    reason: e.to_string(),
+                }),
+            }
+        }
+        JobDispatch::CurationCheck(request_id) => {
+            match run_curation_check_job(pool, config, request_id, attempt).await {
+                Ok(()) => None,
+                Err(e) => Some(JobFailure {
+                    kind: JobKind::Curation(request_id),
+                    is_transient: e.is_transient(),
+                    reason: e.to_string(),
+                }),
+            }
+        }
+        JobDispatch::Validation {
+            statement_id,
+            row_id,
+        } => match run_validation_job(pool, config, statement_id, row_id, attempt).await {
             Ok(()) => None,
             Err(e) => Some(JobFailure {
-                kind: JobKind::Submission(submission_id),
+                kind: JobKind::Validation(row_id),
                 is_transient: e.is_transient(),
                 reason: e.to_string(),
             }),
+        },
+        JobDispatch::Malformed => {
+            tracing::warn!(payload = %raw_payload, "discarding job with an unknown/inconsistent job type or id");
+            ack_job(conn, processing, &raw_payload).await;
+            return;
         }
-    } else if let Some(request_id) = job.curation_request_id {
-        match run_curation_check_job(pool, config, request_id, attempt).await {
-            Ok(()) => None,
-            Err(e) => Some(JobFailure {
-                kind: JobKind::Curation(request_id),
-                is_transient: e.is_transient(),
-                reason: e.to_string(),
-            }),
-        }
-    } else {
-        tracing::warn!(payload = %raw_payload, "discarding job with neither submission_id nor curation_request_id");
-        ack_job(conn, processing, &raw_payload).await;
-        return;
     };
 
     let Some(failure) = failure else {
@@ -311,6 +341,10 @@ async fn process_claimed_job(
     };
     let reason = match failure.kind {
         JobKind::Curation(_) => format!("auto-check could not complete: {reason}"),
+        // Phase 20: the validation row fails with a reason (status 'error')
+        // — a lost validation job never crashes the worker or leaves the
+        // row stuck in 'running'.
+        JobKind::Validation(_) => format!("validation could not complete: {reason}"),
         JobKind::Submission(_) => reason,
     };
     tracing::error!(
@@ -328,6 +362,10 @@ async fn process_claimed_job(
 enum JobKind {
     Submission(uuid::Uuid),
     Curation(uuid::Uuid),
+    /// Phase 20: the validation job's OWN `statement_validations` ROW id
+    /// (failed with status 'error' + reason — finalize-own-row: the job
+    /// never touches another validation's row).
+    Validation(uuid::Uuid),
 }
 
 /// A failed job attempt + its Phase 11 classification.
@@ -394,16 +432,46 @@ async fn run_curation_check_job(
     Ok(())
 }
 
+/// Phase 20: process an on-demand statement validation — the reference
+/// solutions vs ALL subtasks, recorded on the job's OWN `statement_validations`
+/// row (running → passed/failed; the error state is driven by the failure
+/// paths below, so the row always reaches a terminal state).
+async fn run_validation_job(
+    pool: &sqlx::PgPool,
+    config: &Arc<WorkerConfig>,
+    statement_id: uuid::Uuid,
+    row_id: uuid::Uuid,
+    attempt: u32,
+) -> Result<(), CheckError> {
+    tracing::info!(%statement_id, %row_id, attempt, "processing statement validation");
+    let outcome =
+        check::process_statement_validation(pool, config, statement_id, row_id, attempt).await?;
+    if outcome.passed {
+        tracing::info!(%statement_id, %row_id, "validation passed");
+    } else {
+        tracing::warn!(%statement_id, %row_id, "validation failed");
+    }
+    Ok(())
+}
+
 /// Fail a job terminally: submissions are marked failed with the reason;
 /// curation requests are rejected with the note (mirroring the Phase 6
 /// auto-check-failure path: decision='rejected' + statement
-/// curation_status='rejected' while pending).
+/// curation_status='rejected' while pending); validation rows (Phase 20)
+/// are failed with status 'error' + the reason (never stuck in 'running').
 async fn fail_job(pool: &sqlx::PgPool, kind: &JobKind, reason: &str) {
     match kind {
         JobKind::Submission(id) => mark_failed(pool, *id, Some(reason)).await,
         JobKind::Curation(id) => {
             if let Err(e) = db::finalize_curation_check(pool, *id, false, reason).await {
                 tracing::error!(error = %e, %id, "could not reject the curation request");
+            }
+        }
+        JobKind::Validation(row_id) => {
+            // Finalize-own-row: the job fails ITS OWN row — never another
+            // validation's.
+            if let Err(e) = db::fail_validation_row(pool, *row_id, reason).await {
+                tracing::error!(error = %e, %row_id, "could not fail the validation row");
             }
         }
     }
@@ -452,7 +520,11 @@ async fn ack_job_inner(
 /// and a crash between requeue and retry would let the Phase 8 reaper fail a
 /// submission whose job is still alive on the queue (stale `failure_reason`
 /// rendered over a later score). Curation requests need no DB change: the
-/// decision stays `pending` and the requeued check re-runs.
+/// decision stays `pending` and the requeued check re-runs. Validation jobs
+/// (Phase 20) need none either: the row stays `running`, and the requeued
+/// job — carrying BOTH ids — finalizes ITS OWN row when it runs
+/// (finalize-own-row: even if the startup reaper errored the row first, the
+/// requeued job overwrites the error with the real results).
 #[allow(clippy::too_many_arguments)]
 async fn requeue_job(
     pool: &sqlx::PgPool,
@@ -463,10 +535,20 @@ async fn requeue_job(
     next_attempt: u32,
     raw_payload: &str,
 ) {
-    let next = match (job.submission_id, job.curation_request_id) {
-        (Some(id), _) => JobPayload::submission(id, next_attempt),
-        (None, Some(id)) => JobPayload::curation(id, next_attempt),
-        (None, None) => return,
+    let next = match (
+        job.submission_id,
+        job.curation_request_id,
+        job.validate_statement_id,
+        job.validate_row_id,
+    ) {
+        (Some(id), _, _, _) => JobPayload::submission(id, next_attempt),
+        (None, Some(id), _, _) => JobPayload::curation(id, next_attempt),
+        (None, None, Some(stmt), Some(row)) => JobPayload::validation(stmt, row, next_attempt),
+        // No recoverable id group (a malformed validation shape — one id
+        // missing — lands here too): nothing to requeue. Unreachable in
+        // normal flow (dispatch() discards malformed jobs before this),
+        // kept exhaustive + defensive.
+        _ => return,
     };
     let serialized = next.to_payload_string();
     match conn.lpush::<_, _, ()>(queue, &serialized).await {
@@ -671,14 +753,20 @@ async fn drain_in_flight(in_flight: &mut Vec<tokio::task::JoinHandle<()>>) {
 /// docs/DEPLOY.md §"Horizontal scaling"). For each entry:
 ///
 /// - `attempt < JUDGE_MAX_ATTEMPTS` → requeue to the main queue with
-///   attempt+1 (canonical serialization). Submission rows go back to
-///   `queued` and their stale in-flight judge runs are ended — which is
-///   exactly what keeps the Phase 8 reaper (run right after this) from
-///   failing queue-tracked work. Curation requests need no DB change: the
-///   decision stays `pending` and the requeued check re-runs.
+///   attempt+1 (canonical serialization; the job TYPE is preserved —
+///   Phase 20 validation jobs requeue as validation jobs carrying BOTH
+///   ids). Submission rows go back to `queued` and their stale in-flight
+///   judge runs are ended — which is exactly what keeps the Phase 8 reaper
+///   (run right after this) from failing queue-tracked work. Curation
+///   requests need no DB change: the decision stays `pending` and the
+///   requeued check re-runs. Validation jobs need none either: the row
+///   stays `running` — the reaper (right after this) may error it, but the
+///   requeued job finalizes ITS OWN row with the real results when it runs
+///   (finalize-own-row: a worker crash mid-validation no longer loses the
+///   run).
 /// - `attempt >= JUDGE_MAX_ATTEMPTS` → fail the submission / reject the
-///   curation request with a reason naming the attempts ("exhausted N
-///   attempts").
+///   curation request / fail the validation row (status 'error' + reason)
+///   with a reason naming the attempts ("exhausted N attempts").
 ///
 /// Entries are popped (LPOP) one at a time — a crash mid-recovery leaves the
 /// rest in the processing list for the next startup. Public so integration
@@ -714,10 +802,21 @@ pub async fn recover_processing_queue(
         let attempt = job.attempt_no();
 
         if attempt < max_attempts {
-            let next = match (job.submission_id, job.curation_request_id) {
-                (Some(id), _) => JobPayload::submission(id, attempt + 1),
-                (None, Some(id)) => JobPayload::curation(id, attempt + 1),
-                (None, None) => {
+            let next = match (
+                job.submission_id,
+                job.curation_request_id,
+                job.validate_statement_id,
+                job.validate_row_id,
+            ) {
+                (Some(id), _, _, _) => JobPayload::submission(id, attempt + 1),
+                (None, Some(id), _, _) => JobPayload::curation(id, attempt + 1),
+                (None, None, Some(stmt), Some(row)) => {
+                    JobPayload::validation(stmt, row, attempt + 1)
+                }
+                // No recoverable id group (a malformed validation shape —
+                // one id missing — lands here too): discard, same stance as
+                // the dispatch matrix.
+                _ => {
                     discarded += 1;
                     continue;
                 }
@@ -778,6 +877,20 @@ pub async fn recover_processing_queue(
                 }
                 tracing::warn!(%request_id, attempt, "recovery: curation check exhausted its attempts — request rejected");
             }
+            // Phase 20: the validation row fails with a reason — a lost
+            // validation job never crashes the worker, never leaves the row
+            // stuck in 'running'. Finalize-own-row: the job's OWN row (the
+            // payload carries both ids; a half-shaped validation payload
+            // was discarded above, so the row id is always present here).
+            if let (Some(_stmt), Some(row_id)) = (job.validate_statement_id, job.validate_row_id) {
+                let reason = format!(
+                    "validation could not complete: exhausted {attempt} attempts (worker recovery)"
+                );
+                if let Err(e) = db::fail_validation_row(pool, row_id, &reason).await {
+                    tracing::error!(error = %e, %row_id, "recovery: could not fail the exhausted validation");
+                }
+                tracing::warn!(%row_id, attempt, "recovery: validation exhausted its attempts — row failed with reason");
+            }
             exhausted += 1;
         }
     }
@@ -805,6 +918,11 @@ pub async fn recover_processing_queue(
 /// pre-Phase-11 (BRPOP) worker that died mid-run, or operator disruption.
 /// The two mechanisms are complementary: no double-handling, no lost jobs.
 ///
+/// **Phase 20:** the same reaper class covers `statement_validations` rows
+/// stuck in `running` — a validation job whose payload was lost outside the
+/// queue's reach fails the row with a reason (status 'error'), so the
+/// author's polling UI never waits on a job that will never come.
+///
 /// Public so integration tests can drive it directly.
 pub async fn fail_stale_in_flight(
     pool: &sqlx::PgPool,
@@ -831,6 +949,29 @@ pub async fn fail_stale_in_flight(
         tracing::warn!(
             count = rows.len(),
             "marked stale in-flight submissions as failed (queue-unaccounted work — \
+             the processing-list recovery ran first)"
+        );
+    }
+
+    // Phase 20: validation rows stuck in 'running' whose job the queue
+    // cannot account for (same reaper class, same reconciliation: the
+    // processing-list recovery ran first). The detail shape matches the
+    // API's ValidationDetail DTO (failures + reason).
+    let v_reason = "worker restarted — the validation was interrupted";
+    let vrows = sqlx::query(
+        "UPDATE statement_validations SET status = 'error', passed = false, \
+         detail = jsonb_build_object('failures', '[]'::jsonb, 'reason', $1), \
+         completed_at = now() \
+         WHERE status = 'running' RETURNING id",
+    )
+    .bind(v_reason)
+    .fetch_all(pool)
+    .await?;
+
+    if !vrows.is_empty() {
+        tracing::warn!(
+            count = vrows.len(),
+            "marked stale in-flight validations as failed (queue-unaccounted work — \
              the processing-list recovery ran first)"
         );
     }

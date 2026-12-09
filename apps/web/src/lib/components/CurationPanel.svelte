@@ -2,14 +2,17 @@
   // Curation status panel (Phase 14 migration): kit Card/Alert/Button;
   // state flow and API calls unchanged.
   import { onMount } from 'svelte';
-  import { api } from '#lib/api';
+  import { api, ApiError } from '#lib/api';
   import { Alert, Button, Card } from '#lib/components/ui';
-  import type { AuthorStatement, CurationRequest } from '#lib/types';
+  import type { AuthorStatement, CurationRequest, LintFinding } from '#lib/types';
 
   let { statement }: { statement: AuthorStatement } = $props();
 
   let requests = $state<CurationRequest[] | null>(null);
   let error = $state<string | null>(null);
+  // Phase 20: the quality-lint findings when the submit is BLOCKED (400
+  // lint_failed) — surfaced right here, before curation.
+  let lintFindings = $state<LintFinding[] | null>(null);
   let busy = $state(false);
   let loading = $state(true);
 
@@ -37,11 +40,13 @@
   async function submitForCuration() {
     busy = true;
     error = null;
+    lintFindings = null;
     try {
       await api(`/author/statements/${statement.slug}/curation-requests`, { method: 'POST' });
       await loadRequests();
     } catch (e) {
       error = e instanceof Error ? e.message : 'Submit failed';
+      if (e instanceof ApiError) lintFindings = e.findings ?? null;
     } finally {
       busy = false;
     }
@@ -125,6 +130,16 @@
       <Alert tone="danger">{error}</Alert>
     {/if}
 
+    {#if lintFindings && lintFindings.length > 0}
+      <Alert tone="warning" title="Quality lint — fix these before submitting for curation">
+        <ul class="lint-list">
+          {#each lintFindings as f, i (i)}
+            <li><code>{f.code}</code> — {f.message}</li>
+          {/each}
+        </ul>
+      </Alert>
+    {/if}
+
     {#if latest?.decision !== 'pending' && !isCurated}
       <div class="panel-submit">
         <Button
@@ -157,6 +172,14 @@
   }
   .reject-note-small {
     margin-top: 4px;
+  }
+  .lint-list {
+    margin: 6px 0 0;
+    padding-left: 18px;
+    font-size: 0.85rem;
+  }
+  .lint-list code {
+    font-size: 0.8rem;
   }
   .panel-submit {
     margin-top: var(--space-3);

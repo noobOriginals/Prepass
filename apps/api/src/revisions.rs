@@ -57,12 +57,20 @@
 //!     Positions present only in the old revision are REMOVED, only in the
 //!     new one ADDED, and positions present in both are compared
 //!     field-by-field (MODIFIED when any field differs).
-//!   * **Reference-solution matching** — by LANGUAGE (first occurrence per
-//!     language). Solutions carry no stable id, and the auto-check contract
-//!     runs one statement language in practice, so language is the best
-//!     available pairing key: an unpaired old solution is REMOVED, an
-//!     unpaired new one is ADDED, a paired one with a different source is
-//!     CHANGED.
+//!   * **Reference-solution matching** — CONTENT-AWARE (Phase 20 revisit of
+//!     the Phase 19 language pairing; the Phase 19 handoff flagged it for
+//!     multi-reference-solution authoring). Solutions carry no stable id,
+//!     so pairing runs in two passes: (1) solutions identical on both sides
+//!     (same language AND source) pair as UNCHANGED — a verbatim solution is
+//!     the same solution, so reordering the list or editing other solutions
+//!     can no longer mis-pair duplicates (the old first-occurrence-per-
+//!     language heuristic mis-paired same-language lists: old=[A,B],
+//!     new=[B] reported "changed A→B + removed B" instead of "removed A, B
+//!     unchanged"); (2) the remainder pair by language (first occurrence per
+//!     language) → CHANGED; unpaired new → ADDED; unpaired old → REMOVED.
+//!     Stable solution identity (an id column) was the alternative and was
+//!     rejected for this phase: it would need a model + migration change,
+//!     and content pairing fixes the mis-pairing cases without one.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -339,31 +347,58 @@ pub fn diff_subtasks(old: &[RevisionSubtask], new: &[RevisionSubtask]) -> Vec<Su
         .collect()
 }
 
-/// Reference-solution changes — paired by LANGUAGE (first occurrence per
-/// language; see the module docs). Output order: changed, added, removed.
+/// Reference-solution changes — CONTENT-AWARE pairing (Phase 20 revisit of
+/// the Phase 19 heuristic; see the module docs).
+///
+/// Pass 1 pairs solutions that are identical on both sides (same language
+/// AND source): a verbatim solution IS the same solution, so reordering the
+/// list or editing other solutions no longer mis-pairs duplicates. Pass 2
+/// pairs the remainder by language (first occurrence per language) →
+/// changed; unpaired new → added; unpaired old → removed.
+///
+/// Output order: changed, added, removed.
 pub fn diff_reference_solutions(
     old: &[ReferenceSolution],
     new: &[ReferenceSolution],
 ) -> Vec<ReferenceSolutionChange> {
-    let mut queues: HashMap<crate::models::Language, VecDeque<usize>> = HashMap::new();
-    for (idx, sol) in old.iter().enumerate() {
-        queues.entry(sol.language).or_default().push_back(idx);
+    // Pass 1 — exact-content pairing (language + source). O(old × new) with
+    // ≤5 solutions per side (the authoring bound), so the quadratic scan is
+    // trivial and the pairing stays deterministic (first unpaired match).
+    let mut paired_old = vec![false; old.len()];
+    let mut paired_new = vec![false; new.len()];
+    for (ni, nsol) in new.iter().enumerate() {
+        for (oi, osol) in old.iter().enumerate() {
+            if !paired_old[oi] && osol.language == nsol.language && osol.source == nsol.source {
+                paired_old[oi] = true;
+                paired_new[ni] = true;
+                break;
+            }
+        }
     }
 
-    let mut paired_old: HashSet<usize> = HashSet::new();
+    // Pass 2 — the remainder pair by language (first occurrence per
+    // language), the Phase 19 heuristic restricted to unpaired solutions.
+    let mut queues: HashMap<crate::models::Language, VecDeque<usize>> = HashMap::new();
+    for (idx, sol) in old.iter().enumerate() {
+        if !paired_old[idx] {
+            queues.entry(sol.language).or_default().push_back(idx);
+        }
+    }
+
     let mut changed = Vec::new();
     let mut added = Vec::new();
-    for sol in new {
+    for (ni, sol) in new.iter().enumerate() {
+        if paired_new[ni] {
+            continue; // pass 1 — verbatim, unchanged
+        }
         if let Some(old_idx) = queues.get_mut(&sol.language).and_then(|q| q.pop_front()) {
-            paired_old.insert(old_idx);
-            if old[old_idx].source != sol.source {
-                changed.push(ReferenceSolutionChange {
-                    kind: ReferenceSolutionChangeKind::Changed,
-                    language: sol.language,
-                    old_source: Some(old[old_idx].source.clone()),
-                    new_source: Some(sol.source.clone()),
-                });
-            }
+            paired_old[old_idx] = true;
+            changed.push(ReferenceSolutionChange {
+                kind: ReferenceSolutionChangeKind::Changed,
+                language: sol.language,
+                old_source: Some(old[old_idx].source.clone()),
+                new_source: Some(sol.source.clone()),
+            });
         } else {
             added.push(ReferenceSolutionChange {
                 kind: ReferenceSolutionChangeKind::Added,
@@ -376,7 +411,7 @@ pub fn diff_reference_solutions(
 
     let mut removed = Vec::new();
     for (idx, sol) in old.iter().enumerate() {
-        if !paired_old.contains(&idx) {
+        if !paired_old[idx] {
             removed.push(ReferenceSolutionChange {
                 kind: ReferenceSolutionChangeKind::Removed,
                 language: sol.language,
@@ -742,6 +777,67 @@ mod tests {
 
         // Identical lists → no changes.
         assert!(diff_reference_solutions(&old, &old).is_empty());
+    }
+
+    #[test]
+    fn reference_solutions_duplicate_same_language_pair_by_content() {
+        use crate::models::ReferenceSolution;
+        let sol = |lang: Language, src: &str| ReferenceSolution {
+            language: lang,
+            source: src.to_string(),
+        };
+
+        // The Phase 19 mis-pairing cases (Phase 20 handoff): with
+        // 0..5 authorable solutions, first-occurrence-per-language paired
+        // duplicates to the WRONG slot. Content-aware pairing fixes them.
+
+        // (1) Reorder: old=[A,B] → new=[B,A] — nothing changed.
+        let old = vec![sol(Language::Python, "A"), sol(Language::Python, "B")];
+        let new = vec![sol(Language::Python, "B"), sol(Language::Python, "A")];
+        assert!(
+            diff_reference_solutions(&old, &new).is_empty(),
+            "a pure reorder must not report changes"
+        );
+
+        // (2) Removal of the FIRST solution: old=[A,B] → new=[B] — B is
+        // verbatim (unchanged); only A is removed. (The old heuristic
+        // reported "changed A→B + removed B".)
+        let old = vec![sol(Language::Python, "A"), sol(Language::Python, "B")];
+        let new = vec![sol(Language::Python, "B")];
+        let changes = diff_reference_solutions(&old, &new);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ReferenceSolutionChangeKind::Removed);
+        assert_eq!(changes[0].old_source.as_deref(), Some("A"));
+
+        // (3) Edit of the SECOND solution: old=[A,B] → new=[A,C] — A is
+        // verbatim (unchanged); B→C is the single change.
+        let old = vec![sol(Language::Python, "A"), sol(Language::Python, "B")];
+        let new = vec![sol(Language::Python, "A"), sol(Language::Python, "C")];
+        let changes = diff_reference_solutions(&old, &new);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ReferenceSolutionChangeKind::Changed);
+        assert_eq!(changes[0].old_source.as_deref(), Some("B"));
+        assert_eq!(changes[0].new_source.as_deref(), Some("C"));
+
+        // (4) Exact duplicates on both sides: old=[A,A] → new=[A] — one
+        // A pairs verbatim, the other is removed.
+        let old = vec![sol(Language::Python, "A"), sol(Language::Python, "A")];
+        let new = vec![sol(Language::Python, "A")];
+        let changes = diff_reference_solutions(&old, &new);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ReferenceSolutionChangeKind::Removed);
+
+        // (5) Mixed languages still pair per language after the content
+        // pass: old=[py A, cpp X] → new=[cpp X, py B] — X verbatim,
+        // A→B changed.
+        let old = vec![sol(Language::Python, "A"), sol(Language::Cpp, "X")];
+        let new = vec![sol(Language::Cpp, "X"), sol(Language::Python, "B")];
+        let changes = diff_reference_solutions(&old, &new);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ReferenceSolutionChangeKind::Changed);
+        assert_eq!(changes[0].language, Language::Python);
+        assert_eq!(changes[0].old_source.as_deref(), Some("A"));
+        assert_eq!(changes[0].new_source.as_deref(), Some("B"));
     }
 
     #[test]

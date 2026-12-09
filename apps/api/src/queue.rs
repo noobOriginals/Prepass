@@ -8,6 +8,16 @@
 //! A failed enqueue means the submission could not enter judging — the caller
 //! is expected to mark the submission failed with a reason instead of
 //! pretending it is queued.
+//!
+//! Phase 20 adds a third job type on the SAME queue: on-demand statement
+//! validations, pushed as
+//! `{"job_type": "validate_statement", "validate_statement_id": "<uuid>",
+//! "validate_row_id": "<uuid>"}` ([`enqueue_statement_validation`]) — both
+//! ids: the statement to check + the `statement_validations` row the job
+//! finalizes (finalize-own-row). The `job_type` field is the discriminator
+//! — submission/curation payloads are unchanged (field-additive only), and
+//! a payload without `job_type` defaults to a submission job (the worker's
+//! `JobPayload::dispatch` documents the full matrix).
 
 use redis::AsyncCommands;
 use uuid::Uuid;
@@ -53,6 +63,42 @@ pub async fn enqueue_curation_check(
     conn.lpush::<_, _, ()>(queue, payload).await.map_err(|e| {
         ApiError::ServiceUnavailable(format!("could not enqueue curation check: {e}"))
     })?;
+    Ok(())
+}
+
+/// Push an on-demand statement validation (Phase 20) onto the judging
+/// queue. The payload carries the `job_type` discriminator
+/// (`validate_statement`) — the worker dispatches on it; legacy payloads
+/// without a `job_type` default to submission jobs (the worker's
+/// `JobPayload::dispatch` documents the full matrix). Errors are surfaced
+/// as 503 so the caller can roll back the `statement_validations` row it
+/// created moments ago (the curation-submit rollback pattern).
+pub async fn enqueue_statement_validation(
+    redis_url: &str,
+    queue: &str,
+    statement_id: Uuid,
+    row_id: Uuid,
+) -> Result<(), ApiError> {
+    let client = redis::Client::open(redis_url)
+        .map_err(|e| ApiError::ServiceUnavailable(format!("judging queue unavailable: {e}")))?;
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|e| ApiError::ServiceUnavailable(format!("judging queue unavailable: {e}")))?;
+
+    // BOTH ids: the statement to check + the row the worker finalizes
+    // (finalize-own-row, Phase 20 review — a requeued/recovered job
+    // finalizes its OWN row; a stale job can never clobber a newer
+    // validation's row).
+    let payload = serde_json::json!({
+        "job_type": "validate_statement",
+        "validate_statement_id": statement_id.to_string(),
+        "validate_row_id": row_id.to_string(),
+    })
+    .to_string();
+    conn.lpush::<_, _, ()>(queue, payload)
+        .await
+        .map_err(|e| ApiError::ServiceUnavailable(format!("could not enqueue validation: {e}")))?;
     Ok(())
 }
 

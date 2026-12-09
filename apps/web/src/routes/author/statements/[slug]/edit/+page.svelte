@@ -2,18 +2,22 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { api } from '#lib/api';
+  import { api, ApiError } from '#lib/api';
   import { getToken } from '#lib/auth';
   import StatementForm from '#lib/components/StatementForm.svelte';
   import CurationPanel from '#lib/components/CurationPanel.svelte';
   import RevisionHistory from '#lib/components/RevisionHistory.svelte';
+  import ValidationPanel from '#lib/components/ValidationPanel.svelte';
   import { Alert, Badge, Button } from '#lib/components/ui';
-  import type { AuthorStatement } from '#lib/types';
+  import type { AuthorStatement, LintFinding } from '#lib/types';
 
   let slug = $derived(page.params.slug as string);
   let stmt = $state<AuthorStatement | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
+  // Phase 20: the quality-lint findings when a publish is BLOCKED (400
+  // lint_failed) — surfaced right here, before publish.
+  let lintFindings = $state<LintFinding[] | null>(null);
   let busy = $state(false);
   // Phase 19: bumped after every successful save so the revision history
   // re-loads (the edit records a revision with every save).
@@ -57,10 +61,12 @@
   async function publish() {
     busy = true;
     error = null;
+    lintFindings = null;
     try {
       stmt = await api<AuthorStatement>(`/author/statements/${slug}/publish`, { method: 'POST' });
     } catch (e) {
       error = e instanceof Error ? e.message : 'Publish failed';
+      if (e instanceof ApiError) lintFindings = e.findings ?? null;
     } finally {
       busy = false;
     }
@@ -153,14 +159,33 @@
     <Alert tone="danger">{error}</Alert>
   {/if}
 
+  {#if lintFindings && lintFindings.length > 0}
+    <Alert tone="warning" title="Quality lint — fix these before publishing">
+      <ul class="lint-list">
+        {#each lintFindings as f, i (i)}
+          <li><code>{f.code}</code> — {f.message}</li>
+        {/each}
+      </ul>
+    </Alert>
+  {/if}
+
   <div class="edit-stack">
     <CurationPanel statement={stmt} />
     <StatementForm
       mode="edit"
       statement={stmt}
       locked={curationPending}
-      onSaved={() => revisionTick++}
+      onSaved={(updated) => {
+        // Phase 20: refresh the page's statement from the save response —
+        // the sibling panels (validation, curation) gate on its fields
+        // (reference solutions, curation state), and the header badges
+        // follow the demote-on-edit rule without a reload. The form itself
+        // only reads `statement` on mount, so its draft state is kept.
+        stmt = updated;
+        revisionTick++;
+      }}
     />
+    <ValidationPanel statement={stmt} />
     <RevisionHistory slug={slug} refresh={revisionTick} />
   </div>
 {/if}
@@ -194,5 +219,13 @@
     display: grid;
     gap: var(--space-3);
     margin-top: var(--space-3);
+  }
+  .lint-list {
+    margin: 6px 0 0;
+    padding-left: 18px;
+    font-size: 0.85rem;
+  }
+  .lint-list code {
+    font-size: 0.8rem;
   }
 </style>

@@ -2,15 +2,21 @@
 // in dev the vite server proxies /api → the API server (see vite.config.ts);
 // in production the same origin serves both (SvelteKit + API behind the same
 // gateway).
+import type { LintFinding } from '#lib/types';
+
 export class ApiError extends Error {
   status: number;
   code: string;
+  /** Phase 20: structured quality-lint findings — present when the API
+   * rejected the action with `lint_failed` (400). Absent otherwise. */
+  findings?: LintFinding[];
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, findings?: LintFinding[]) {
     super(message);
     this.status = status;
     this.code = code;
     this.name = 'ApiError';
+    if (findings && findings.length > 0) this.findings = findings;
   }
 }
 
@@ -84,7 +90,14 @@ async function request<T>(
       if (token) redirectToLoginOnExpiredSession();
     }
 
-    throw new ApiError(response.status, code, message);
+    // Phase 20: lint_failed (400) responses carry structured findings next
+    // to the error envelope — parse them so the UI can render the block.
+    const findings =
+      parsed && typeof parsed === 'object' && 'findings' in parsed
+        ? (parsed as { findings?: LintFinding[] }).findings
+        : undefined;
+
+    throw new ApiError(response.status, code, message, findings);
   }
 
   return parsed as T;

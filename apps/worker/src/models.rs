@@ -116,9 +116,54 @@ pub struct FileEntry {
     pub content_b64: String,
 }
 
-/// Job payload passed on the Redis queue. Exactly one of the two id fields
-/// is set — a submission job is a user upload to judge; a curation-check job
-/// is the curation auto-check for a pending request (Phase 6).
+/// Job-type discriminator (Phase 20). The API sets it explicitly on NEW
+/// job shapes; LEGACY payloads (pre-Phase-20 producers — the API's
+/// submission/curation enqueues) carry NO `job_type` and default to the
+/// id-field dispatch ([`JobPayload::dispatch`]: submission_id ⇒ submission,
+/// curation_request_id ⇒ curation check). Field-additive only: existing
+/// submission/curation payload bytes are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobType {
+    Submission,
+    CurationCheck,
+    ValidateStatement,
+}
+
+/// What a claimed payload actually is — the dispatch result. `Malformed`
+/// covers an unknown/inconsistent (type, id) combination: the job is
+/// discarded with a warning and acked (it can never be processed safely).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobDispatch {
+    Submission(Uuid),
+    CurationCheck(Uuid),
+    /// Phase 20: both ids — the statement to check AND the
+    /// `statement_validations` row to finalize (the job's OWN row).
+    Validation {
+        statement_id: Uuid,
+        row_id: Uuid,
+    },
+    Malformed,
+}
+
+/// Job payload passed on the Redis queue. Exactly one id group is set:
+///
+///   * `submission_id` — a user upload to judge (Phase 4);
+///   * `curation_request_id` — the curation auto-check for a pending
+///     request (Phase 6);
+///   * `validate_statement_id` + `validate_row_id` — an on-demand statement
+///     validation (Phase 20: reference solutions vs ALL subtasks, no
+///     curation request; the outcome lands in `statement_validations`).
+///     BOTH ids are REQUIRED on the validation shape (no compat fallback —
+///     validation jobs are brand-new this phase, so no legacy validation
+///     payloads exist in the wild): the statement id says WHAT to check,
+///     the row id says WHICH `statement_validations` row to finalize. A
+///     requeued/recovered job therefore finalizes ITS OWN row — even if the
+///     startup reaper errored it first (error → real result overwrite) —
+///     and a stale job can never finalize a newer validation's row.
+///
+/// `job_type` (Phase 20) is the discriminator for the new shape; legacy
+/// payloads omit it and dispatch on the id fields (see [`JobDispatch`]).
 ///
 /// `attempt` (Phase 11) is the 1-based processing-attempt counter carried by
 /// requeued jobs; a MISSING value means 1 — backward compatible with
@@ -126,36 +171,68 @@ pub struct FileEntry {
 /// byte-stable by construction: serde_json emits struct fields in declaration
 /// order and `None` fields are skipped, so the worker can requeue a canonical
 /// payload and ack with the exact bytes it popped (LREM is byte-exact).
+/// Legacy submission/curation payloads serialize byte-identically to before
+/// (job_type is None → skipped).
 ///
-/// NOTE: a pre-Phase-11 worker would reject the `attempt` field
-/// (deny_unknown_fields) and discard the job — do not mix worker revisions
-/// across a deploy (same caveat as the Phase 6 payload extension).
+/// NOTE: a pre-Phase-20 worker would reject the `job_type`/
+/// `validate_statement_id`/`validate_row_id` fields (deny_unknown_fields)
+/// and discard the job — do not mix worker revisions across a deploy (same
+/// caveat as the Phase 6/11 payload extensions).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_type: Option<JobType>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submission_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub curation_request_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validate_statement_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validate_row_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
 }
 
 impl JobPayload {
-    /// A submission job at the given attempt (1-based).
+    /// A submission job at the given attempt (1-based). Serializes
+    /// byte-identically to the pre-Phase-20 shape (no job_type).
     pub fn submission(submission_id: Uuid, attempt: u32) -> Self {
         Self {
+            job_type: None,
             submission_id: Some(submission_id),
             curation_request_id: None,
+            validate_statement_id: None,
+            validate_row_id: None,
             attempt: Some(attempt.max(1)),
         }
     }
 
-    /// A curation auto-check job at the given attempt (1-based).
+    /// A curation auto-check job at the given attempt (1-based). Serializes
+    /// byte-identically to the pre-Phase-20 shape (no job_type).
     pub fn curation(request_id: Uuid, attempt: u32) -> Self {
         Self {
+            job_type: None,
             submission_id: None,
             curation_request_id: Some(request_id),
+            validate_statement_id: None,
+            validate_row_id: None,
+            attempt: Some(attempt.max(1)),
+        }
+    }
+
+    /// An on-demand statement-validation job at the given attempt
+    /// (1-based) — the Phase 20 shape (explicit job_type discriminator +
+    /// BOTH ids: the statement to check and the validation row to
+    /// finalize).
+    pub fn validation(statement_id: Uuid, row_id: Uuid, attempt: u32) -> Self {
+        Self {
+            job_type: Some(JobType::ValidateStatement),
+            submission_id: None,
+            curation_request_id: None,
+            validate_statement_id: Some(statement_id),
+            validate_row_id: Some(row_id),
             attempt: Some(attempt.max(1)),
         }
     }
@@ -164,6 +241,47 @@ impl JobPayload {
     /// compatible default for producers that predate the processing list).
     pub fn attempt_no(&self) -> u32 {
         self.attempt.unwrap_or(1).max(1)
+    }
+
+    /// The dispatch matrix (Phase 20):
+    ///
+    ///   * `job_type = validate_statement` + BOTH `validate_statement_id`
+    ///     and `validate_row_id` → Validation (the API's shape; both ids
+    ///     are REQUIRED — a validation job with only one of them is
+    ///     Malformed: the row id is what the job finalizes, and guessing
+    ///     "the newest running row" would let a stale job clobber a newer
+    ///     validation. No compat fallback — validation jobs are brand-new
+    ///     this phase, no legacy validation payloads exist);
+    ///   * NO job_type + exactly one legacy id → the Phase 6/11 dispatch
+    ///     (submission_id ⇒ Submission, curation_request_id ⇒ CurationCheck)
+    ///     — the discriminator DEFAULTS to the legacy meaning, so new worker
+    ///     + old jobs work;
+    ///   * explicit `job_type` (submission / curation_check) + the matching
+    ///     id → accepted (a producer may label legacy shapes explicitly);
+    ///   * anything else (unknown type, missing/mismatched id, more than one
+    ///     id) → Malformed — discard with a warning, never guess.
+    pub fn dispatch(&self) -> JobDispatch {
+        match (
+            self.job_type,
+            self.submission_id,
+            self.curation_request_id,
+            self.validate_statement_id,
+            self.validate_row_id,
+        ) {
+            (Some(JobType::ValidateStatement), None, None, Some(stmt), Some(row)) => {
+                JobDispatch::Validation {
+                    statement_id: stmt,
+                    row_id: row,
+                }
+            }
+            (None, Some(id), None, None, None) => JobDispatch::Submission(id),
+            (None, None, Some(id), None, None) => JobDispatch::CurationCheck(id),
+            (Some(JobType::Submission), Some(id), None, None, None) => JobDispatch::Submission(id),
+            (Some(JobType::CurationCheck), None, Some(id), None, None) => {
+                JobDispatch::CurationCheck(id)
+            }
+            _ => JobDispatch::Malformed,
+        }
     }
 
     /// Canonical, byte-stable serialization (see the struct docs). Used for
@@ -217,6 +335,113 @@ mod tests {
         // it is not a serialization error).
         let job: JobPayload = serde_json::from_str(r#"{"attempt":1}"#).expect("parses");
         assert!(job.submission_id.is_none() && job.curation_request_id.is_none());
+        assert!(job.validate_statement_id.is_none());
+        assert_eq!(job.dispatch(), JobDispatch::Malformed);
+    }
+
+    #[test]
+    fn legacy_payloads_dispatch_without_a_job_type() {
+        // The discriminator DEFAULTS to the legacy meaning: a pre-Phase-20
+        // payload (no job_type) dispatches on its id field — new worker +
+        // old jobs work.
+        let id = Uuid::from_u128(7);
+        let job: JobPayload =
+            serde_json::from_str(&format!(r#"{{"submission_id":"{id}"}}"#)).unwrap();
+        assert_eq!(job.dispatch(), JobDispatch::Submission(id));
+        let job: JobPayload =
+            serde_json::from_str(&format!(r#"{{"curation_request_id":"{id}"}}"#)).unwrap();
+        assert_eq!(job.dispatch(), JobDispatch::CurationCheck(id));
+    }
+
+    #[test]
+    fn validation_payload_round_trips_and_dispatches() {
+        let stmt = Uuid::from_u128(9);
+        let row = Uuid::from_u128(10);
+        let raw = JobPayload::validation(stmt, row, 2).to_payload_string();
+        assert_eq!(
+            raw,
+            format!(
+                r#"{{"job_type":"validate_statement","validate_statement_id":"{stmt}","validate_row_id":"{row}","attempt":2}}"#
+            )
+        );
+        let back: JobPayload = serde_json::from_str(&raw).expect("round-trip");
+        assert_eq!(
+            back.dispatch(),
+            JobDispatch::Validation {
+                statement_id: stmt,
+                row_id: row
+            }
+        );
+        assert_eq!(back.attempt_no(), 2);
+
+        // The API's enqueue shape (no attempt) parses and dispatches.
+        let api_shape = format!(
+            r#"{{"job_type":"validate_statement","validate_statement_id":"{stmt}","validate_row_id":"{row}"}}"#
+        );
+        let job: JobPayload = serde_json::from_str(&api_shape).unwrap();
+        assert_eq!(
+            job.dispatch(),
+            JobDispatch::Validation {
+                statement_id: stmt,
+                row_id: row
+            }
+        );
+        assert_eq!(job.attempt_no(), 1);
+    }
+
+    #[test]
+    fn legacy_serialization_is_unchanged_and_inconsistent_shapes_are_malformed() {
+        let id = Uuid::from_u128(42);
+        // Byte-identical to the pre-Phase-20 shapes (the existing stability
+        // test above pins the submission shape; this pins curation + the
+        // no-job_type guarantee).
+        assert_eq!(
+            JobPayload::curation(id, 1).to_payload_string(),
+            format!(r#"{{"curation_request_id":"{id}","attempt":1}}"#)
+        );
+        assert!(!JobPayload::submission(id, 1)
+            .to_payload_string()
+            .contains("job_type"));
+
+        // Inconsistent (type, id) combinations are Malformed — never guess.
+        let bad: JobPayload = serde_json::from_str(
+            r#"{"job_type":"validate_statement","submission_id":"00000000-0000-0000-0000-000000000001"}"#,
+        )
+        .unwrap();
+        assert_eq!(bad.dispatch(), JobDispatch::Malformed);
+        let bad: JobPayload = serde_json::from_str(
+            r#"{"job_type":"submission","validate_statement_id":"00000000-0000-0000-0000-000000000001"}"#,
+        )
+        .unwrap();
+        assert_eq!(bad.dispatch(), JobDispatch::Malformed);
+        // Two ids at once → Malformed.
+        let bad: JobPayload = serde_json::from_str(
+            r#"{"submission_id":"00000000-0000-0000-0000-000000000001","validate_statement_id":"00000000-0000-0000-0000-000000000002"}"#,
+        )
+        .unwrap();
+        assert_eq!(bad.dispatch(), JobDispatch::Malformed);
+
+        // The validation shape REQUIRES both ids — one alone is Malformed
+        // (the row id is what the job finalizes; guessing "the newest
+        // running row" would let a stale job clobber a newer validation).
+        let stmt = "00000000-0000-0000-0000-000000000001";
+        let row = "00000000-0000-0000-0000-000000000002";
+        let bad: JobPayload = serde_json::from_str(&format!(
+            r#"{{"job_type":"validate_statement","validate_statement_id":"{stmt}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(bad.dispatch(), JobDispatch::Malformed);
+        let bad: JobPayload = serde_json::from_str(&format!(
+            r#"{{"job_type":"validate_statement","validate_row_id":"{row}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(bad.dispatch(), JobDispatch::Malformed);
+        // Validation ids under a WRONG job_type → Malformed too.
+        let bad: JobPayload = serde_json::from_str(&format!(
+            r#"{{"job_type":"submission","validate_statement_id":"{stmt}","validate_row_id":"{row}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(bad.dispatch(), JobDispatch::Malformed);
     }
 }
 

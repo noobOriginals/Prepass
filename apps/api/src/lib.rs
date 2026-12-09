@@ -15,6 +15,7 @@ pub mod config;
 pub mod csp;
 pub mod error;
 pub mod handlers;
+pub mod lint;
 pub mod models;
 pub mod pagination;
 pub mod queue;
@@ -155,6 +156,22 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/author/statements/{slug}/revisions/{n}",
             get(handlers::revisions::get_revision),
+        )
+        // Statement validation, quality lint & reference solutions
+        // (Phase 20). Owner-gated: the validation rows carry per-subtask
+        // reference timings (the author's own data); lint reports are
+        // author feedback. No public endpoint reads statement_validations.
+        .route(
+            "/api/author/statements/{slug}/validate",
+            post(handlers::validation::validate_statement),
+        )
+        .route(
+            "/api/author/statements/{slug}/validation",
+            get(handlers::validation::get_latest_validation),
+        )
+        .route(
+            "/api/author/statements/{slug}/lint",
+            get(handlers::validation::lint_statement),
         )
         // Every unknown /api path still answers with a JSON error.
         .route("/api/{*rest}", any(api_not_found));

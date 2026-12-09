@@ -140,11 +140,13 @@ export async function authorViaUi(page: Page, options: AuthorViaUiOptions): Prom
   // statement spec requires exactly those; no select interaction needed.
 
   if (options.withReferenceSolution) {
-    // The reference-solution editor lives in a collapsed <details>. Its
-    // language select defaults to python (= the statement language, which
-    // the curation submit endpoint requires to match).
+    // The reference-solution editor lives in a collapsed <details>. Phase
+    // 20: solutions are 0..5 ROWS — add one, then fill it. Its language
+    // select defaults to the statement language (python — which the
+    // curation submit endpoint and the quality lint require to match).
     await page.locator('details.ref-details summary').click();
-    await page.locator('.ref-details').getByLabel('Source').fill(ECHO_SOLUTION);
+    await page.getByRole('button', { name: '+ Add reference solution' }).click();
+    await page.locator('.ref-row').first().getByLabel('Source').fill(ECHO_SOLUTION);
   }
 
   const cards = page.locator('.subtask');

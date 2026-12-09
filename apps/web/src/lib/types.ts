@@ -169,6 +169,9 @@ export interface ApiErrorBody {
     code: string;
     message: string;
   };
+  /** Phase 20: present on `lint_failed` (400) responses — the structured
+   *  quality-lint findings that blocked the action. Absent otherwise. */
+  findings?: LintFinding[];
 }
 
 // ---------------------------------------------------------------- submissions
@@ -326,8 +329,11 @@ export interface SubtaskChange {
 
 export type ReferenceSolutionChangeKind = 'added' | 'removed' | 'changed';
 
-/** A reference-solution change — solutions are paired by language (first
- * occurrence per language; they carry no stable id). */
+/** A reference-solution change — solutions are paired content-aware
+ * (Phase 20): identical language+source pair first (verbatim = same
+ * solution, so reordering/editing others can't mis-pair duplicates), the
+ * remainder by language (first occurrence per language); they carry no
+ * stable id. */
 export interface ReferenceSolutionChange {
   kind: ReferenceSolutionChangeKind;
   language: Language;
@@ -408,6 +414,94 @@ export interface RevisionDetail {
   snapshot: RevisionSnapshot;
   change_summary: RevisionChangeSummary | null;
   compared_against: number | null;
+}
+
+// ---------------------------------------------------------------- statement validation (Phase 20)
+
+/** Validation run status. `running` = queued/processing (passed is null);
+ *  `passed`/`failed` = the check ran; `error` = the check could not
+ *  complete (terminal, negative — `detail.reason` carries why). */
+export type ValidationStatus = 'running' | 'passed' | 'failed' | 'error';
+
+/** One (reference solution × subtask) execution — the reference timing for
+ *  one subtask by one solution. `exceeds_time_target` is the warning signal
+ *  (the reference ran slower than the subtask's time target) — recorded
+ *  even when the verdict is `correct` and the validation passed. */
+export interface ValidationSolutionRun {
+  solution_index: number;
+  language: Language;
+  verdict: SubtaskVerdict;
+  /** Measured in-container program time — null when the run never
+   *  executed (e.g. a compile failure). */
+  time_ms: number | null;
+  memory_kb: number | null;
+  exceeds_time_target: boolean;
+}
+
+/** One subtask's validation record — position + the per-solution runs.
+ *  `time_target_ms` is the subtask's target AT VALIDATION TIME (the
+ *  comparison basis for `exceeds_time_target`). */
+export interface ValidationSubtaskResult {
+  position: number;
+  is_example: boolean;
+  time_target_ms: number;
+  results: ValidationSolutionRun[];
+}
+
+/** One failure — which subtask, which solution, why. */
+export interface ValidationFailure {
+  solution_index: number;
+  language: Language;
+  position: number;
+  is_example: boolean;
+  verdict: SubtaskVerdict;
+  reason: string | null;
+}
+
+/** The structured detail payload: `failures` (empty when passed) + the
+ *  `reason` for status='error' (what failed — exhausted attempts, lost
+ *  job, worker restart). */
+export interface ValidationDetail {
+  failures: ValidationFailure[];
+  reason: string | null;
+}
+
+/** One validation run — the latest-validation polling endpoint's payload.
+ *  Owner-gated; `detail`/`per_subtask` are null while running. */
+export interface StatementValidation {
+  id: string;
+  statement_id: string;
+  status: ValidationStatus;
+  /** null while running; false on error (terminal, negative). */
+  passed: boolean | null;
+  detail: ValidationDetail | null;
+  per_subtask: ValidationSubtaskResult[] | null;
+  requested_by: string;
+  created_at: string;
+  completed_at: string | null;
+}
+
+// ---------------------------------------------------------------- quality lint (Phase 20)
+
+/** Lint finding severity. `error` blocks publish/curation-submit (400 with
+ *  the findings); `warning` is advisory — surfaced, never blocking. */
+export type LintSeverity = 'error' | 'warning';
+
+/** One quality-lint finding. `code` is a stable identifier mirrored by the
+ *  server lint engine (apps/api/src/lint.rs) and the client mirror
+ *  (#lib/lint.ts) — the three agree on the code vocabulary. */
+export interface LintFinding {
+  severity: LintSeverity;
+  code: string;
+  message: string;
+  /** Per-subtask findings carry the subtask position; statement-level
+   *  findings are null. */
+  subtask_position: number | null;
+}
+
+/** The lint report (GET /author/statements/{slug}/lint). */
+export interface LintReport {
+  findings: LintFinding[];
 }
 
 // ---------------------------------------------------------------- admin (Phase 7)

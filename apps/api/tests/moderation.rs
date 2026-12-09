@@ -131,9 +131,15 @@ async fn register_user_with_role(db: &TestDb, role: &str) -> (String, String) {
 }
 
 /// A minimal valid stdin-mode statement body with one example + one hidden subtask.
+/// The title carries a unique suffix — Phase 20's quality lint BLOCKS
+/// publishing a statement whose title duplicates an existing one
+/// (case-insensitive), and several tests publish two statements in one DB.
 fn valid_statement_body() -> Value {
     json!({
-        "title": "Add two numbers",
+        "title": format!(
+            "Add two numbers-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ),
         "statement_md": "Read two integers and print their sum.",
         "language": "python",
         "io_mode": "stdin",
@@ -1028,7 +1034,12 @@ async fn closed_public_detail_is_owner_only() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "owner detail failed: {detail}");
-    assert_eq!(detail["title"], "Add two numbers");
+    // The title carries the valid_statement_body unique suffix — pin the
+    // prefix, not the full string.
+    assert!(detail["title"]
+        .as_str()
+        .unwrap()
+        .starts_with("Add two numbers"));
     assert!(!detail["closed_at"].is_null());
     assert_eq!(detail["closed_reason"], "policy");
     assert_eq!(detail["author_handle"], owner_handle);

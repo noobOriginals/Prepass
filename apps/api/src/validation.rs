@@ -396,34 +396,44 @@ fn validate_file_side(files: &[FileEntry], position: i32, label: &str) -> Result
     Ok(())
 }
 
-fn validate_file_path(path: &str, position: i32, label: &str) -> Result<(), ApiError> {
-    let invalid = |why: &str| {
-        err(format!(
-            "subtask #{position}: {label}: path '{path}': {why}"
-        ))
-    };
+/// The path-rule violation for one file path (pure, centralized — Phase
+/// 20): `None` when the path is well-formed, otherwise the human-readable
+/// reason. Used by BOTH the authoring validation ([`validate_file_path`])
+/// and the quality lint engine (`crate::lint`) so the two can never drift.
+/// Mirrored client-side in apps/web/src/lib/lint.ts.
+pub fn file_path_violation(path: &str) -> Option<String> {
     if path.is_empty() || path.len() > 256 {
-        return Err(invalid("must be 1-256 characters"));
+        return Some("must be 1-256 characters".to_string());
     }
     if path.starts_with('/') || path.starts_with('\\') || path.contains('\\') {
-        return Err(invalid("must be a relative path with '/' separators"));
+        return Some("must be a relative path with '/' separators".to_string());
     }
     let components: Vec<&str> = path.split('/').collect();
     if components.len() > 8 {
-        return Err(invalid("too many path components (max 8)"));
+        return Some("too many path components (max 8)".to_string());
     }
     for c in &components {
         if c.is_empty() || *c == "." || *c == ".." {
-            return Err(invalid("must not contain empty components, '.' or '..'"));
+            return Some("must not contain empty components, '.' or '..'".to_string());
         }
     }
     if !path
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
     {
-        return Err(invalid(
-            "may only contain letters, digits, '-', '_', '.' and '/'",
-        ));
+        return Some("may only contain letters, digits, '-', '_', '.' and '/'".to_string());
+    }
+    None
+}
+
+fn validate_file_path(path: &str, position: i32, label: &str) -> Result<(), ApiError> {
+    let invalid = |why: String| {
+        err(format!(
+            "subtask #{position}: {label}: path '{path}': {why}"
+        ))
+    };
+    if let Some(why) = file_path_violation(path) {
+        return Err(invalid(why));
     }
     Ok(())
 }

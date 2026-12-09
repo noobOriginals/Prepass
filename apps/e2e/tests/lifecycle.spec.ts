@@ -33,8 +33,10 @@ test('statement lifecycle: publish → unpublish → vanishes → republish → 
   page.on('dialog', (dialog) => dialog.accept());
 
   // ---- 1. register + author + publish ------------------------------------
+  // With a reference solution — Phase 20's Validate step (5c) runs it
+  // against every subtask; the curation/flow steps are unaffected.
   await registerViaUi(page, identity);
-  await authorViaUi(page, { identity });
+  await authorViaUi(page, { identity, withReferenceSolution: true });
   await publishViaUi(page);
 
   // ---- 2. browse lists it (User-created tab) ------------------------------
@@ -89,6 +91,23 @@ test('statement lifecycle: publish → unpublish → vanishes → republish → 
   await expect(revisionDetail).toContainText('1 statement field changed');
   await expect(revisionDetail).toContainText('Statement fields');
   await expect(revisionDetail).toContainText(editedTitle);
+
+  // ---- 5c. Phase 20: Validate — the author's pre-curation feedback loop.
+  // The Validate action enqueues an on-demand validation (the reference
+  // solution vs ALL subtasks, the example included — the real worker +
+  // sandbox judge it) and the panel polls to the outcome, rendering the
+  // per-subtask reference timings table.
+  const validationPanel = page.locator('.validation-panel');
+  await validationPanel.getByRole('button', { name: 'Validate' }).click();
+  await expect(
+    validationPanel.locator('.pp-badge').filter({ hasText: /^passed$/ })
+  ).toBeVisible({ timeout: 120_000 });
+  // (getByRole heading — getByText would also match the panel's note text.)
+  await expect(
+    validationPanel.getByRole('heading', { name: 'Reference timings' })
+  ).toBeVisible();
+  // One timing row per subtask (example + hidden — the check covers ALL).
+  await expect(validationPanel.locator('.pp-table tbody tr')).toHaveCount(2);
 
   // ---- 6. back in browse + still submittable -------------------------------
   // (The title now carries the " edited" suffix — the browse filter matches

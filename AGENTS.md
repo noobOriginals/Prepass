@@ -178,7 +178,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: `statement_revisions` table (statement_id, revision_no, author_id, snapshot jsonb — title/md/language/io_mode/reference_solutions + subtasks array, created_at); snapshot written on every edit; `curation_requests.revision_no` pins a request to the reviewed version; revision list/detail API (author/curator) with server-computed change summary (md diff + subtask field-level changes); UI revision viewers for authors/curators + "changed since last review" indicator on curation requests.
   - Acceptance: every edit creates a revision; authors/curators browse + diff; curation pinned to a revision; tests green.
 
-- [ ] **Phase 20 — Statement validation, quality lint & reference solutions**
+- [x] **Phase 20 — Statement validation, quality lint & reference solutions**
   - Goal: authors validate statements before curation (roadmap 2).
   - Deliverables: on-demand validation — "Validate" action enqueues a `validate_statement_id` job reusing the auto-check pipeline (reference solutions vs ALL subtasks, no curation request); result stored in `statement_validations` (status/passed/detail/per-subtask reference timings) + author polling UI; warning when a reference exceeds a subtask time target; quality lint (server + client: limits coherence, files-mode shape, reference-language match, duplicate-title detection, md bounds) surfaced before publish/curation; multiple reference solutions UI (0..5: language + source, prefilled on edit) used by validation/auto-check.
   - Acceptance: validate runs end-to-end and surfaces per-subtask reference timings; lint blocks bad shapes; multi-solution authoring works; tests (API + worker) green.
