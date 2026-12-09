@@ -158,7 +158,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: `apps/e2e` Playwright package — golden path (register → author via UI → publish → submit → results 100%) + curation path (author submits → admin promotes curator → approve → Curated badge); admin seeded via `make deploy-seed`; `make e2e`; CI job mirroring the smoke job (production stack, main branch + manual dispatch). Every later user-visible phase extends these specs.
   - Acceptance: `make e2e` green locally and in CI.
 
-- [ ] **Phase 16 — Operational readiness**
+- [x] **Phase 16 — Operational readiness**
   - Goal: storage abstraction, backups, deploy hardening.
   - Deliverables: `packages/prepass-storage` crate (`trait Storage { write_key, read_key }` + `LocalDriver`); API + worker depend on it; `STORAGE_DRIVER` accepts only `local` (fail-fast, "S3 planned" message); README/DEPLOY/PLAN storage claims corrected; `scripts/backup.sh` (pg_dump + storage-volume tar → DEST) + `scripts/restore.sh` (explicit confirmation) + `make backup`/`make restore` + DEPLOY.md backup/restore section (cron example; Redis queue state ephemeral); round-trip verified; sample reverse-proxy configs (Caddy + nginx) with TLS + security headers; JWT-secret rotation procedure; resource-planning notes (concurrency × per-run limits).
   - Acceptance: refactor behavior-identical (existing tests green); backup/restore round-trip verified; docs merged.

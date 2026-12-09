@@ -1,0 +1,12 @@
+[package]
+name = "prepass-storage"
+description = "Storage abstraction for Prepass uploaded sources: the Storage trait, the key contract, and the local-disk driver. An S3-compatible driver is planned — STORAGE_DRIVER accepts only 'local' until then."
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+# Deliberately ~zero new surface: both deps are already in the workspace
+# graph via prepass-api / prepass-worker (no new external crates — the
+# lockfile change is the new member + edges only).
+tokio = { version = "1", features = ["fs", "rt"] }
+uuid = { version = "1", features = ["v4"] }

@@ -1,0 +1,77 @@
+# Prepass — sample nginx reverse-proxy config (Phase 16).
+#
+# DOCUMENTED SAMPLE — not wired into deploy/docker-compose.yml. Copy to
+# /etc/nginx/sites-available/prepass.conf (or your distro's equivalent),
+# adapt the server_name + cert paths, then:
+#
+#   certbot --nginx -d example.com     # obtains certs AND rewrites the
+#                                      # TLS lines below for you
+#   nginx -t && systemctl reload nginx
+#
+# The API publishes on 127.0.0.1:${WEB_PORT:-8080} (loopback-only by design —
+# docs/DEPLOY.md "Expose it"), so nginx runs on the same host.
+
+# --- HTTP: redirect everything to HTTPS ---------------------------------------
+server {
+    listen 80;
+    listen [::]:80;
+    server_name example.com;
+
+    # certbot's --nginx flag rewrites this block into the standard
+    # acme-challenge + 301 pair; until then a plain redirect is fine.
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# --- HTTPS: the app ----------------------------------------------------------------
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name example.com;
+
+    # TLS via certbot — uncomment after `certbot --nginx -d example.com`
+    # (it fills these in automatically), or point at your own cert paths:
+    # ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+    # ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+    # ssl_protocols       TLSv1.2 TLSv1.3;
+
+    # Upload cap — keep in sync with MAX_UPLOAD_BYTES (default 262144 =
+    # 256 KiB). Matching the app's cap keeps rejections consistent at the
+    # edge (nginx 413) and the API (413); nginx's 1m default would also
+    # work, but then oversized uploads are only caught one layer down.
+    client_max_body_size 256k;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # Note: the app never trusts X-Forwarded-For for throttling (its
+        # throttles are per-email/per-user, not per-IP — docs/DEPLOY.md);
+        # these headers are for access logs only.
+    }
+
+    # Security headers.
+    #
+    # The API ALREADY sets its own conservative headers on every response:
+    # CSP (script-src hashed at startup), X-Content-Type-Options: nosniff,
+    # X-Frame-Options: DENY, Referrer-Policy: strict-origin-when-cross-origin,
+    # Permissions-Policy, Cross-Origin-Opener-Policy. This block COMPLEMENTS
+    # them — it must not weaken or replace them:
+    #
+    #  - HSTS is the PROXY's job: the app cannot emit it over plain HTTP and
+    #    TLS terminates here. 2 years, subdomains included — only enable
+    #    includeSubDomains if you actually serve every subdomain over TLS.
+    #  - The other three repeat the app's EXACT values as an edge safety net.
+    #    nginx `add_header` APPENDS, so browsers see duplicate-but-identical
+    #    values (harmless); drop these three lines if you prefer a single
+    #    source of truth. The CSP passes through untouched (not listed
+    #    here, deliberately).
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+    add_header X-Content-Type-Options    "nosniff"                             always;
+    add_header Referrer-Policy           "strict-origin-when-cross-origin"     always;
+    add_header X-Frame-Options           "DENY"                                always;
+}

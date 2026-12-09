@@ -28,6 +28,10 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY apps/api/Cargo.toml apps/api/Cargo.toml
 COPY apps/worker/Cargo.toml apps/worker/Cargo.toml
+# Phase 16: the storage crate is a workspace member AND an api dependency —
+# both its manifest and its source must be in the build context.
+COPY packages/prepass-storage/Cargo.toml packages/prepass-storage/Cargo.toml
+COPY packages/prepass-storage/src packages/prepass-storage/src
 COPY apps/api/src apps/api/src
 COPY migrations migrations
 RUN cargo build --release -p prepass-api

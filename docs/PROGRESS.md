@@ -48,8 +48,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 13 — Design system, dark mode & rich-text foundations | ✅ Done | `0f2b903` |
 | 14 — Route migration & SPA polish | ✅ Done | `2b0d9a9` |
 | 15 — E2E harness & CI | ✅ Done | `44aa0d4` |
+| 16 — Operational readiness | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 16 — Operational readiness**
+**Next up: Phase 17 — Statement integrity & edit policy**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -1335,3 +1336,110 @@ make web-check && make web-test && make lint && make audit
 - Local `migrations/0005+0006` were mode 600 on this machine (a local artifact
   — git tracks 100644), which broke the prod image build (`migrate` runs as uid
   1000); `chmod 644` applied locally, not a repo change.
+
+### Phase 16 — Operational readiness — ✅ Done
+
+**Scope**: storage abstraction, backups, deploy hardening — `packages/prepass-storage`
+(trait Storage + LocalDriver) consumed by API + worker; `STORAGE_DRIVER` fail-fast;
+backup/restore scripts + make targets + verified round-trip; proxy samples;
+JWT-rotation procedure; resource-planning notes; storage-claim corrections.
+
+**Done**
+- **`packages/prepass-storage`** — `trait Storage { write_key, read_key }` (RPITIT +
+  `Send`, no new deps) + `LocalDriver` (the old `apps/api/src/storage.rs` logic moved
+  verbatim: key validation, atomic write-then-rename, layout, byte-identical error
+  messages via `StorageError`); shared `resolve_key` + `validate_driver`. 12 unit
+  tests (round-trip, validation edges, relative-root regression, tmp-debris, message
+  identity pins).
+- **API + worker consume it** — `AppState` holds `Arc<LocalDriver>`; upload writes via
+  `state.storage.write_key`; worker `db::resolve_source_path` delegates to the shared
+  key contract (path-helper route; std::fs read + error semantics unchanged). Both
+  Dockerfiles COPY the new member. Behavior-identical: all 237 pre-existing tests
+  green unmodified (259 total now).
+- **`STORAGE_DRIVER`** — validated at config load in BOTH apps (only `local`; any
+  other value panics: "only 'local' is implemented; S3-compatible driver is planned —
+  see docs/DEPLOY.md"); wired into both .env.examples, compose passthroughs, DEPLOY
+  config table; 3+3 config-validation tests.
+- **Backups** — `scripts/backup.sh` + `make backup DEST=…`: pg_dump inside the compose
+  postgres container + sources-volume tar via throwaway container (named volume, no
+  host paths; digest-pinned postgres image as tar helper) → timestamped dump/tar/
+  manifest (versions, row counts, sha256s); empty-artifact aborts. `scripts/restore.sh`
+  + `make restore`: newest complete pair, manifest printed, NON-EMPTY warnings,
+  explicit confirmation ALWAYS (type `prepass-prod` or `--yes`/`YES=1`; refuses
+  non-TTY silent), stops writers → schema drop + replay → volume wipe + re-extract
+  re-chowned to the API uid → restart (migrate forward-applies). DEPLOY.md §8: cron
+  example, retention, **Redis queue state ephemeral** (lost jobs → reaper fails stuck
+  submissions → users resubmit), fresh-stack procedure.
+- **Round-trip verified** — `scripts/verify-backup-roundtrip.sh` + make target: real
+  backup → throwaway-DB restore + temp extraction; counts + users-md5 + file list +
+  marker + known-file sha256 all identical; trap cleanup (live data untouched).
+  Executed twice (post-e2e + post-restore): 39/28/62/20/20/26/20/7/3/7 rows + 21
+  files identical pre/post, then the restored stack re-verified.
+- **Docs** — README/DEPLOY/PLAN §4 storage claims corrected ("local disk now;
+  S3-compatible driver planned — abstraction in place"); DEPLOY §9 proxy samples
+  (deploy/examples/caddy.Caddyfile + nginx.conf.example — complement the app's own
+  headers; HSTS is the proxy's; client_max_body_size = upload cap), §10 JWT-secret
+  rotation (all sessions invalid, no dual-secret yet, zero-downtime NOT claimed),
+  §11 resource planning (concurrency × HARNESS_MEMORY_MAX_MB table, Go staging peak,
+  PG/Redis + disk sizing). §8/§9 renumbered → §12/§13 (references checked).
+- **Review-cycle fix (round 2)** — `restore.sh` now restarts `redis` + api + worker
+  (neither api nor worker declares `depends_on: redis`; a restore from a fully-stopped
+  stack previously left the worker crash-looping on the queue connection while printing
+  "restore complete" — found by the reviewer executing the §8.5 DR path end-to-end;
+  fixed + re-verified: worker connected (`waiting for judging jobs`), `/health/ready`
+  `redis: ok`, `make smoke` 100%). `backup.sh` if-wraps its pipelines so a mid-pipe
+  failure removes the partial artifact (pipefail would otherwise exit before the
+  empty-check cleanup); restore's "complete backup" selection now requires all three
+  artifacts (dump + tar + manifest). Reviewer pinned the worker key-contract deviations
+  with `apps/worker/tests/resolve_source.rs` (4 tests).
+
+**Key files**: `packages/prepass-storage/src/{lib,local}.rs`,
+`apps/api/src/{storage,state,config}.rs` + `handlers/submissions.rs`,
+`apps/worker/src/{db,config}.rs`, `apps/{api,worker}/tests/storage_driver.rs`,
+`apps/worker/tests/resolve_source.rs` (reviewer),
+`scripts/{backup,restore,verify-backup-roundtrip}.sh`, `Makefile`,
+`deploy/{docker-compose.yml,.env.example,examples/}`, `docker/*.Dockerfile`,
+`docs/DEPLOY.md`, `README.md`, `docs/PLAN.md`
+
+**Verify by**:
+```sh
+make lint && make test        # 259 cargo tests green (237 pre-existing unmodified
+                              # + 12 crate + 6 config-validation + 4 reviewer's resolve_source)
+make web-check                # frontend untouched
+make e2e                      # 7/7 — new images, real judging through the trait
+make verify-backup-roundtrip  # fidelity proof (throwaway DB; live data untouched)
+make audit                    # deps changed (lockfile: new member)
+```
+
+**Notes / gotchas**
+- **Phase 5 tracker correction** — the Phase 5 entry's claim "Tests now cover both
+  [absolute + relative STORAGE_DIR]" was inaccurate: the API tests used absolute
+  temp-dir roots throughout. Real relative-`STORAGE_DIR` regression coverage landed
+  with THIS phase's crate test (`prepass-storage`:
+  `relative_dir_normalizes_against_the_cwd_once` — the Phase 5 bug where a relative
+  root failed the in-root check and every upload 500'd). The worker-side raw-join
+  semantics are pinned by the reviewer's `resolve_source.rs`.
+- **The real restore run caught a bug**: `gunzip -c | tar -xzf -` double-decompresses
+  (busybox tar "invalid magic"). Fixed in restore.sh (raw gzip file into the container)
+  + the same pattern proactively fixed in the round-trip script. This is why the
+  scripts were executed, not just written.
+- **Worker rejection messages changed** ("source_file must be …" → "storage key must
+  be …") and a leading `./` is no longer accepted by the worker's validator — both
+  unobservable: stored keys are always API-generated canonical `submissions/<uuid>/
+  source.<ext>`, and the deviations are now pinned by the reviewer's
+  `apps/worker/tests/resolve_source.rs` (hardening, not a behavior change).
+- **`STORAGE_DRIVER` is validated but not stored** in the configs — the only accepted
+  value is the only implementation; storing it would have forced ~11 test-literal
+  edits. The field returns when a second driver exists.
+- **The trait is not `dyn`-compatible** (RPITIT + Send) — AppState holds the concrete
+  LocalDriver; the S3 driver will introduce enum/boxed dispatch. Documented in-crate.
+- **Restore chowns the volume to 1000:1000** — coupled to docker/api.Dockerfile's
+  `useradd --uid 1000`; a root-owned volume would break future uploads. Commented.
+- **backup.sh's TAR_IMAGE duplicates the compose postgres pin** (sync comment in all
+  three scripts) — the alpine base's busybox tar/find/sha256sum are the tooling; no
+  extra image is pulled.
+- **Round-trip is NOT wired into CI** (deliberate: it needs a stack with data; the
+  e2e/smoke jobs already own stack lifecycle) — make target + DEPLOY.md §8.4 document
+  it; wire into CI as a follow-up if desired.
+- Restore of an older dump forward-applies newer migrations on restart (linear,
+  additive); full point-in-time rollback = redeploy the matching commit (DEPLOY §12).

@@ -19,6 +19,10 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY apps/api/Cargo.toml apps/api/Cargo.toml
 COPY apps/worker/Cargo.toml apps/worker/Cargo.toml
+# Phase 16: the storage crate is a workspace member AND a worker dependency —
+# both its manifest and its source must be in the build context.
+COPY packages/prepass-storage/Cargo.toml packages/prepass-storage/Cargo.toml
+COPY packages/prepass-storage/src packages/prepass-storage/src
 COPY apps/worker/src apps/worker/src
 # The explicit seccomp profile is embedded into the worker binary at compile
 # time (include_str!) — it must be present in the build context.

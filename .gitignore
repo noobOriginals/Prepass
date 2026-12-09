@@ -21,6 +21,10 @@ apps/web/.vite/
 data/
 var/
 
+# Backup artifacts (make backup DEST=... — DB dumps + source tars; never
+# commit these, they contain user data).
+backups/
+
 # Workspace-local tool installs (e.g. `make audit` falls back to
 # .cargo-home/bin/cargo-audit when cargo-audit is not on PATH)
 .cargo-home/

@@ -75,6 +75,9 @@ services:
       API_HOST: 0.0.0.0
       API_PORT: "8080"
       HARNESS_MEMORY_MAX_MB: ${HARNESS_MEMORY_MAX_MB:-2048}
+      # Phase 16: storage driver — only "local" is accepted (fail-fast at
+      # startup otherwise; S3-compatible driver planned, docs/DEPLOY.md).
+      STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
       STORAGE_DIR: /data/sources
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-262144}
       STATIC_DIR: /app/static
@@ -132,6 +135,9 @@ services:
       REDIS_URL: redis://redis:6379
       REDIS_QUEUE: ${REDIS_QUEUE:-prepass:judge}
       HARNESS_MEMORY_MAX_MB: ${HARNESS_MEMORY_MAX_MB:-2048}
+      # Phase 16: storage driver — only "local" is accepted (fail-fast at
+      # startup otherwise; S3-compatible driver planned, docs/DEPLOY.md).
+      STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
       STORAGE_DIR: /data/sources
       STAGING_DIR: /data/staging
       STAGING_VOLUME: prepass-staging

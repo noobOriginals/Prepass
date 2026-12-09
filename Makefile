@@ -1,4 +1,4 @@
-.PHONY: help up down logs dev dev-web build test test-judging check lint web-check web-test fmt clippy hooks progress clean db-migrate db-seed deploy-up deploy-down deploy-migrate deploy-logs deploy-seed smoke e2e e2e-browser audit
+.PHONY: help up down logs dev dev-web build test test-judging check lint web-check web-test fmt clippy hooks progress clean db-migrate db-seed deploy-up deploy-down deploy-migrate deploy-logs deploy-seed smoke e2e e2e-browser audit backup restore verify-backup-roundtrip
 
 # --- configuration -----------------------------------------------------------
 
@@ -129,6 +129,17 @@ e2e-browser: ## Install the chromium browser for `make e2e` (idempotent)
 
 e2e: ## Browser E2E suite vs the production stack — full lifecycle: scripts/e2e.sh (env → deploy-up → seed → Playwright → teardown)
 	./scripts/e2e.sh
+
+# --- backups (Phase 16) -------------------------------------------------------------
+
+backup: ## Back up the production stack (pg_dump + sources-volume tar + manifest) → DEST (default ./backups): make backup DEST=./backups
+	./scripts/backup.sh "$(DEST)"
+
+restore: ## Restore the newest complete backup in DEST into the production stack (explicit confirmation required; YES=1 for non-interactive)
+	./scripts/restore.sh "$(DEST)" $(if $(YES),--yes)
+
+verify-backup-roundtrip: ## Verify backup→restore fidelity against a THROWAWAY database + temp extraction (live data untouched)
+	./scripts/verify-backup-roundtrip.sh
 
 # --- security audit (Phase 9) ---------------------------------------------------
 

@@ -80,6 +80,17 @@ impl Config {
             .unwrap_or(2048);
         let redis_queue = env::var("REDIS_QUEUE").unwrap_or_else(|_| "prepass:judge".to_string());
         let storage_dir = env::var("STORAGE_DIR").unwrap_or_else(|_| "./var/sources".to_string());
+        // Phase 16: the storage driver. Only "local" is implemented (the
+        // S3-compatible driver is planned — docs/DEPLOY.md); any other value
+        // is a configuration error and fails fast HERE, at config load —
+        // never a silent fallback. The validated value is not stored: the
+        // only accepted driver is the only implementation (AppState builds
+        // the LocalDriver from STORAGE_DIR); the field returns when a second
+        // driver exists.
+        let storage_driver = env::var("STORAGE_DRIVER").unwrap_or_else(|_| "local".to_string());
+        if let Err(e) = prepass_storage::validate_driver(&storage_driver) {
+            panic!("{e}");
+        }
         let max_upload_bytes = env::var("MAX_UPLOAD_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())

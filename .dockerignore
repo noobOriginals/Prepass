@@ -1,8 +1,9 @@
 # Build-context hygiene for the production Dockerfiles (docker/*.Dockerfile).
 #
 # The Dockerfiles COPY only the paths they list (workspace manifests,
-# apps/*/src, apps/web, migrations, docker/seccomp-sandbox.json,
-# docker/healthcheck-worker.sh). Everything below is either dead weight in
+# apps/*/src, packages/prepass-storage, apps/web, migrations,
+# docker/seccomp-sandbox.json, docker/healthcheck-worker.sh). Everything
+# below is either dead weight in
 # the context (a local cargo target/ alone is gigabytes — it used to be
 # shipped to the daemon on every build) or must never enter an image build
 # (env files with secrets). If a Dockerfile ever starts COPYing something

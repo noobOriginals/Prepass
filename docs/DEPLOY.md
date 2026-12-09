@@ -58,6 +58,10 @@ reverse proxy (recommended — TLS termination, real rate limiting, auth for /ad
 Do **not** expose the API directly without a proxy. The app is designed for
 private/self-hosted use; a public deployment needs a proxy (TLS + rate limiting).
 
+Sample reverse-proxy configs live in `deploy/examples/` — a Caddyfile
+(automatic HTTPS) and an nginx server block (certbot TLS paths, upload-cap
+matching). They are documented samples, not wired into compose — see §9.
+
 ### First admin
 
 Create the seed admin once the stack is up (run against the DEPLOYED database —
@@ -102,6 +106,7 @@ Key decisions:
 | `WEB_PORT` | Loopback port the API is published on (default 8080). |
 | `ENVIRONMENT=production` | Set by the compose file. Turns on fail-fast guards: weak/default JWT secrets abort startup. |
 | `STAGING_VOLUME` | `prepass-staging` (compose-managed). The host mountpoint is resolved via `docker volume inspect` — no host path is baked into the image or compose file. |
+| `STORAGE_DRIVER` | Storage driver (Phase 16). Only `local` is implemented — any other value fails fast at startup ("S3-compatible driver is planned"). The abstraction (`packages/prepass-storage`: `trait Storage` + `LocalDriver`) is in place for the future S3-compatible driver. |
 | `STORAGE_DIR` | `/data/sources` (shared volume `prepass-sources`) — upload storage. |
 | `SANDBOX_IMAGE_*` | Digest-pinned sandbox images. See §5. |
 | `HARNESS_MEMORY_MAX_MB` | Ceiling for per-subtask memory limits (default 2048). Authors cannot exceed it. |
@@ -148,9 +153,12 @@ with the Docker socket's owner-only access (default); the worker container runs
 as root inside itself ONLY because of the socket. Dev never needs this mount.
 
 **No host paths are mounted**: sources and staging live in named volumes
-(`prepass-sources`, `prepass-staging`). Replicating sources outside the VM is
-a future S3-compatible storage driver — the schema deliberately keeps the
-`source_file` key relative so the driver can be swapped.
+(`prepass-sources`, `prepass-staging`). Source storage is **local disk now; an
+S3-compatible driver is planned** — the abstraction is in place (Phase 16: the
+`packages/prepass-storage` crate — `trait Storage` + `LocalDriver`, keys kept
+relative in the schema so a driver swap never migrates data). `STORAGE_DRIVER`
+accepts only `local` until the S3 driver lands (fail-fast at startup
+otherwise).
 
 ## 5. Sandbox image pinning
 
@@ -356,7 +364,247 @@ Details:
   installs chromium with `--with-deps`, renders the throwaway env, runs
   `make e2e`, and resets the volumes (`down -v`).
 
-## 8. Upgrade & rollback
+## 8. Backups & restore
+
+Phase 16 made backups a first-class operation. Two scripts, two make targets —
+no host-bound paths anywhere (everything runs through compose + named volumes):
+
+```sh
+make backup DEST=./backups     # scripts/backup.sh — pg_dump + sources tar + manifest
+make restore DEST=./backups    # scripts/restore.sh — explicit confirmation, never silent
+make verify-backup-roundtrip   # scripts/verify-backup-roundtrip.sh — safe fidelity proof (§8.4)
+```
+
+`backups/` is gitignored — artifacts contain user data.
+
+### 8.1 What a backup contains
+
+`scripts/backup.sh [DEST]` (default `./backups`) writes three timestamped
+artifacts per run:
+
+| Artifact | Content |
+|---|---|
+| `prepass-dump-<UTC>.sql.gz` | `pg_dump` of the `prepass` database — run **inside** the compose postgres container (credentials from `deploy/.env`). A consistent snapshot: no downtime needed. |
+| `prepass-sources-<UTC>.tar.gz` | tar of the **sources named volume** (`prepass-sources`), read through a throwaway container (`docker run --rm -v <volume>:/data:ro … tar`) — never a host path. |
+| `prepass-manifest-<UTC>.txt` | versions (git commit, `pg_dump` version), per-table row counts, file count, sha256 + size of both artifacts. |
+
+The postgres service is started automatically if it is not running. A dump or
+tar that comes out empty aborts the run (partial artifacts are removed) — a
+zero-byte "backup" never ships.
+
+**Not backed up — Redis.** The judging queue (and its processing list) is
+ephemeral work-state by design; see §8.3 for the operational consequence.
+
+### 8.2 Cron example + retention
+
+Daily off-peak backup (adjust the path + destination to your VM):
+
+```cron
+# /etc/cron.d/prepass-backup — daily 03:30 UTC
+30 3 * * * root cd /opt/prepass && ./scripts/backup.sh /var/backups/prepass >> /var/log/prepass-backup.log 2>&1
+```
+
+Retention is your policy, not the script's — artifacts are plain files:
+
+```sh
+# keep 14 days in place…
+find /var/backups/prepass -name 'prepass-*' -mtime +14 -delete
+# …and copy them OFF the VM before pruning (a backup on the same disk as the
+# data is not a backup). rsync/scp/rclone to object storage or another host.
+```
+
+Size guidance: the dump is metadata-only (small); the sources tar ≈ the
+sources volume size (≤ 256 KiB per submission + directory overhead — see §11
+for disk planning).
+
+### 8.3 Restore — and the Redis consequence
+
+`scripts/restore.sh [DEST] [--yes]` restores the **newest complete pair** in
+DEST (dump + sources tar with the same stamp). It:
+
+1. prints exactly what will be restored (manifest included) and **requires
+   explicit confirmation** — type `prepass-prod`, or pass `--yes`
+   (`make restore DEST=./backups YES=1`) for non-interactive use. It refuses
+   to run silently, and warns loudly when the target is non-empty;
+2. stops `api` + `worker` (no writes during the restore);
+3. drops the `prepass` schema and replays the dump (`ON_ERROR_STOP`);
+4. wipes the sources volume and untars the backup into it, re-chowned to the
+   API's uid (1000) so future uploads keep working;
+5. restarts `redis` + `api` + `worker` — redis is brought up explicitly
+   because neither api nor worker declares `depends_on: redis` in compose (a
+   restore from a fully-stopped stack would otherwise leave the worker
+   crash-looping on the queue connection); the `migrate` service runs first,
+   so a dump older than the running code is forward-migrated. For a full
+   point-in-time rollback, redeploy the matching commit (§12).
+
+**Redis queue state is ephemeral — read this before restoring.** The queue
+(`prepass:judge` + its processing list) is deliberately not part of a backup.
+The operational consequence of a data loss:
+
+- jobs **queued** at backup/loss time are gone — the submissions that produced
+  them stay `queued` in the restored database forever unless re-driven;
+- jobs **in flight** are gone mid-run;
+- after the restore, the worker's startup reaper fails submissions stuck in
+  `compiling`/`running` with a reason (Phase 8/11 behavior) — affected users
+  see a failed submission and **resubmit**. Scored history (Postgres) is
+  intact.
+
+There is no silent repair for the lost queue: it is work-state, not data. If
+you restore into a stack that must re-judge old submissions, resubmit them
+through the UI (or re-enqueue deliberately — not scripted here on purpose).
+
+### 8.4 Round-trip verification (safe by design)
+
+`make verify-backup-roundtrip` proves backup → restore fidelity **without
+touching live data** — safe against a running stack, repeatable:
+
+1. writes a marker file into the sources volume (removed on every exit path)
+   and checksums one real `submissions/*/source.*` file when present;
+2. runs the real `scripts/backup.sh` into a temp dir;
+3. restores the dump into a **throwaway database** (`prepass_roundtrip_verify`)
+   in the same postgres container — the live `prepass` database is only read;
+4. extracts the sources tar into a temp dir and compares: full file list,
+   marker content, known-file checksum;
+5. compares per-table row counts + a content checksum of `users`
+   (pre-backup vs restored);
+6. cleans up everything it created (throwaway DB, marker, temp dirs; it stops
+   postgres again only if it started it).
+
+Run it after any change to the backup scripts, and periodically against
+production backups. A fully scripted round-trip is the acceptance bar for
+backup changes — a "we ran a backup once" is not verification.
+
+### 8.5 Restoring into a fresh stack
+
+Disaster recovery onto a new VM (or a reset volume set):
+
+```sh
+git clone <repo> && cd Prepass
+cp deploy/.env.example deploy/.env      # set POSTGRES_PASSWORD + JWT_SECRET
+make deploy-up                          # once — creates the volumes, runs migrations
+make deploy-down                        # stop; the restore restarts what it needs
+# copy the backup artifacts over (scp/rsync — they are plain files), then:
+make restore DEST=/path/to/backups      # confirmation prompt applies
+make smoke                              # verify: register → publish → upload → 100%
+```
+
+`restore` starts postgres itself, does the surgery, and brings `redis` +
+`api` + `worker` back (migrate forward-applies anything newer than the dump;
+redis is started explicitly — neither api nor worker declares `depends_on` on
+it). If the fresh stack should run the *same code version* as the backup,
+check out that commit before `deploy-up`.
+
+## 9. Reverse proxy examples
+
+`deploy/examples/` carries two **documented samples** (not wired into compose
+— adapt and run them yourself):
+
+| File | What it is |
+|---|---|
+| `caddy.Caddyfile` | Caddy site block: automatic HTTPS (Let's Encrypt obtain + renew), HTTP/2+3, proxy to `127.0.0.1:8080`, HSTS + the app's header values as an edge safety net. |
+| `nginx.conf.example` | nginx server pair: HTTP→HTTPS redirect, certbot TLS paths (commented — `certbot --nginx` fills them in), `proxy_pass` with the standard forwarded headers, `client_max_body_size 256k` matching the default `MAX_UPLOAD_BYTES`. |
+
+**Header guidance — complement, never conflict.** The API already sets its own
+conservative headers on every response (CSP with the startup-hashed
+`script-src`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Referrer-Policy: strict-origin-when-cross-origin`, Permissions-Policy, COOP —
+§4 "Security headers & CSP"). The samples therefore:
+
+- add **HSTS** — the one header the proxy *owns* (TLS terminates at the proxy;
+  the app cannot emit HSTS over plain HTTP);
+- repeat `nosniff` / referrer-policy / frame-deny with the **exact** app values
+  (Caddy replaces → never a conflict; nginx appends → duplicate-but-identical,
+  harmless — drop them if you prefer a single source of truth);
+- never touch the CSP — it passes through untouched, hashes included.
+
+Keep `client_max_body_size` in sync with `MAX_UPLOAD_BYTES` so oversized
+uploads are rejected consistently at the edge and in the API (both 413).
+
+## 10. Rotating the JWT secret
+
+`JWT_SECRET` signs every access token. Rotate it when a secret may have
+leaked, on a schedule, or after a team change.
+
+**Procedure:**
+
+```sh
+openssl rand -base64 48                          # 1. generate a new secret
+$EDITOR deploy/.env                              # 2. set JWT_SECRET=<new>
+docker compose -f deploy/docker-compose.yml up -d api   # 3. recreate the API container
+```
+
+**Consequences — be honest with users:**
+
+- **ALL existing sessions are invalid.** Tokens signed with the old secret
+  fail verification the moment the new container is up — every user is logged
+  out and must log in again (the frontend redirects to `/login?next=`).
+- **Zero-downtime is NOT claimed.** `up -d api` recreates the container — a
+  brief API outage during the swap. Schedule it for a quiet window.
+- **The TTL is 24 h, so the window matters.** `JWT_ACCESS_TTL_SECS` defaults
+  to 86400: an unrotated (or leaked) secret stays useful to an attacker for
+  up to a full day. Rotation invalidates everything immediately — that is the
+  point — but it also means rotation is the blunt instrument; for per-user
+  invalidation use password change / admin reset (`users.auth_version`,
+  Phase 10), which needs no downtime.
+- **No dual-secret verification yet.** The API verifies against exactly one
+  secret; there is no "accept old + new during a transition window" mode.
+  That would allow rotation without forced logouts — documented here as a
+  future option, not implemented.
+
+The worker and migrate/seed services do not use `JWT_SECRET` — only the API
+container needs the restart.
+
+## 11. Resource planning
+
+Peak host sizing is dominated by **concurrent judged runs**:
+
+```
+host RAM ≳ WORKER_CONCURRENCY × (HARNESS_MEMORY_MAX_MB + compile overhead)
+        + worker/API process overhead + Postgres + Redis
+```
+
+- Each running job spawns one sandbox container capped at
+  `HARNESS_MEMORY_MAX_MB` (default 2048 — `--memory` = `--memory-swap`, swap
+  off). Compiles run under the same per-container cap and are CPU-heavy.
+- The worker + API are small Rust binaries — budget ~256–512 MB combined.
+- **Go cold-build staging peak** (Phase 12, §5.1): ~64 MB of *staging disk*
+  per cold-cache build (work dir + build cache inside the per-run staging
+  dir) — disk, not RAM, and within the default 256 MB/run
+  `SANDBOX_DISK_MAX_MB` watchdog cap. Programs importing large stdlib parts
+  use more — the watchdog fails the run loudly rather than filling the disk.
+
+Example sizing (worst case — every slot at the memory ceiling):
+
+| `WORKER_CONCURRENCY` | Sandbox ceiling (2048 MB each) | + overhead | Recommended host RAM |
+|---|---|---|---|
+| 1 (default) | ~2.0 GB | ~0.5 GB | 4 GB |
+| 2 | ~4.0 GB | ~0.75 GB | 8 GB |
+| 4 | ~8.0 GB | ~1.0 GB | 16 GB |
+
+Most real submissions sit far below the ceiling — size for the worst case, or
+lower `HARNESS_MEMORY_MAX_MB` if your problem set allows it. Cores: ~1 per
+concurrency slot is a reasonable start (§6.1).
+
+**Postgres / Redis one-liners:** both run stock in the compose stack — Postgres
+defaults are fine at this scale (metadata + results; a few hundred MB), Redis
+holds only job payloads (submission ids — kilobytes; no `maxmemory` tuning
+needed). Neither is the bottleneck; the sandboxes are.
+
+**Disk:**
+
+- Sandbox images: ~2 GB (pulled on demand, §5).
+- **Sources volume** (`prepass-sources`): grows with submissions — ≤
+  `MAX_UPLOAD_BYTES` (256 KiB) each + small directory overhead → roughly
+  ~1 GB per 4,000 submissions. This is what the backup tars (§8.1) — plan
+  retention around it.
+- **Staging volume** (`prepass-staging`): transient — per-run dirs, watchdog-
+  capped at `SANDBOX_DISK_MAX_MB` (default 256) per run, deleted with the run.
+  A SIGKILLed worker can leave a stale per-attempt dir behind (the retry uses
+  a fresh one); they are safe to delete manually.
+- **Backups**: artifacts ≈ sources volume size per run (dump is small) — see
+  §8.2 retention.
+
+## 12. Upgrade & rollback
 
 ```sh
 git pull
@@ -374,11 +622,14 @@ the dev compose (`docker/compose` at the repo root) uses its own database and
 volumes (project `prepass`); the production stack uses
 `prepass-prod` with its own volumes. The two share nothing.
 
-## 9. Operations cheat sheet
+## 13. Operations cheat sheet
 
 ```sh
 make deploy-logs                     # tail everything
 SEED_ADMIN_PASSWORD='...' make deploy-seed   # seed the first admin (profile-gated one-shot)
+make backup DEST=./backups           # pg_dump + sources tar + manifest (§8.1)
+make restore DEST=./backups          # restore — explicit confirmation, never silent (§8.3)
+make verify-backup-roundtrip         # safe backup→restore fidelity proof (§8.4)
 docker compose -f deploy/docker-compose.yml logs api worker
 docker compose -f deploy/docker-compose.yml restart worker   # restart the judge (reaper marks in-flight failed)
 docker compose -f deploy/docker-compose.yml down              # stop (keeps data)

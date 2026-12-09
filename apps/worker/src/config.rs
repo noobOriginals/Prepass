@@ -125,6 +125,16 @@ impl WorkerConfig {
             .and_then(|v| v.parse().ok())
             .unwrap_or(2048);
         let storage_dir = env::var("STORAGE_DIR").unwrap_or_else(|_| "./var/sources".to_string());
+        // Phase 16: the storage driver. Only "local" is implemented (the
+        // S3-compatible driver is planned — docs/DEPLOY.md); any other value
+        // fails fast HERE, at config load — never a silent fallback. The
+        // worker reads sources through the shared prepass-storage key
+        // contract (db::resolve_source_path); the validated value is not
+        // stored — the only accepted driver is the only implementation.
+        let storage_driver = env::var("STORAGE_DRIVER").unwrap_or_else(|_| "local".to_string());
+        if let Err(e) = prepass_storage::validate_driver(&storage_driver) {
+            panic!("{e}");
+        }
         let compile_time_limit_ms = env::var("JUDGE_COMPILE_TIME_LIMIT_MS")
             .ok()
             .and_then(|v| v.parse().ok())

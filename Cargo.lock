@@ -1247,6 +1247,7 @@ dependencies = [
  "dotenvy",
  "http-body-util",
  "jsonwebtoken",
+ "prepass-storage",
  "rand",
  "redis",
  "serde",
@@ -1263,12 +1264,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "prepass-storage"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "prepass-worker"
 version = "0.1.0"
 dependencies = [
  "base64",
  "chrono",
  "dotenvy",
+ "prepass-storage",
  "redis",
  "serde",
  "serde_json",

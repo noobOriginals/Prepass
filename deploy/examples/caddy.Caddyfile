@@ -1,0 +1,43 @@
+# Prepass — sample Caddyfile (Phase 16).
+#
+# DOCUMENTED SAMPLE — not wired into deploy/docker-compose.yml. Adapt the
+# site address and run it on the same host as the stack:
+#
+#   caddy run --config deploy/examples/caddy.Caddyfile
+#
+# Caddy gives you automatic HTTPS (Let's Encrypt: obtain + renew), HTTP/2 and
+# HTTP/3 with almost no config. Point a DNS A/AAAA record for your domain at
+# the VM first. The API publishes on 127.0.0.1:${WEB_PORT:-8080}
+# (loopback-only by design — docs/DEPLOY.md "Expose it"), so the proxy runs
+# on the same host and talks to loopback.
+
+example.com {
+	# Automatic HTTPS for the site address — replace example.com with your
+	# domain. (For testing without rate limits, add:
+	#   tls { acme_ca https://acme-staging-v02.api.letsencrypt.org/directory }
+	# )
+
+	# Security headers.
+	#
+	# The API ALREADY sets its own conservative headers on every response:
+	# CSP (script-src hashed at startup), X-Content-Type-Options: nosniff,
+	# X-Frame-Options: DENY, Referrer-Policy: strict-origin-when-cross-origin,
+	# Permissions-Policy, Cross-Origin-Opener-Policy. This block COMPLEMENTS
+	# them — it must not weaken or replace them:
+	#
+	#  - HSTS is the PROXY's job: the app cannot emit it over plain HTTP and
+	#    TLS terminates here. 2 years, subdomains included — only enable
+	#    includeSubDomains if you actually serve every subdomain over TLS.
+	#  - The other three repeat the app's EXACT values as an edge safety net.
+	#    Caddy's `header` SETS (replaces) these fields, so there is never a
+	#    duplicate or conflicting value — and the CSP itself passes through
+	#    untouched (not listed here, deliberately).
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "DENY"
+	}
+
+	reverse_proxy 127.0.0.1:8080
+}

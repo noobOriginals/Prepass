@@ -389,28 +389,18 @@ pub async fn finalize_curation_check(
 
 /// Resolve a relative source_file storage key into the local path, refusing
 /// absolute paths and traversal.
+///
+/// Phase 16: the key contract lives in `prepass-storage` — the same
+/// validation the API applies on write, so a key that was ever stored is
+/// guaranteed resolvable here. The worker keeps its historical raw
+/// `STORAGE_DIR` join (no cwd normalization — the read error message quotes
+/// this path) and reads the file itself with `std::fs` (UTF-8 semantics and
+/// error messages unchanged); the driver's `read_key` is the trait-level
+/// read for other consumers.
 pub fn resolve_source_path(
     storage_dir: &str,
     source_file: &str,
 ) -> Result<std::path::PathBuf, String> {
-    if source_file.is_empty() {
-        return Err("empty source_file".into());
-    }
-    let p = std::path::Path::new(source_file);
-    if p.is_absolute() {
-        return Err(format!(
-            "source_file must be a relative path: {source_file}"
-        ));
-    }
-    for component in p.components() {
-        if !matches!(
-            component,
-            std::path::Component::Normal(_) | std::path::Component::CurDir
-        ) {
-            return Err(format!(
-                "source_file must not contain traversal: {source_file}"
-            ));
-        }
-    }
-    Ok(std::path::Path::new(storage_dir).join(p))
+    prepass_storage::resolve_key(std::path::Path::new(storage_dir), source_file)
+        .map_err(|e| e.to_string())
 }

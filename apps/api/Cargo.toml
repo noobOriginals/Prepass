@@ -38,6 +38,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 jsonwebtoken = "9"
 redis = { version = "0.32", default-features = false, features = ["tokio-comp", "connection-manager"] }
+# Phase 16: storage abstraction (trait Storage + LocalDriver) — the uploaded-
+# source key contract and the local-disk driver live here.
+prepass-storage = { path = "../../packages/prepass-storage" }
 
 [dev-dependencies]
 tower = { version = "0.4", features = ["util"] }

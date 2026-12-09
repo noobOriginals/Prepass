@@ -16,7 +16,7 @@ performance, and memory usage.
 | API server | Rust + `axum` (serves the JSON API **and** the built SPA at `/`) |
 | Worker | Rust (`prepass-worker`, judge sandbox adapter) |
 | Queue | Redis (list-based; `prepass:judge`) |
-| Storage | Postgres (metadata) + local disk / S3-compatible (Phase 8) |
+| Storage | Postgres (metadata) + local disk for sources — **local disk now; S3-compatible driver planned** (abstraction in place: `packages/prepass-storage`, `STORAGE_DRIVER=local` only until then) |
 
 ## Frontend design system
 
@@ -50,7 +50,7 @@ scripts/    # dev/CI helper scripts
 deploy/     # production compose profile + .env.example
 docker/     # Dockerfiles + worker healthcheck (Phase 4/8)
 migrations/ # Postgres migrations (Phase 1)
-packages/   # shared crates / TS types (added when needed)
+packages/   # shared crates — prepass-storage (storage abstraction, Phase 16)
 ```
 
 ## Quickstart
@@ -148,6 +148,14 @@ cp deploy/.env.example deploy/.env   # set JWT_SECRET + POSTGRES_PASSWORD
 make deploy-up
 make smoke                           # end-to-end: register → publish → upload → scored 100%
 ```
+
+Operations (docs/DEPLOY.md §8–§11): `make backup DEST=./backups` (pg_dump +
+sources-volume tar + manifest), `make restore DEST=./backups` (explicit
+confirmation, never silent), `make verify-backup-roundtrip` (safe fidelity
+proof against a throwaway database); sample reverse-proxy configs (Caddy +
+nginx) in `deploy/examples/`; JWT-secret rotation procedure; resource-planning
+notes. Uploaded sources live on local disk behind a storage abstraction
+(`packages/prepass-storage`) — an S3-compatible driver is planned.
 
 ## End-to-end tests
 

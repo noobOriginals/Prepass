@@ -31,6 +31,9 @@ use crate::pagination::{Page, Pagination};
 use crate::queue;
 use crate::state::AppState;
 use crate::storage;
+// Phase 16: the upload writes through the storage abstraction (trait method
+// on the LocalDriver held by AppState).
+use prepass_storage::Storage;
 
 // ---------------------------------------------------------------- queries
 
@@ -291,7 +294,7 @@ pub async fn submit_submission(
     .await
     .map_err(ApiError::internal)?;
 
-    if let Err(e) = storage::write_source_file(&state.config.storage_dir, &key, &bytes).await {
+    if let Err(e) = state.storage.write_key(&key, &bytes).await {
         // Never leave a submission row pointing at a file that does not exist.
         let _ = sqlx::query("DELETE FROM submissions WHERE id = $1")
             .bind(id)

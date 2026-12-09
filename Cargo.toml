@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["apps/api", "apps/worker"]
+members = ["apps/api", "apps/worker", "packages/prepass-storage"]
 
 [workspace.package]
 edition = "2021"

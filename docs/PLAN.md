@@ -121,8 +121,12 @@ total percentage; badge for curated vs user-created)`
   Concurrency-limited per worker. Evaluator (custom scorer) executes in the same sandbox
   with the same limits.
 - **Sandbox** — see §5. Untrusted code never runs on the API host.
-- **Storage** — Postgres for metadata; local disk or S3-compatible object storage for
-  sources and bundles (cloud-deployable target).
+- **Storage** — Postgres for metadata; sources on **local disk now** (the diagram's
+  object-storage box is the target). An S3-compatible driver is **planned** — the
+  abstraction is in place (`packages/prepass-storage`: `trait Storage` +
+  `LocalDriver`; `STORAGE_DRIVER` accepts only `local` until the S3 driver
+  lands), and keys stay relative in the schema so a driver swap never
+  migrates data (cloud-deployable target).
 - **Auth / API** — email/password (Argon2id) + short-lived JWT; admin-tunable rate limits
   (`RateLimitConfig`, default 15/user/hour, checked at submission time).
 - **Deployable** — Compose for dev, self-hosted VM for production; containerized services
