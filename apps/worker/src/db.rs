@@ -255,6 +255,22 @@ pub async fn insert_subtask_result(
 
 // Cached score --------------------------------------------------------------
 
+/// Upsert the (user, statement) cached score — Phase 29 tracks BEST +
+/// LATEST (migration 0016):
+///
+///   * the INSERT seeds BOTH (a first score is its own best — both
+///     timestamps are `now()`);
+///   * on conflict, `latest_score`/`latest_achieved_at` ALWAYS update (the
+///     most recent aggregate wins);
+///   * `best_score` only ever RAISES (`GREATEST` — a lower latest never
+///     lowers the best);
+///   * `best_achieved_at` moves ONLY when the best is strictly raised —
+///     ties keep the EARLIEST achievement (the leaderboard's
+///     earliest-achieved tie-break depends on it).
+///
+/// This is the SOLE writer of the `scores` table (the API never writes
+/// scores — it recomputes submission aggregates live from judge_runs), so
+/// this one path keeps the best/latest invariant for every board.
 pub async fn upsert_score(
     pool: &sqlx::PgPool,
     user_id: Uuid,
@@ -262,10 +278,17 @@ pub async fn upsert_score(
     aggregate_pct: f64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO scores (user_id, statement_id, aggregate_pct, computed_at) \
-         VALUES ($1, $2, $3, now()) \
+        "INSERT INTO scores (user_id, statement_id, latest_score, best_score, \
+             best_achieved_at, latest_achieved_at) \
+         VALUES ($1, $2, $3, $3, now(), now()) \
          ON CONFLICT (user_id, statement_id) DO UPDATE SET \
-             aggregate_pct = EXCLUDED.aggregate_pct, computed_at = now()",
+             latest_score = EXCLUDED.latest_score, \
+             latest_achieved_at = now(), \
+             best_score = GREATEST(scores.best_score, EXCLUDED.latest_score), \
+             best_achieved_at = CASE \
+                 WHEN EXCLUDED.latest_score > scores.best_score THEN now() \
+                 ELSE scores.best_achieved_at \
+             END",
     )
     .bind(user_id)
     .bind(statement_id)

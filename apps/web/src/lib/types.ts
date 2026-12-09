@@ -224,6 +224,10 @@ export interface AuthUser {
   handle: string;
   role: UserRole;
   created_at: string;
+  /** Phase 29: the caller's OWN leaderboard privacy setting (migration
+   *  0016) — `true` hides them from the PUBLIC leaderboards (self/admin
+   *  views excepted). Keep in sync with apps/api/src/models.rs `User`. */
+  leaderboard_opt_out: boolean;
 }
 
 export interface AuthResponse {
@@ -241,6 +245,11 @@ export interface UpdateMeRequest {
   handle?: string;
   current_password?: string;
   new_password?: string;
+  /** Phase 29: the leaderboard privacy switch — `true` hides the user from
+   *  the PUBLIC leaderboards (self/admin views excepted). Absent = no
+   *  change. Keep in sync with apps/api/src/models.rs
+   *  `UpdateUserRequest`. */
+  leaderboard_opt_out?: boolean;
 }
 
 export interface ApiErrorBody {
@@ -1070,4 +1079,86 @@ export interface CommentReportRequest {
  *  `CommentReportActionRequest`. */
 export interface CommentReportActionRequest {
   action: 'resolve' | 'dismiss';
+}
+
+// ---------------------------------------------------------------- leaderboards (Phase 29)
+
+/** One row of the per-statement leaderboard. Keep in sync with
+ *  apps/api/src/models.rs `LeaderboardEntry`. Public surface only — no
+ *  user id, no email. */
+export interface LeaderboardEntry {
+  /** 1-based position (best_score DESC, best_achieved_at ASC, handle ASC). */
+  rank: number;
+  handle: string;
+  role: UserRole;
+  /** The highest aggregate ever scored on the statement (0–100). */
+  best_score: number;
+  /** The most recent aggregate scored on the statement (0–100). */
+  latest_score: number;
+  /** When the BEST was achieved (the earliest-achieved tie-break key). */
+  best_achieved_at: string;
+  /** True when this row IS the caller (the "your rank" highlight). */
+  is_you: boolean;
+}
+
+/** The caller's standing on a board — the "your rank" row. Keep in sync
+ *  with apps/api/src/models.rs `LeaderboardYou`. Present for authenticated
+ *  callers with a score (even opted out / off the top N); `null` for
+ *  anonymous callers and callers without a score. */
+export interface LeaderboardYou {
+  /** The caller's rank on the FULL scored population (opt-out never
+   *  changes ranks — it only hides rows). */
+  rank: number;
+  best_score: number;
+  latest_score: number;
+  best_achieved_at: string;
+  /** True when the caller has opted out of the public boards. */
+  opted_out: boolean;
+}
+
+/** GET /api/statements/{slug}/leaderboard — the per-statement board.
+ *  Keep in sync with apps/api/src/models.rs
+ *  `StatementLeaderboardResponse`. */
+export interface StatementLeaderboardResponse {
+  /** The public top N (opted-out users excluded; admins see everyone). */
+  entries: LeaderboardEntry[];
+  /** The caller's standing — `null` when anonymous or unscored. */
+  you: LeaderboardYou | null;
+  /** Users with a score on the statement (the rank population). */
+  participants: number;
+}
+
+/** One row of the global leaderboard. Keep in sync with
+ *  apps/api/src/models.rs `GlobalLeaderboardEntry`. */
+export interface GlobalLeaderboardEntry {
+  /** 1-based position (total DESC, earliest best_achieved_at ASC, handle ASC). */
+  rank: number;
+  handle: string;
+  role: UserRole;
+  /** The SUM of per-statement bests across published+open statements the
+   *  user has a score on (the documented global formula). */
+  total: number;
+  /** How many statements the sum spans. */
+  statements_scored: number;
+  /** True when this row IS the caller (the "your rank" highlight). */
+  is_you: boolean;
+}
+
+/** The caller's standing on the global board. Keep in sync with
+ *  apps/api/src/models.rs `GlobalLeaderboardYou`. */
+export interface GlobalLeaderboardYou {
+  rank: number;
+  total: number;
+  statements_scored: number;
+  /** True when the caller has opted out of the public boards. */
+  opted_out: boolean;
+}
+
+/** GET /api/leaderboards — the global board. Keep in sync with
+ *  apps/api/src/models.rs `GlobalLeaderboardResponse`. */
+export interface GlobalLeaderboardResponse {
+  entries: GlobalLeaderboardEntry[];
+  you: GlobalLeaderboardYou | null;
+  /** Users with at least one counted best (the rank population). */
+  participants: number;
 }

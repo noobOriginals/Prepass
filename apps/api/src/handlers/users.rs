@@ -37,7 +37,7 @@ pub(crate) async fn query_users(
     match role {
         Some(role) => {
             let items = sqlx::query_as::<_, User>(
-                "SELECT id, email, handle, role, created_at FROM users WHERE role = $1
+                "SELECT id, email, handle, role, created_at, leaderboard_opt_out FROM users WHERE role = $1
                  ORDER BY created_at DESC, id DESC
                  LIMIT $2 OFFSET $3",
             )
@@ -58,7 +58,7 @@ pub(crate) async fn query_users(
         }
         None => {
             let items = sqlx::query_as::<_, User>(
-                "SELECT id, email, handle, role, created_at FROM users
+                "SELECT id, email, handle, role, created_at, leaderboard_opt_out FROM users
                  ORDER BY created_at DESC, id DESC
                  LIMIT $1 OFFSET $2",
             )

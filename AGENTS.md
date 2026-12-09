@@ -223,7 +223,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: `tags` + `statement_tags` (authors assign/create; curators may adjust on approval); browse filters + tag pages (`/tags/{slug}`) + statement badges; `statements.difficulty` (1–5, nullable, author-set) + authoring select + browse filter/sort + badges.
   - Acceptance: tagging + difficulty authorable, filterable, displayed; tests green.
 
-- [ ] **Phase 29 — Leaderboards**
+- [x] **Phase 29 — Leaderboards**
   - Goal: competitive rankings (roadmap 5).
   - Deliverables: `scores` migration tracking **best** + latest per (user, statement) (`GREATEST` in `upsert_score`); `users.leaderboard_opt_out` (default false) + profile setting; per-statement leaderboard API (top N by best, tie-break earliest-achieved, "your rank" row) + global leaderboard (sum of per-statement bests — formula documented); UI leaderboard cards on statement pages + `/leaderboards` page; public by default, opt-out honored (except self/admin views).
   - Acceptance: best-score tracking verified; opt-out excluded from public boards; rank rendering correct; tests green.

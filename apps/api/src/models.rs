@@ -61,6 +61,12 @@ impl std::str::FromStr for Role {
 }
 
 /// Public representation of a user (never includes the password hash).
+///
+/// Phase 29: `leaderboard_opt_out` rides the DTO — it is the caller's OWN
+/// privacy setting (migration 0016), surfaced by the authenticated
+/// `/api/me` (and the admin user surfaces, which already expose the full
+/// user row). The PUBLIC profile endpoint keeps its own explicit
+/// DTO ([`UserProfile`]) and does NOT carry it.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct User {
     pub id: Uuid,
@@ -68,6 +74,9 @@ pub struct User {
     pub handle: String,
     pub role: Role,
     pub created_at: DateTime<Utc>,
+    /// Phase 29: hidden from the PUBLIC leaderboards when true (self/admin
+    /// views excepted — see handlers/leaderboard.rs). Default false.
+    pub leaderboard_opt_out: bool,
 }
 
 // ---------------------------------------------------------------- requests
@@ -93,6 +102,10 @@ pub struct UpdateUserRequest {
     pub handle: Option<String>,
     pub current_password: Option<String>,
     pub new_password: Option<String>,
+    /// Phase 29: the leaderboard privacy switch (migration 0016) — `true`
+    /// hides the user from the PUBLIC leaderboards (self/admin views
+    /// excepted). Absent = no change.
+    pub leaderboard_opt_out: Option<bool>,
 }
 
 // ---------------------------------------------------------------- responses
@@ -1948,4 +1961,107 @@ impl CommentReportStatus {
             CommentReportStatus::Dismissed => "dismissed",
         }
     }
+}
+
+// ---------------------------------------------------------------- leaderboards (Phase 29)
+
+/// One row of the PER-STATEMENT leaderboard (`GET
+/// /api/statements/{slug}/leaderboard`).
+///
+/// LEAK RULE: the row carries ONLY the public surface — rank, handle,
+/// role (public: the profile + browse already expose it), the two cached
+/// scores and the best's timestamp. No user id, no email (pinned by the
+/// phase-29 API tests' key-set assertions).
+#[derive(Debug, Clone, Serialize)]
+pub struct LeaderboardEntry {
+    /// 1-based position on the board (best_score DESC, best_achieved_at
+    /// ASC, handle ASC — deterministic).
+    pub rank: i64,
+    pub handle: String,
+    pub role: Role,
+    /// The highest aggregate ever scored on this statement (0..=100).
+    pub best_score: f64,
+    /// The most recent aggregate scored on this statement (0..=100).
+    pub latest_score: f64,
+    /// When the BEST was achieved — the earliest-achieved tie-break key.
+    pub best_achieved_at: DateTime<Utc>,
+    /// True when this row IS the caller (the "your rank" highlight).
+    pub is_you: bool,
+}
+
+/// The CALLER's standing on a board — the "your rank" row.
+///
+/// Present for authenticated callers who have a score (even when opted
+/// out or outside the top N — the self view always shows the caller their
+/// own data); `null` for anonymous callers and for callers without a
+/// score. `opted_out` tells the UI to explain the hidden row.
+#[derive(Debug, Clone, Serialize)]
+pub struct LeaderboardYou {
+    /// The caller's rank on the FULL scored population (opt-out never
+    /// changes ranks — it only hides rows; documented in the handler).
+    pub rank: i64,
+    pub best_score: f64,
+    pub latest_score: f64,
+    pub best_achieved_at: DateTime<Utc>,
+    /// True when the caller has opted out of the public boards.
+    pub opted_out: bool,
+}
+
+/// `GET /api/statements/{slug}/leaderboard` — the per-statement board.
+///
+/// `entries` = the public top N (opted-out users excluded from OTHER
+/// callers' boards; the caller's OWN row rides the list flagged `is_you`
+/// even when opted out — the self-view exception; admins see everyone).
+/// `participants` = the number of users with a score on the statement
+/// (opt-out does not change it — ranks are population-based).
+#[derive(Debug, Clone, Serialize)]
+pub struct StatementLeaderboardResponse {
+    pub entries: Vec<LeaderboardEntry>,
+    pub you: Option<LeaderboardYou>,
+    pub participants: i64,
+}
+
+/// One row of the GLOBAL leaderboard (`GET /api/leaderboards`).
+///
+/// `total` = the SUM of the user's per-statement BEST scores across the
+/// counted statements (the documented formula — see
+/// handlers/leaderboard.rs): every PUBLISHED + OPEN statement the user has
+/// a score on. Closed/unpublished statements' scores never count.
+#[derive(Debug, Clone, Serialize)]
+pub struct GlobalLeaderboardEntry {
+    /// 1-based position (total DESC, earliest best_achieved_at ASC, handle
+    /// ASC — deterministic).
+    pub rank: i64,
+    pub handle: String,
+    pub role: Role,
+    /// The sum of per-statement bests (the documented global formula).
+    pub total: f64,
+    /// How many statements the sum spans (context for `total`).
+    pub statements_scored: i64,
+    /// True when this row IS the caller (the "your rank" highlight).
+    pub is_you: bool,
+}
+
+/// The CALLER's standing on the global board — the "your rank" row (same
+/// self-view rule as [`LeaderboardYou`]).
+#[derive(Debug, Clone, Serialize)]
+pub struct GlobalLeaderboardYou {
+    /// The caller's rank on the FULL counted population (opt-out never
+    /// changes ranks — it only hides rows).
+    pub rank: i64,
+    pub total: f64,
+    pub statements_scored: i64,
+    /// True when the caller has opted out of the public boards.
+    pub opted_out: bool,
+}
+
+/// `GET /api/leaderboards` — the global board (sum of per-statement bests;
+/// the formula is documented in handlers/leaderboard.rs).
+#[derive(Debug, Clone, Serialize)]
+pub struct GlobalLeaderboardResponse {
+    pub entries: Vec<GlobalLeaderboardEntry>,
+    pub you: Option<GlobalLeaderboardYou>,
+    /// The number of users with at least one counted best (opt-out does
+    /// not change it — ranks are population-based).
+    pub participants: i64,
 }

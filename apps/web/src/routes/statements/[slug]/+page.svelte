@@ -8,6 +8,7 @@
   import FavouriteToggle from '#lib/components/FavouriteToggle.svelte';
   import AddToCollectionModal from '#lib/components/AddToCollectionModal.svelte';
   import DiscussionThread from '#lib/components/DiscussionThread.svelte';
+  import StatementLeaderboard from '#lib/components/StatementLeaderboard.svelte';
   import { Alert, Badge, Button, Card } from '#lib/components/ui';
   import type { AuthUser, FavouriteToggleResponse, Page, ReferenceSolutionResponse, StatementDetail, SubmissionSummary } from '#lib/types';
 
@@ -293,6 +294,20 @@
     <div class="stmt-actions">
       <Button href="/login?mode=login">Sign in to submit code</Button>
     </div>
+  {/if}
+
+  <!-- Phase 29: the per-statement leaderboard — the same visibility gate
+       as the discussion below (published → everyone incl. anonymous;
+       closed → the owner, whose page this is — the API enforces the same
+       rule and 404s everyone else). The component carries its own
+       empty/error states + the opt-out note (self view). -->
+  {#if stmt.status === 'published'}
+  <div class="stmt-card">
+  <Card>
+    <h2>Leaderboard</h2>
+    <StatementLeaderboard slug={stmt.slug} />
+  </Card>
+  </div>
   {/if}
 
   {#if !isClosed}

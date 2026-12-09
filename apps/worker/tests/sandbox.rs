@@ -88,9 +88,17 @@ async fn fetch_aggregate(pool: &PgPool, submission_id: Uuid) -> Option<f64> {
         .expect("fetch aggregate")
 }
 
-async fn fetch_cached_score(pool: &PgPool, user_id: Uuid, statement_id: Uuid) -> Option<f64> {
-    sqlx::query_scalar::<_, f64>(
-        "SELECT aggregate_pct FROM scores WHERE user_id = $1 AND statement_id = $2",
+/// The cached score row (Phase 29 — migration 0016 renamed
+/// `aggregate_pct` to `latest_score` and added `best_score`). Returns
+/// (latest, best): for a FIRST submission the two are EQUAL (the first
+/// score is its own best — the upsert's INSERT path seeds both).
+async fn fetch_cached_score(
+    pool: &PgPool,
+    user_id: Uuid,
+    statement_id: Uuid,
+) -> Option<(f64, f64)> {
+    sqlx::query_as::<_, (f64, f64)>(
+        "SELECT latest_score, best_score FROM scores WHERE user_id = $1 AND statement_id = $2",
     )
     .bind(user_id)
     .bind(statement_id)
@@ -172,7 +180,11 @@ async fn python_hello_world_scores_100() {
 
     let cached = fetch_cached_score(&db.pool, seeded.user_id, seeded.statement_id).await;
     assert!(cached.is_some());
-    assert!((cached.unwrap() - 100.0).abs() < 0.5);
+    let (latest, best) = cached.unwrap();
+    assert!((latest - 100.0).abs() < 0.5);
+    // Phase 29 pin: the first submission is its OWN BEST (best tracking —
+    // the upsert's INSERT seeds both columns with the same score).
+    assert!((best - 100.0).abs() < 0.5);
 
     let aggregate = fetch_aggregate(&db.pool, seeded.submission_id).await;
     assert!((aggregate.unwrap() - 100.0).abs() < 0.01);

@@ -422,7 +422,7 @@ pub async fn reset_user_password(
     tracing::info!(admin_id = %caller.id(), target_id = %id, "admin password reset");
 
     let user = sqlx::query_as::<_, User>(
-        "SELECT id, email, handle, role, created_at FROM users WHERE id = $1",
+        "SELECT id, email, handle, role, created_at, leaderboard_opt_out FROM users WHERE id = $1",
     )
     .bind(id)
     .fetch_one(&state.pool)
@@ -489,7 +489,7 @@ pub async fn update_user_role(
 
     let user = sqlx::query_as::<_, User>(
         "UPDATE users SET role = $1 WHERE id = $2
-         RETURNING id, email, handle, role, created_at",
+         RETURNING id, email, handle, role, created_at, leaderboard_opt_out",
     )
     .bind(role)
     .bind(id)

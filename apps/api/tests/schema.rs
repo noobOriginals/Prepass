@@ -3372,13 +3372,15 @@ async fn migration_0015_applies_on_a_database_with_data_and_enforces_its_rules()
     .await
     .expect("insert favourite");
 
-    // --- stage 3: apply the full migration set — only 0015 runs.
+    // --- stage 3: apply the full migration set — 0015 runs here (plus any
+    // later migrations, e.g. 0016: the upgrade path must carry every
+    // additive migration on top of the staged schema).
     sqlx::migrate::Migrator::new(migrations_dir())
         .await
         .expect("load migrations")
         .run(&pool)
         .await
-        .expect("apply migration 0015 on a database with data");
+        .expect("apply migrations 0015+ on a database with data");
 
     // The pre-Phase-28 rows survive 0015 untouched (additive).
     let title: Option<String> = sqlx::query_scalar("SELECT title FROM statements WHERE id = $1")
@@ -3589,6 +3591,272 @@ async fn migration_0015_applies_on_a_database_with_data_and_enforces_its_rules()
         links_after_tag_delete, 0,
         "the tag_id CASCADE must remove the tag's links (corruption backstop — the API never deletes tags)"
     );
+
+    let _ = std::fs::remove_dir_all(&staged_dir);
+    if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {
+        let _ = sqlx::query(&format!(
+            r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
+        ))
+        .execute(&admin)
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn migration_0016_applies_on_a_database_with_data_and_enforces_its_rules() {
+    dotenvy::dotenv().ok();
+    let Some(base_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    let database = format!(
+        "prepass_schema_0016_test_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before UNIX epoch")
+            .as_nanos()
+    );
+    let admin = sqlx::PgPool::connect(&with_database(&base_url, "postgres"))
+        .await
+        .expect("connect to maintenance db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{database}""#))
+        .execute(&admin)
+        .await
+        .expect("create throwaway db");
+    drop(admin);
+
+    let url = with_database(&base_url, &database);
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to throwaway db");
+
+    // --- stage 1: apply migrations 0001–0015 only (the pre-Phase-29 schema —
+    // `scores` still carries aggregate_pct/computed_at, users has no
+    // leaderboard_opt_out).
+    let staged_dir = std::env::temp_dir().join(format!(
+        "prepass-schema-staged-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&staged_dir).expect("create staged migrations dir");
+    for name in [
+        "0001_init.sql",
+        "0002_judging.sql",
+        "0003_curation.sql",
+        "0004_submissions_failure_reason.sql",
+        "0005_sessions_audit_rate_limits.sql",
+        "0006_languages_rust_c_go.sql",
+        "0007_statement_integrity.sql",
+        "0008_revisions.sql",
+        "0009_statement_validations.sql",
+        "0010_test_generators.sql",
+        "0011_curation_v2.sql",
+        "0012_profiles_reputation.sql",
+        "0013_favourites_collections.sql",
+        "0014_discussions.sql",
+        "0015_tags_difficulty.sql",
+    ] {
+        std::fs::copy(migrations_dir().join(name), staged_dir.join(name))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    sqlx::migrate::Migrator::new(staged_dir.clone())
+        .await
+        .expect("load staged migrations")
+        .run(&pool)
+        .await
+        .expect("apply migrations 0001-0015");
+
+    // --- stage 2: pre-Phase-29 data — a user, a statement and a CACHED
+    // SCORE row (the old aggregate_pct/computed_at shape) that 0016 must
+    // backfill onto best_score/best_achieved_at (the upgrade path).
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v29@example.com', 'hash', 'v29', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert user");
+    let statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v29-target', 't29', '# t29', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v29@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert statement");
+    sqlx::query(
+        "INSERT INTO scores (user_id, statement_id, aggregate_pct, computed_at)
+         VALUES ((SELECT id FROM users WHERE email = 'v29@example.com'), $1,
+                 42.5, '2026-01-02T03:04:05Z')",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert pre-Phase-29 score row");
+
+    // --- stage 3: apply the full migration set — 0016 runs on the data.
+    sqlx::migrate::Migrator::new(migrations_dir())
+        .await
+        .expect("load migrations")
+        .run(&pool)
+        .await
+        .expect("apply migration 0016 on a database with data");
+
+    // ---- the BACKFILL (documented in 0016): the cached score WAS the
+    // best, and its computed_at is the only achievement time ever recorded.
+    // The renamed columns keep their data (latest_score = the old
+    // aggregate_pct, latest_achieved_at = the old computed_at).
+    let (best, best_at, latest, latest_at): (
+        f64,
+        chrono::DateTime<chrono::Utc>,
+        f64,
+        chrono::DateTime<chrono::Utc>,
+    ) = sqlx::query_as(
+        "SELECT best_score, best_achieved_at, latest_score, latest_achieved_at
+             FROM scores WHERE statement_id = $1",
+    )
+    .bind(statement_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read backfilled score row");
+    assert!(
+        (best - 42.5).abs() < f64::EPSILON,
+        "the backfill must set best_score = the existing cached score (got {best})"
+    );
+    assert!(
+        (latest - 42.5).abs() < f64::EPSILON,
+        "the rename must preserve the cached score as latest_score (got {latest})"
+    );
+    assert_eq!(
+        best_at,
+        chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+            .expect("parse seeded ts")
+            .with_timezone(&chrono::Utc),
+        "the backfill must set best_achieved_at = the existing computed_at"
+    );
+    assert_eq!(
+        latest_at, best_at,
+        "the rename must preserve computed_at as latest_achieved_at"
+    );
+
+    // ---- column shapes (contract pins): latest_score/best_score are
+    // double precision NOT NULL; best_achieved_at/latest_achieved_at are
+    // timestamptz NOT NULL.
+    for (column, expected_type) in [
+        ("latest_score", "double precision"),
+        ("best_score", "double precision"),
+        ("latest_achieved_at", "timestamp with time zone"),
+        ("best_achieved_at", "timestamp with time zone"),
+    ] {
+        let (data_type, nullable): (String, String) = sqlx::query_as(
+            "SELECT data_type, is_nullable FROM information_schema.columns
+             WHERE table_name = 'scores' AND column_name = $1",
+        )
+        .bind(column)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_else(|_| panic!("scores.{column} must exist"));
+        assert_eq!(
+            data_type, expected_type,
+            "scores.{column} must be {expected_type}"
+        );
+        assert_eq!(nullable, "NO", "scores.{column} must be NOT NULL");
+    }
+    // The old names are GONE (the rename, not an add-alongside).
+    for stale in ["aggregate_pct", "computed_at"] {
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.columns
+             WHERE table_name = 'scores' AND column_name = $1",
+        )
+        .bind(stale)
+        .fetch_one(&pool)
+        .await
+        .expect("count stale columns");
+        assert_eq!(left, 0, "scores.{stale} must be renamed away by 0016");
+    }
+
+    // ---- the best_score CHECK mirrors latest_score's 0..=100 range.
+    for bad in [101.0f64, -1.0] {
+        let rejected = sqlx::query("UPDATE scores SET best_score = $2 WHERE statement_id = $1")
+            .bind(statement_id)
+            .bind(bad)
+            .execute(&pool)
+            .await;
+        assert!(
+            rejected.is_err(),
+            "the best_score CHECK must reject {bad} (the 0..=100 aggregate range)"
+        );
+    }
+
+    // ---- users.leaderboard_opt_out: boolean NOT NULL DEFAULT false —
+    // the pre-Phase-29 user defaults to false; a new row without the
+    // column also defaults to false (the spec's default).
+    let (opt_out_type, opt_out_nullable): (String, String) = sqlx::query_as(
+        "SELECT data_type, is_nullable FROM information_schema.columns
+         WHERE table_name = 'users' AND column_name = 'leaderboard_opt_out'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("users.leaderboard_opt_out must exist");
+    assert_eq!(
+        opt_out_type, "boolean",
+        "leaderboard_opt_out must be a boolean column"
+    );
+    assert_eq!(
+        opt_out_nullable, "NO",
+        "leaderboard_opt_out must be NOT NULL"
+    );
+
+    let existing_opt_out: bool =
+        sqlx::query_scalar("SELECT leaderboard_opt_out FROM users WHERE email = 'v29@example.com'")
+            .fetch_one(&pool)
+            .await
+            .expect("read existing user's opt-out");
+    assert!(
+        !existing_opt_out,
+        "existing users must default to NOT opted out (public by default)"
+    );
+    let new_opt_out: bool = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v29-new@example.com', 'hash', 'v29new', 'user')
+         RETURNING leaderboard_opt_out",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert user without the column");
+    assert!(!new_opt_out, "new users must default to NOT opted out");
+
+    // ---- the per-statement board index exists and keys on the documented
+    // order (statement_id, best_score DESC, best_achieved_at ASC).
+    let index_def: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes
+         WHERE tablename = 'scores' AND indexname = 'scores_statement_best_idx'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    let index_def = index_def.expect("scores_statement_best_idx must exist");
+    assert!(
+        index_def.contains("statement_id") && index_def.contains("best_score"),
+        "the board index must key on (statement_id, best_score ...): {index_def}"
+    );
+    assert!(
+        index_def.contains("DESC"),
+        "best_score must be indexed DESC (the board's order): {index_def}"
+    );
+
+    // ---- additive: the pre-Phase-29 rows survive untouched otherwise.
+    let users_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&pool)
+        .await
+        .expect("count users");
+    assert_eq!(users_left, 2, "0016 must not disturb users");
+    let statements_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM statements")
+        .fetch_one(&pool)
+        .await
+        .expect("count statements");
+    assert_eq!(statements_left, 1, "0016 must not disturb statements");
 
     let _ = std::fs::remove_dir_all(&staged_dir);
     if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {

@@ -61,8 +61,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 26 — Favourites & collections | ✅ Done | `7559f64` |
 | 27 — Discussions & community moderation | ✅ Done | `a0e008d` |
 | 28 — Tags & difficulty ratings | ✅ Done | `747bce1` |
+| 29 — Leaderboards | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 29 — Leaderboards**
+**Next up: Phase 30 — Timed practice sessions**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -3368,3 +3369,156 @@ make smoke                      # register → publish → upload → 100% (roun
 - **Phase 33 handoff** — the seed-content binary should give the seeded
   statements tags/difficulty (the spec's "tags/difficulty" seed item); the
   tag vocabulary + endpoints are ready for it.
+
+### Phase 29 — Leaderboards — ✅ Done
+
+**Scope**: competitive rankings (roadmap 5) — `scores` best+latest tracking
+(`GREATEST` in `upsert_score`), `users.leaderboard_opt_out` + the /account
+setting, the per-statement leaderboard API (top N by best,
+earliest-achieved tie-break, "your rank") + the global leaderboard
+(documented sum-of-bests formula), leaderboard cards on statement pages +
+the `/leaderboards` page — public by default, opt-out honored (self/admin
+views excepted).
+
+**Done**
+- **Migration 0016 (additive)** — `scores`: the cached columns RENAMED onto
+  the Phase 29 vocabulary (`aggregate_pct → latest_score`,
+  `computed_at → latest_achieved_at` — data-preserving; the worker's
+  `upsert_score` is the SOLE writer, updated in-phase) + `best_score`
+  (DOUBLE PRECISION, CHECK 0..=100) + `best_achieved_at` (TIMESTAMPTZ)
+  added. Backfill (nullable-first → UPDATE → SET NOT NULL — a forgotten
+  backfill can never silently zero rows): `best_score = latest_score`,
+  `best_achieved_at = latest_achieved_at` (the cached score WAS the best;
+  computed_at is the only achievement time ever recorded — scores has no
+  created_at). Index `scores_statement_best_idx (statement_id, best_score
+  DESC, best_achieved_at ASC)` — the per-statement board's exact order;
+  the global board reuses it for its statement-side filter (boards computed
+  live per request — no materialized view, documented).
+  `users.leaderboard_opt_out BOOLEAN NOT NULL DEFAULT false`. Staged-on-data
+  proof + contract pins (`schema.rs`, `migration_0016_...`: backfill values,
+  column types/NOT NULL, old names gone, CHECK rejects 101/-1, opt-out
+  default, index shape, additive-ness).
+- **Best tracking** — `upsert_score` (the sole `scores` writer — the API
+  never writes scores; it recomputes submission aggregates live from
+  judge_runs): the INSERT seeds BOTH (a first score is its own best); on
+  conflict the latest ALWAYS updates, `best_score = GREATEST(best, new)`,
+  and `best_achieved_at` moves ONLY when the best is strictly raised (ties
+  keep the EARLIEST — the tie-break depends on it). Pinned by worker tests
+  (`apps/worker/tests/leaderboard.rs` — deterministic via fixed seed
+  timestamps) + the sandbox suite's cached-score pin (both latest AND best
+  asserted for a first submission).
+- **Opt-out** — `PATCH /api/me` accepts `leaderboard_opt_out` (absent = no
+  change); the `User` DTO carries it (self/admin surfaces — register/login/
+  me + the admin user lists; the PUBLIC profile DTO deliberately does NOT).
+  Setting lives on `/account` (a "Leaderboards" card — account settings
+  alongside handle/password). RULE (documented in the handler): public
+  board rows exclude opted-out users; SELF VIEW — the caller's own row
+  always rides `entries` (flagged `is_you`) + the `you` object (rank +
+  scores), even opted out or off the top N; ADMINS see everyone (MODERATORS
+  are NOT an exception holder — the documented narrowing, pinned by the
+  reviewer's `phase29_review.rs`); RANKS NEVER MOVE (population-based —
+  opt-out hides rows, never reshuffles others; rank gaps documented +
+  tested).
+- **Per-statement API** — `GET /api/statements/{slug}/leaderboard?limit=`
+  (public; best-effort auth; default 10, 1..=50, else 400): top N by
+  best_score DESC, tie-break best_achieved_at ASC, then handle ASC (full
+  determinism). DTO: `entries` (rank/handle/role/best_score/latest_score/
+  best_achieved_at/is_you — leak-pinned: no user id/email), `you` (rank/
+  best/latest/best_achieved_at/opted_out; null for anonymous AND the
+  unscored), `participants`. Follows the statement's own visibility rule
+  (published → everyone incl. anonymous; closed → owner only; draft/missing
+  → 404 — the Phase 18 stance).
+- **Global API** — `GET /api/leaderboards?limit=`. **FORMULA (documented —
+  the handler module doc + this entry + the `/leaderboards` page note all
+  agree)**: counted statements = `status='published' AND closed_at IS NULL`
+  (the browse/profile visibility rule — takedown never resurrects
+  standing); `total = SUM(best_score)` over the user's scores rows on them;
+  ATTEMPTED-ONLY (the sum spans statements the user HAS a score on — no
+  zero-row penalty for unattempted statements; users without a counted best
+  are absent); tie-break: total DESC → `MIN(best_achieved_at)` ASC (the
+  earliest best across counted bests — the same "earliest wins" philosophy,
+  no submissions join) → handle ASC. DTO: entries (rank/handle/role/total/
+  statements_scored/is_you) + you + participants. Same opt-out rule.
+- **UI** — `StatementLeaderboard` card on statement pages (kit Table:
+  rank/user/best/latest/best-achieved; your-rank strip + highlighted row
+  via the kit Table's new additive `rowClass` prop; EmptyState "No scores
+  yet"; opt-out note for the opted-out caller; sign-in prompt for anonymous
+  + "score to get on the board" for the unscored; non-`user` role badges
+  using the profile's documented tone mapping; handles link to
+  `/u/{handle}`; mobile scroll wrapper). Card gated on
+  `status === 'published'` (the discussion's gate — covers open-for-everyone
+  + closed-for-owner). `/leaderboards` page (global board: rank/user/total/
+  statements; your-rank strip; EmptyState with a browse CTA; formula note;
+  participants line). Nav link **"Leaderboards"** (public surface — outside
+  the isAuthed block like Browse/Collections). Token-driven, both themes,
+  mobile-safe. `types.ts` in sync (5 new interfaces + the AuthUser/
+  UpdateMeRequest fields).
+- **Tests** — worker best/latest tracking (2), the 0016 schema contract
+  (staged-on-data), API boards (7: ordering + tie-break, limit bounds,
+  your-rank shapes, is_you, opt-out self/admin/exclusion + PATCH
+  round-trip + rank-gap stability, visibility, the global formula incl.
+  closed/draft exclusions + tie-break, leak key-set pins on both boards),
+  the reviewer's moderator opt-out-exclusion pin (`phase29_review.rs` —
+  workspace **519**), E2E `leaderboards.spec.ts` (fixture-driven: statement
+  card + your-rank + `/leaderboards` + the opt-out round-trip through the
+  REAL /account checkbox + the anonymous exclusion).
+
+**Key files**: `migrations/0016_leaderboards.sql`, `apps/worker/src/db.rs`,
+`apps/api/src/handlers/leaderboard.rs`, `apps/api/src/models.rs`,
+`apps/api/src/handlers/auth.rs`,
+`apps/web/src/lib/components/StatementLeaderboard.svelte`,
+`apps/web/src/routes/leaderboards/+page.svelte`,
+`apps/web/src/routes/account/+page.svelte`, `apps/web/src/lib/types.ts`
+
+**Verify by**:
+```sh
+make lint && make test && make test-judging && make web-check && make web-test
+make e2e    # leaderboards.spec.ts included (production stack, real judging)
+cargo test -p prepass-worker --test leaderboard         # best/latest tracking
+cargo test -p prepass-api --test phase29 --test phase29_review  # boards + opt-out
+cargo test -p prepass-api --test schema migration_0016 # migration contract
+```
+
+**Notes / gotchas**
+- **Renaming a column? Grep the OLD name across the WHOLE repo —
+  INCLUDING env-gated tests.** The round-1 review caught exactly this:
+  `apps/worker/tests/sandbox.rs::fetch_cached_score` still selected
+  `aggregate_pct` — invisible to `make test` (the test is gated behind
+  `PREPASS_RUN_DOCKER_TESTS=1`) but it broke `make test-judging`
+  (sqlx 42703). Fixed in-phase (the helper now selects `latest_score,
+  best_score` and asserts BOTH ≈ 100 for a first submission — the stronger
+  pin the reviewer suggested). The judging suite is green (135).
+- **Migration files MUST be mode 644** — the production image runs
+  `migrate` as the non-root `app` user and `COPY` preserves the mode: a
+  600-mode migration broke `deploy-up` during E2E (permission denied
+  reading `/app/migrations/0016`). The same umask gotcha as the Phase 17/20
+  source-file notes — now it also covers migrations.
+- **The global formula is documented in THREE agreeing places** (the
+  handler module doc — source of truth; this entry; the `/leaderboards`
+  page note). The attempted-only choice + the MIN(best_achieved_at)
+  tie-break are deliberate (the alternative — summing across ALL
+  published+open statements — was considered and rejected: zero-row
+  penalty).
+- **The entries/`you` SQL pairs are kept in sync by TESTS only** (identical
+  ORDER BY windows — a drift would desync ranks; the tests pin both sides).
+  An optional shared-constants extraction is a possible follow-up; not done
+  to keep this phase scoped.
+- **Boards are computed live per request** (≤3 small indexed queries per
+  statement board; one aggregate for the global board) — deliberate for
+  this scale; `scores_statement_best_idx` serves both. Revisit only if
+  boards get slow (no materialized view yet — documented).
+- **`make smoke` not re-run in round 2** — the round-2 diff is test-only
+  (`sandbox.rs`); smoke was green on the round-1 tree (the reviewer ran
+  it). Same for `make audit` (no dependency changes; the chrono advisory
+  stays tracked).
+- **Phase 30 handoff** — `practice_sessions` TAG SUBMISSIONS
+  (`practice_session_id`), NOT `scores`: the Phase 29 `scores` table stays
+  the all-time best/latest cache (never session-scoped). Per-session
+  per-problem bests need a SEPARATE aggregation over `judge_runs`
+  (submission-tagged), not a read of `scores`.
+- **Phase 34 handoff** — the authz matrix must cover the TWO leaderboard
+  endpoints (`GET /api/statements/{slug}/leaderboard` +
+  `GET /api/leaderboards`: public + best-effort auth, the opt-out
+  self/admin rule); the boards' DTO key-set leak-pin pattern
+  (`assert_entry_keys`/`assert_global_entry_keys` in `phase29.rs`) is the
+  response-body scan pattern to reuse for the hidden-data leak scans.

@@ -16,6 +16,11 @@ pub mod favourites;
 /// save flow + the per-case stress report).
 pub mod generation;
 pub mod health;
+/// Phase 29: leaderboards — the per-statement board (top N by best,
+/// earliest-achieved tie-break) + the global board (the documented sum of
+/// per-statement bests). Public by default; opt-out honored (self/admin
+/// exceptions — see the module docs).
+pub mod leaderboard;
 /// Phase 25: the PUBLIC user profile (no auth — public surface only).
 pub mod profile;
 pub mod revisions;

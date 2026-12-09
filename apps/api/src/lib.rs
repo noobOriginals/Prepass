@@ -113,6 +113,19 @@ pub fn router(state: AppState) -> Router {
             "/api/statements/{slug}/reference-solution",
             get(handlers::submissions::get_reference_solution),
         )
+        // Leaderboards (Phase 29): the per-statement board (top N by best,
+        // earliest-achieved tie-break, "your rank") + the global board (the
+        // documented sum of per-statement bests). Both PUBLIC by default;
+        // the opt-out rule (self/admin exceptions) lives in
+        // handlers/leaderboard.rs.
+        .route(
+            "/api/statements/{slug}/leaderboard",
+            get(handlers::leaderboard::get_statement_leaderboard),
+        )
+        .route(
+            "/api/leaderboards",
+            get(handlers::leaderboard::get_global_leaderboard),
+        )
         .route(
             "/api/submissions",
             get(handlers::submissions::list_submissions),

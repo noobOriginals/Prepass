@@ -27,6 +27,8 @@ const HANDLE_MAX_LEN: usize = 32;
 
 /// Internal user row including the password hash (never serialized).
 /// `auth_version` gates issued tokens (Phase 10) — see `auth::jwt`.
+/// `leaderboard_opt_out` rides it so the public `User` DTO can carry the
+/// caller's own privacy setting (Phase 29).
 #[derive(sqlx::FromRow)]
 struct UserRecord {
     id: Uuid,
@@ -36,10 +38,12 @@ struct UserRecord {
     role: crate::models::Role,
     created_at: chrono::DateTime<chrono::Utc>,
     auth_version: i32,
+    leaderboard_opt_out: bool,
 }
 
 const USER_RECORD_SELECT: &str =
-    "SELECT id, email, password_hash, handle, role, created_at, auth_version FROM users";
+    "SELECT id, email, password_hash, handle, role, created_at, auth_version, \
+     leaderboard_opt_out FROM users";
 
 impl From<UserRecord> for User {
     fn from(r: UserRecord) -> Self {
@@ -49,6 +53,7 @@ impl From<UserRecord> for User {
             handle: r.handle,
             role: r.role,
             created_at: r.created_at,
+            leaderboard_opt_out: r.leaderboard_opt_out,
         }
     }
 }
@@ -96,7 +101,8 @@ pub async fn register(
     let user = sqlx::query_as::<_, UserRecord>(
         "INSERT INTO users (email, password_hash, handle, role)
          VALUES ($1, $2, $3, 'user')
-         RETURNING id, email, password_hash, handle, role, created_at, auth_version",
+         RETURNING id, email, password_hash, handle, role, created_at, auth_version, \
+                  leaderboard_opt_out",
     )
     .bind(&email)
     .bind(&password_hash)
@@ -261,6 +267,18 @@ pub async fn update_me(
         }
         sqlx::query("UPDATE users SET handle = $1 WHERE id = $2")
             .bind(&handle)
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(ApiError::internal)?;
+    }
+
+    // Phase 29: the leaderboard privacy switch (migration 0016). Absent =
+    // no change; `true` hides the user from the PUBLIC leaderboards (the
+    // self/admin-view exceptions live in handlers/leaderboard.rs).
+    if let Some(opt_out) = payload.leaderboard_opt_out {
+        sqlx::query("UPDATE users SET leaderboard_opt_out = $1 WHERE id = $2")
+            .bind(opt_out)
             .bind(user.id)
             .execute(&mut *tx)
             .await

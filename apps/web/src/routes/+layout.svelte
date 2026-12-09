@@ -122,6 +122,18 @@
           href="/collections"
           onclick={closeMenu}
         >Collections</a>
+        <!-- Phase 29: leaderboards — a PUBLIC surface (the global board is
+             public by default; the opt-out rule hides rows, not the page),
+             so the link sits outside the isAuthed block like Browse +
+             Collections. The same nav-links block feeds the desktop bar
+             AND the collapsed mobile menu. -->
+        <a
+          class="nav-link"
+          class:active={active('/leaderboards')}
+          aria-current={active('/leaderboards') ? 'page' : undefined}
+          href="/leaderboards"
+          onclick={closeMenu}
+        >Leaderboards</a>
         {#if isAuthed}
           <a
             class="nav-link"

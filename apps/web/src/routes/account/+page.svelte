@@ -27,6 +27,15 @@
   let passwordBusy = $state(false);
   let passwordError = $state<string | null>(null);
 
+  // Phase 29: the leaderboard privacy switch (migration 0016) — account
+  // settings surface (the documented location: alongside handle/password,
+  // it IS account self-service). The checkbox is the INVERSE of the API's
+  // `leaderboard_opt_out` (checked = shown on the PUBLIC boards).
+  let showOnLeaderboards = $state(true);
+  let optOutBusy = $state(false);
+  let optOutError = $state<string | null>(null);
+  let optOutOk = $state(false);
+
   // The registration handle rules (handlers/auth.rs `normalize_handle`):
   // 3-32 chars, letters/digits/underscores (lowercased server-side). The
   // server owns validity — this mirror only saves a round-trip.
@@ -46,6 +55,7 @@
     try {
       user = await me();
       handle = user.handle;
+      showOnLeaderboards = !user.leaderboard_opt_out;
     } catch {
       // A 401 on a token-carrying request already triggered the api.ts
       // session-expired redirect (Phase 10) — nothing else to do here.
@@ -103,6 +113,26 @@
     } catch (e) {
       passwordError = e instanceof Error ? e.message : 'Failed to change password';
       passwordBusy = false;
+    }
+  }
+
+  // Phase 29: save the leaderboard privacy switch. The PATCH response IS
+  // the updated user (the same contract the handle form relies on) — no
+  // second fetch needed; the checkbox re-syncs from it.
+  async function submitOptOut(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    optOutError = null;
+    optOutOk = false;
+    optOutBusy = true;
+    try {
+      const body: UpdateMeRequest = { leaderboard_opt_out: !showOnLeaderboards };
+      const updated = await api<AuthUser>('/me', { method: 'PATCH', body });
+      showOnLeaderboards = !updated.leaderboard_opt_out;
+      optOutOk = true;
+    } catch (e) {
+      optOutError = e instanceof Error ? e.message : 'Failed to update the setting';
+    } finally {
+      optOutBusy = false;
     }
   }
 
@@ -213,6 +243,47 @@
         </form>
       </Card>
     </div>
+
+    <!-- Phase 29: the leaderboard privacy switch — account settings, so
+         it lives here alongside the handle/password forms (the documented
+         location). Leaderboards are PUBLIC by default; unchecking hides
+         the user from the public boards (the self/admin-view exceptions
+         are documented in the API handler + the tracker). -->
+    <div class="stack-item">
+      <Card>
+        <h2>Leaderboards</h2>
+        <p class="muted form-note">
+          Leaderboards are public by default: your handle and scores appear on the
+          per-statement and global leaderboards. Uncheck to hide them from the public
+          boards — you will still see your own rank, and admins can still see everyone.
+        </p>
+        {#if optOutError}
+          <Alert tone="danger">{optOutError}</Alert>
+        {/if}
+        {#if optOutOk}
+          <Alert tone="success" title="Privacy setting saved">
+            {showOnLeaderboards
+              ? 'You are now visible on the public leaderboards.'
+              : 'You are now hidden from the public leaderboards (your own rank stays visible to you).'}
+          </Alert>
+        {/if}
+        <form onsubmit={submitOptOut}>
+          <label class="optout-row">
+            <input
+              type="checkbox"
+              bind:checked={showOnLeaderboards}
+              disabled={optOutBusy}
+            />
+            <span>Show me on public leaderboards</span>
+          </label>
+          <div class="form-actions">
+            <Button type="submit" disabled={optOutBusy}>
+              {optOutBusy ? 'Saving…' : 'Save privacy setting'}
+            </Button>
+          </div>
+        </form>
+      </Card>
+    </div>
   </div>
 {/if}
 
@@ -265,5 +336,21 @@
   /* Stack the form fields (the kit Input is a block field). */
   form :global(.pp-field) + :global(.pp-field) {
     margin-top: var(--space-3);
+  }
+  /* Phase 29: the leaderboard privacy checkbox row (the kit has no Checkbox
+     component — a native input with the token-driven label; the accent
+     color rides the browser default + the focus ring from app.css). */
+  .optout-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+  .optout-row input[type='checkbox'] {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--color-accent);
+    cursor: pointer;
   }
 </style>

@@ -9,6 +9,8 @@
   //    {#snippet cell(row, index)}<td>{row.id}</td>{/snippet}
   //
   // `rowKey` optionally provides stable keys for the row list.
+  // `rowClass` (Phase 29) optionally renders a per-row class on the <tr>
+  // (the leaderboards' "your rank" highlight — additive, default none).
   import type { Snippet } from 'svelte';
   import { cn } from './cn';
   import type { TableColumn } from './types';
@@ -17,6 +19,7 @@
     columns,
     rows,
     rowKey = undefined,
+    rowClass = undefined,
     cell,
     caption = undefined,
     class: className = ''
@@ -24,6 +27,9 @@
     columns: TableColumn[];
     rows: T[];
     rowKey?: (row: T, index: number) => string;
+    /** Optional per-row class (merged onto the <tr>) — Phase 29: the
+     *  leaderboard's "your rank" highlight. */
+    rowClass?: (row: T, index: number) => string;
     cell?: Snippet<[row: T, index: number]>;
     caption?: string;
     class?: string;
@@ -49,7 +55,7 @@
   </thead>
   <tbody>
     {#each rows as row, i (rowKey ? rowKey(row, i) : i)}
-      <tr>
+      <tr class={rowClass ? rowClass(row, i) : undefined}>
         {#if cell}
           {@render cell(row, i)}
         {:else}

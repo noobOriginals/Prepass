@@ -20,7 +20,8 @@ use crate::state::AppState;
 pub struct AuthUser(pub User);
 
 /// Internal row for authentication: the public user fields plus the
-/// `auth_version` gate (never serialized).
+/// `auth_version` gate (never serialized). `leaderboard_opt_out` rides it
+/// so the constructed `User` DTO is complete (Phase 29).
 #[derive(sqlx::FromRow)]
 struct AuthRow {
     id: Uuid,
@@ -29,6 +30,7 @@ struct AuthRow {
     role: crate::models::Role,
     created_at: chrono::DateTime<chrono::Utc>,
     auth_version: i32,
+    leaderboard_opt_out: bool,
 }
 
 impl AuthUser {
@@ -52,7 +54,8 @@ impl AuthUser {
         let user_id = Uuid::parse_str(&claims.sub)
             .map_err(|_| ApiError::Unauthorized("malformed subject in token".to_string()))?;
         let row = sqlx::query_as::<_, AuthRow>(
-            "SELECT id, email, handle, role, created_at, auth_version FROM users WHERE id = $1",
+            "SELECT id, email, handle, role, created_at, auth_version, leaderboard_opt_out \
+             FROM users WHERE id = $1",
         )
         .bind(user_id)
         .fetch_optional(&state.pool)
@@ -72,6 +75,7 @@ impl AuthUser {
             handle: row.handle,
             role: row.role,
             created_at: row.created_at,
+            leaderboard_opt_out: row.leaderboard_opt_out,
         }))
     }
 
