@@ -27,7 +27,15 @@
 // createBrowseUrlSync self-write guard) are pinned by the three tests
 // below: test 2 failed deterministically pre-fix; test 3 exercises the
 // cleanup for NON-card navigation; test 1 pins the convergence contract.
+//
+// Fresh-volume independence (CI fix): tests 1 + 3 accept the empty state
+// (`.pp-empty`), so they need no data. Test 2 NEEDS a card — it
+// self-provisions one through the API (`publishStatementViaApi`) instead
+// of relying on ambient statements: CI wipes the production volume
+// (`down -v`), and this spec runs alphabetically before any spec that
+// creates a statement.
 import { test, expect } from '@playwright/test';
+import { publishStatementViaApi, runSuffix } from './helpers';
 
 test('browse tabs: rapid ArrowRight+ArrowLeft — the last selection wins (no stale-URL revert)', async ({
   page
@@ -70,9 +78,22 @@ test('browse tabs: rapid ArrowRight+ArrowLeft — the last selection wins (no st
 test('browse search: typing then clicking a card within the debounce window is not hijacked', async ({
   page
 }) => {
+  // Self-contained on a FRESH volume: publish a statement through the API
+  // so browse is guaranteed ≥1 card (CI wipes the volume; this spec must
+  // not depend on ambient data). The card is scoped to the fixture's
+  // unique title — the suite's isolation contract, never "the first row".
+  const fixture = await publishStatementViaApi(runSuffix());
+
   await page.goto('/statements');
-  await page.waitForSelector('a.card-link', { timeout: 15000 });
-  const firstCard = page.locator('a.card-link').first();
+  // API-created statements are user-created — switch to that tab.
+  await page.getByRole('tab', { name: 'User-created' }).click();
+  const firstCard = page
+    .locator('a.card-link')
+    .filter({ hasText: fixture.title })
+    .first();
+  await expect(firstCard, 'the API-published fixture must appear in browse').toBeVisible({
+    timeout: 15_000
+  });
   const href = (await firstCard.getAttribute('href')) as string; // captured BEFORE typing
 
   await firstCard.focus(); // pre-warm the click target

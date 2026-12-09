@@ -338,3 +338,59 @@ export async function createScoredFixtureViaApi(suffix: string): Promise<ApiFixt
     await ctx.dispose();
   }
 }
+
+/** Register + author + publish a statement through the API — no submission.
+ *
+ * The lean sibling of `createScoredFixtureViaApi` for specs that need
+ * ≥1 card on the BROWSE page on a FRESH volume: CI wipes the production
+ * volume (`down -v`), and specs running alphabetically early (e.g.
+ * browse-race) must never depend on ambient data from other specs. The
+ * returned slug/title carry the per-run suffix, so callers scope their
+ * assertions to them (the suite's isolation contract — never "the first
+ * row"). API-created statements are always `user_uploaded` + published →
+ * they appear on the browse User-created tab. */
+export async function publishStatementViaApi(
+  suffix: string
+): Promise<{ slug: string; title: string }> {
+  const email = `e2e.browse.${suffix}@example.com`;
+  const handle = `e2ebrowse_${suffix}`;
+  const password = `e2e-password-${suffix}`;
+  const title = `E2E Browse ${suffix}`;
+  const slug = `e2e-browse-${suffix}`;
+
+  const ctx = await request.newContext();
+  try {
+    const registered = await apiJson<{ token: string }>(ctx, 'POST', '/api/auth/register', {
+      data: { email, password, handle }
+    });
+    const token = registered.token;
+
+    const subtask = (input: string) => ({
+      is_example: false,
+      weight: 1,
+      time_target_ms: 1000,
+      time_limit_ms: 5000,
+      memory_limit_mb: 256,
+      comparison: 'exact',
+      input_text: input,
+      expected_output: input
+    });
+    const created = await apiJson<{ slug: string }>(ctx, 'POST', '/api/statements', {
+      token,
+      data: {
+        title,
+        statement_md: STATEMENT_MD,
+        language: 'python',
+        io_mode: 'stdin',
+        subtasks: [
+          { ...subtask(`example-${slug}`), is_example: true },
+          subtask(`hidden-${slug}`)
+        ]
+      }
+    });
+    await apiJson(ctx, 'POST', `/api/author/statements/${created.slug}/publish`, { token });
+    return { slug: created.slug, title };
+  } finally {
+    await ctx.dispose();
+  }
+}
