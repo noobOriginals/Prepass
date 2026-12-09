@@ -31,7 +31,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 6 — Curation workflow | ✅ Done | `5efe20f` |
 | 7 — Admin & rate limits | ✅ Done | `aeffb04` |
 | 8 — Hardening & deploy | ✅ Done | `0ff2576` |
-| 9 — Sandbox hardening, gVisor support & containment | ✅ Done | `01ed51c` |
+| 9 — Sandbox hardening, gVisor support & containment | ✅ Done | `01ed51c` (+ CI fixes `48072ca`, `a4998ef`; CI-verified run `48192429116`) |
 
 **Next up: Phase 10 — sessions, throttles & admin security tooling**
 
@@ -593,13 +593,18 @@ docker compose -f deploy/docker-compose.yml ps   # all services healthy
   docker `--ulimit` values are **raw bytes**; both enforce the same 8 MiB cap
   (matches `MAX_OUTPUT_FILE_BYTES`).
 - **Containment suite** (`apps/worker/tests/containment.rs`, gated like the
-  other Docker tests) — 6 probes, all green under runc: fork bomb → pids cap;
-  memory hog → `memory_limit_exceeded`; disk filler (16 MB test cap) →
-  watchdog kill + failed run; network probe (TCP + DNS) → blocked; escape
-  probes (write outside /work, traversal, symlink→/etc, mount, ptrace,
+  other Docker tests) — 7 tests: fork bomb → pids cap (runc, strict: verdict
+  `correct` + "contained"); fork bomb → crash isolation + worker resilience
+  (runsc: the sandbox terminates — a gVisor sentry-level crash per
+  gvisor#2490, not a clean pids-cap `EAGAIN` — the pipeline finalizes, no
+  lingering container/staging artifacts, and an immediate follow-up run
+  scores 100); memory hog → `memory_limit_exceeded`; disk filler (16 MB test
+  cap) → watchdog kill + failed run; network probe (TCP + DNS) → blocked;
+  escape probes (write outside /work, traversal, symlink→/etc, mount, ptrace,
   /etc/shadow read, host-pid visibility) → all denied; infinite loop → TLE.
-  Runtime selected via `SANDBOX_RUNTIME` (CI runs the suite twice: runc +
-  runsc); skips with a warning when the runtime isn't registered.
+  All green under runc locally; the runsc suite is CI-verified. Runtime
+  selected via `SANDBOX_RUNTIME`; each fork-bomb test skips with a message
+  under the other runtime.
 - **CI** — new `judging-runsc` job: pinned gVisor release tarball
   (`20261207.0`, sha512-verified) → `/usr/local/bin`, `runsc install`,
   `systemctl restart docker`, hard `docker info` verification, then
@@ -640,13 +645,18 @@ SANDBOX_RUNTIME=runsc cargo run -p prepass-worker   # fail-fast probe on a runsc
   managed VM (`orb` machines are separate VMs — their runsc cannot register
   with it), so local runsc is impossible without reconfiguring Docker (not
   done, per phase rules). The fail-fast probe is fully verified locally; the
-  `judging-runsc` CI job is the authoritative runsc verification — **first run
-  pending at commit time**. Watch on that first run: (a) runtime registration
-  on GitHub runners (`runsc install` + `systemctl restart docker`; the job
-  verifies via `docker info` and fails loudly), (b) the fork-bomb probe
-  assumes gVisor enforces the pids cap, (c) the ptrace probe assumes runsc
-  applies the seccomp profile. If the pids cap isn't enforced under runsc,
-  gate or lower that probe.
+  `judging-runsc` CI job is the authoritative runsc verification —
+  **CI-verified green (run 48192429116, all 8 jobs)**. First-run findings
+  (runs 48189283499 + 48191084063, fixed in `48072ca` + `a4998ef`):
+  (a) gVisor install/registration works on GitHub runners; (b) the pids cap
+  is NOT enforced end-to-end under runsc — a fork bomb terminates the sandbox
+  via a sentry-level crash (exit 2, ~1.6 s; gvisor#2490, open upstream), so
+  the fork-bomb probe is split into a strict runc test and a runsc
+  crash-isolation + worker-resilience test (SECURITY.md §3/§9 document the
+  evidence); (c) the escape/ptrace probes confirm runsc applies the seccomp
+  profile. Under runsc, `memory_kb` reports NULL (no cgroup peak files) while
+  the OOM gate still enforces correctly via the exit-137 fallback (memory-hog
+  probe green under runsc).
 - **Two documented audit ignores** (visible in the Makefile `audit` target +
   SECURITY.md §8): `RUSTSEC-2026-0459` (libsqlite3-sys, via sqlx-sqlite) and
   `RUSTSEC-2023-0071` (rsa, via sqlx-mysql) sit in sqlx's **optional
