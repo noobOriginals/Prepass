@@ -7,7 +7,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Languages supported by the judge (docs/PLAN.md §1).
+/// Languages supported by the judge (docs/PLAN.md §1; Rust/C/Go added in
+/// Phase 12). The judging pipeline per language lives in the data-driven
+/// registry (`crate::languages`); the enum here mirrors the Postgres
+/// `language` type (migrations/0001 + 0006) and the API's enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "language", rename_all = "lowercase")]
@@ -15,6 +18,9 @@ pub enum Language {
     Python,
     Cpp,
     Java,
+    Rust,
+    C,
+    Go,
 }
 
 impl Language {
@@ -23,15 +29,9 @@ impl Language {
             Language::Python => "python",
             Language::Cpp => "cpp",
             Language::Java => "java",
-        }
-    }
-
-    /// Source-file extension for this language.
-    pub fn extension(&self) -> &'static str {
-        match self {
-            Language::Python => "py",
-            Language::Cpp => "cpp",
-            Language::Java => "java",
+            Language::Rust => "rust",
+            Language::C => "c",
+            Language::Go => "go",
         }
     }
 }

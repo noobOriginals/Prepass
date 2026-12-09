@@ -12,11 +12,16 @@ use uuid::Uuid;
 
 /// Extension allowed for the statement's language. The upload must match the
 /// statement language so the worker stages the file under the right name.
+/// One extension per language (Phase 12: `.rs`, `.c`, `.go` added) — mirrors
+/// the worker's language registry (`apps/worker/src/languages.rs`).
 pub fn extension_for(language: crate::models::Language) -> &'static str {
     match language {
         crate::models::Language::Python => "py",
         crate::models::Language::Cpp => "cpp",
         crate::models::Language::Java => "java",
+        crate::models::Language::Rust => "rs",
+        crate::models::Language::C => "c",
+        crate::models::Language::Go => "go",
     }
 }
 

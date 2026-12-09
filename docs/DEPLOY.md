@@ -161,6 +161,12 @@ the Makefile defaults, and `deploy/docker-compose.yml` env defaults. The current
 | `python:3.12-alpine` | `sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89` |
 | `gcc:14` | `sha256:23d8491750e365f14d8c923822163e5d2df7668df379d848ce4838adb621f65b` |
 | `eclipse-temurin:21-jdk-alpine` | `sha256:c07bb82e004a166b5d3d63b84ad70e2e822f228505e2e0c0b8dfdc2890d22f13` |
+| `rust:1-alpine` | `sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915` |
+| `golang:1.25-alpine` | `sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59` |
+
+C has no image of its own — it reuses the `gcc:14` pin (the same image
+provides `g++` and `gcc`). Env overrides: `SANDBOX_IMAGE_PYTHON/_CPP/_JAVA/
+_RUST/_GO` (worker config defaults in `apps/worker/src/config.rs`).
 
 Postgres/Redis images are digest-pinned in the same file (`postgres:16-alpine`,
 `redis:7-alpine`).
@@ -176,12 +182,48 @@ Update the pins in `apps/worker/src/config.rs`, the `Makefile` defaults,
 rebuild the images (`make deploy-up`). The index digest covers all
 architectures (the daemon picks the matching per-arch manifest), so keep
 index digests — not per-arch manifest digests — for multi-arch images.
+**Go exception**: the staged `go.mod` (language registry,
+`apps/worker/src/languages.rs`) carries a `go` directive pinned to the
+image's toolchain major (currently `go 1.25` for `golang:1.25-alpine`) —
+when bumping the Go image to a DIFFERENT major.minor, bump the directive in
+the same change (the compile runs with `GOTOOLCHAIN=local`, so a directive
+newer than the toolchain fails the compile instead of downloading one).
 
 The sandbox stack (per run) is: `--network none`, `--read-only` rootfs,
 `--cap-drop ALL`, `--security-opt no-new-privileges`, `--memory` +
 `--memory-swap` equal (swap off), `--cpus 1`, `--pids-limit 256`,
 `--tmpfs /tmp:rw,size=24m`, non-root `1000:1000`, `ulimit -f` output caps,
 file/stdout caps in the worker. Image tags are NOT used at runtime.
+
+### 5.1 Language pipeline notes (Phase 12)
+
+The per-language pipeline (compile command, run command, source staging) is
+data, not code: `apps/worker/src/languages.rs` (the registry). Operator-
+visible consequences:
+
+- **Rust** — `rustc -O <src> -o <binary>`: single file, stdlib-only, no
+  Cargo, no registry/network access; `rustc` needs no writable HOME. The
+  binary is static and runs directly.
+- **C** — `gcc -O2 -std=c11`, same pinned `gcc:14` image as C++.
+- **Go** — the worker stages a minimal `go.mod` (module name + go directive)
+  next to the submitted source and runs `go build` with:
+  - `GOPROXY=off`, `GOFLAGS=-mod=mod`, `GOTOOLCHAIN=local` — stdlib-only
+    builds; a stray third-party import fails fast with a compiler error
+    (no module fetching is possible under `--network none` anyway).
+  - `CGO_ENABLED=0` — static binaries (the alpine image has no C toolchain;
+    the binaries run fine on musl).
+  - `GOCACHE`/`GOPATH`/`HOME`/`TMPDIR` redirected INSIDE the staging dir
+    (`/work`) — the rootfs is read-only and the image defaults (`/root`)
+    are not writable by the untrusted uid. Build caches therefore live in
+    the per-submission staging dir and are deleted with the run.
+  - The Go COMPILE phase carries a raised per-file cap (64 MiB instead of
+    8 MiB — the compiler's intermediate package archives exceed 8 MiB);
+    RUN containers keep the 8 MiB cap for every language.
+  - **Disk footprint**: a cold-cache hello-world build peaks around ~64 MB
+    of staging (build work dir + cache) — within the default 256 MB
+    `SANDBOX_DISK_MAX_MB` watchdog cap, but programs importing large parts
+    of the stdlib (e.g. `net/http`, `crypto/*`) use more; raise the cap if
+    Go compiles ever fail with a staging-disk detail.
 
 ## 6. Health checks & graceful degradation
 

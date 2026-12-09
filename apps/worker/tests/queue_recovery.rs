@@ -47,6 +47,8 @@ fn base_config(
         image_python: "python:3.12-alpine".into(),
         image_cpp: "gcc:14".into(),
         image_java: "eclipse-temurin:21-jdk-alpine".into(),
+        image_rust: "rust:1-alpine".into(),
+        image_go: "golang:1.25-alpine".into(),
         docker_bin: "docker".into(),
         staging_dir: std::env::temp_dir()
             .join(format!(
@@ -463,6 +465,7 @@ async fn concurrent_jobs_run_in_parallel_without_cross_talk() {
     }
 
     let queue = unique_queue_key("conc");
+    let processing = prepass_worker::queue::processing_key(&queue);
     let redis_url = std::env::var("REDIS_URL").unwrap();
 
     let mut worker = spawn_worker(
@@ -555,6 +558,11 @@ async fn concurrent_jobs_run_in_parallel_without_cross_talk() {
     );
 
     let _ = redis_conn.del::<_, ()>(&queue).await;
+    // Kill-race cleanup: the worker is killed right after the last job's DB
+    // commit — if the kill lands before that job's LREM ack, the entry is
+    // still in the processing list. Delete it so the dev Redis never
+    // accumulates orphans (same cleanup as the other tests here).
+    let _ = redis_conn.del::<_, ()>(&processing).await;
     db.cleanup().await;
     let _ = std::fs::remove_dir_all(&storage);
 }
@@ -728,17 +736,20 @@ async fn exhausted_curation_check_is_rejected_with_reason() {
 
 // ---------------------------------------------------------------------------
 // Reviewer-added tests (Phase 11 review) — kept in-tree as part of the
-// deliverable. Two of them pin contracts the implementation currently VIOLATES;
-// they fail on the review tree on purpose and go green when the fixes land:
+// deliverable. Two of them pin contracts the implementation VIOLATED at
+// review time; they failed on the review tree on purpose and went green when
+// the fixes landed (both fixes are in — historical note, Phase 12):
 //
 //   * reviewer_queue_claims_jobs_in_arrival_order — the queue must stay FIFO
 //     (the API LPUSHes to the head; the pre-Phase-11 BRPOP-from-tail consumer
-//     made that FIFO; apps/api/src/queue.rs still documents it). The current
-//     BLMOVE … LEFT claim pops from the HEAD, making the queue LIFO.
+//     made that FIFO; apps/api/src/queue.rs still documents it). The first
+//     implementation's BLMOVE … LEFT claim popped from the HEAD, making the
+//     queue LIFO — fixed by claiming from the tail (Direction::Right).
 //   * reviewer_transient_retry_leaves_no_stale_judge_runs — a requeued job
 //     must not leave the failed attempt's judge run stuck in
 //     compiling/running forever (and must not leave the submission looking
 //     in-flight, which lets the Phase 8 reaper fail a queue-tracked job).
+//     Fixed: both requeue paths reset the submission + end the stale run.
 // ---------------------------------------------------------------------------
 
 /// Seed a curation request (user + published user-uploaded statement + pending
@@ -1085,10 +1096,12 @@ fn real_docker_path() -> Option<std::path::PathBuf> {
 /// compiling/running forever (phantom in-flight rows), and the submission must
 /// not carry a failure reason. NEEDS real docker (gated, `make test-judging`).
 ///
-/// EXPECTED TO FAIL on the review tree: `requeue_job` does not end the failed
-/// attempt's judge run nor reset the submission, so attempt 1's run stays
-/// 'running' forever (nothing ever revisits it — the reaper only touches
-/// judge runs of FAILED submissions, and this submission ends 'scored').
+/// Historical note (failed on the Phase 11 review tree, fixed before the
+/// phase commit): `requeue_job` used to leave the failed attempt's judge run
+/// lingering in compiling/running forever — attempt 1's run stayed 'running'
+/// with nothing ever revisiting it (the reaper only touches judge runs of
+/// FAILED submissions, and this submission ends 'scored'). Both requeue paths
+/// now reset the submission and end the stale run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reviewer_transient_retry_leaves_no_stale_judge_runs() {
     if !sandbox_available() {
@@ -1245,13 +1258,14 @@ esac
 /// The API pushes with LPUSH (head); jobs enqueued A, B, C therefore sit
 /// head→tail as C, B, A. The pre-Phase-11 worker BRPOPped from the TAIL —
 /// FIFO, and apps/api/src/queue.rs still documents exactly that contract.
-/// The Phase-11 BLMOVE claim uses `LEFT` (head), which inverts the queue to
-/// LIFO: under sustained load the oldest submissions are processed last —
-/// potentially never (starvation) — a silent fairness regression.
 ///
-/// EXPECTED TO FAIL on the review tree (first claim is C, the LIFO head):
-/// the claim direction must be `Direction::Right` (pop the tail) to keep the
-/// documented FIFO behavior with the unchanged LPUSH producer.
+/// Historical note (this test failed on the Phase 11 review tree, fixed
+/// before the phase commit): the first Phase-11 BLMOVE claim used
+/// `Direction::Left` (the head — first claim was C), inverting the queue to
+/// LIFO: under sustained load the oldest submissions are processed last —
+/// potentially never (starvation) — a silent fairness regression. The claim
+/// direction is `Direction::Right` (pop the tail) — keeping the documented
+/// FIFO behavior with the unchanged LPUSH producer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reviewer_queue_claims_jobs_in_arrival_order() {
     let Some(db) = TestDb::new().await else {

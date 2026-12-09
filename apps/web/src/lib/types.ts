@@ -2,7 +2,10 @@
 // apps/api/src/models.rs — the API and the frontend must agree on the
 // shapes of every payload (AGENTS.md §6).
 
-export type Language = 'python' | 'cpp' | 'java';
+// Keep in sync with apps/api/src/models.rs — the API and the frontend must
+// agree on the shapes of every payload (AGENTS.md §6). Rust/C/Go added in
+// Phase 12 (language enum: migrations/0001 + 0006).
+export type Language = 'python' | 'cpp' | 'java' | 'rust' | 'c' | 'go';
 export type IoMode = 'stdin' | 'files' | 'both';
 export type StatementCategory = 'curated' | 'user_uploaded';
 export type CurationStatus = 'none' | 'pending' | 'approved' | 'rejected';

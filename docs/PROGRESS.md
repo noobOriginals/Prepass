@@ -11,6 +11,16 @@ The 30-second answer to "what's done, what's next?" for a new session.
 > Older verify commands in this file referenced bare commands; run the
 > `make` equivalents instead.
 
+> **Environment note (macOS + OrbStack):** OrbStack's file-sharing can wedge
+> on bind mounts of host paths under `/Users` (esp. `~/Documents`) — sandbox
+> containers then hang in `Created` and cannot be inspected/killed/removed
+> until a full OrbStack restart (`osascript -e 'quit app "OrbStack"'; pkill
+> -f -i orbstack; open -a OrbStack`). Mounts of `/tmp`, `$TMPDIR` and
+> `/opt/homebrew` are unaffected — and the test suites stage under `$TMPDIR`,
+> so all gates (and Linux CI) are unaffected. If it recurs, the user-level
+> fixes are OrbStack's Documents-folder permission (System Settings) or a Mac
+> restart. Details: Phase 12 notes.
+
 **Rules**
 
 - `AGENTS.md` §4 checkboxes are the phase-completion record (committed with the phase).
@@ -34,8 +44,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 9 — Sandbox hardening, gVisor support & containment | ✅ Done | `01ed51c` (+ CI fixes `48072ca`, `a4998ef`; CI-verified run `48192429116`) |
 | 10 — Sessions, throttles & admin security tooling | ✅ Done | `664df8c` |
 | 11 — Reliable queue, retries, worker scale & accurate timing | ✅ Done | `49a8010` |
+| 12 — Languages: Rust, C, Go | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 12 — Languages: Rust, C, Go**
+**Next up: Phase 13 — Design system, dark mode & rich-text foundations**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -783,3 +794,117 @@ make web-check
 - **Timing tolerance is a constant** (500 ms), not env-configurable; the acceptance "exactly at limit" case uses C++ so it's robust under both runc and runsc CI (python startup under gVisor could approach the tolerance — if the runsc CI job ever flags case 1, raise the constant rather than weaken the test).
 - `JUDGE_KILL_GRACE_MS` applies to the judged program's run containers only; compile/evaluator budgets keep killing at their limits.
 - CARGO_HOME quirk applies to `make test-judging` on locked-down sessions (documented since Phase 9): `CARGO_HOME=$PWD/.cargo-home make test-judging`.
+
+### Phase 12 — Languages: Rust, C, Go — ✅ Done
+
+**Scope**: extend the judge beyond Python/C++/Java — additive `language` enum
+migration (rust/c/go), a data-driven language registry in the worker, three
+new digest-pinned pipelines (Rust `rustc -O` on `rust:1-alpine`, C
+`gcc -O2 -std=c11` reusing the pinned `gcc:14`, Go `go build` on pinned
+`golang:1.25-alpine` with a staged minimal `go.mod`), pin propagation
+(config/Makefile/compose/.env.examples/DEPLOY), API extension map +
+validation, frontend selects + submit extension check, curation parity,
+per-language judging tests.
+
+**Done**
+- **Migration 0006** — `ALTER TYPE language ADD VALUE` ×3 (PG takes one value
+  per statement; PG≥12 allows it inside sqlx's per-migration transaction —
+  the new labels just aren't usable until commit, and nothing references
+  them). Additive: labels append, no ordinal shift.
+- **Language registry** (`apps/worker/src/languages.rs`) — one `LanguageSpec`
+  per language (extensions, image, source naming, compile template + output
+  binary + per-file cap, run template, extra staged files). compile.rs /
+  runner.rs match logic removed; `config.image_for` delegates to the registry.
+  Python/C++/Java commands pinned BYTE-IDENTICAL by unit tests; the 12
+  existing sandbox tests pass unmodified.
+- **Rust** — `rustc -O` (stable shorthand for `-C opt-level=2`, verified on
+  the pinned rustc 1.100.1), single file, stdlib-only, no Cargo/registry/
+  writable-HOME needs. **C** — `gcc -O2 -std=c11`, reuses the gcc:14 pin.
+  **Go** — worker stages a minimal `go.mod` (`go 1.25`, coupled to the image
+  toolchain — `GOTOOLCHAIN=local` fails loudly on a downgrade); compile runs
+  `CGO_ENABLED=0 GOFLAGS=-mod=mod GOPROXY=off` with GOCACHE/GOPATH/HOME/TMPDIR
+  inside the writable staging dir (read-only rootfs; the image's /root
+  defaults are unwritable for uid 1000); static binaries run on musl. Go's
+  compiler writes >8 MiB intermediates (runtime `_pkg_.a` ~12 MiB, measured),
+  so its COMPILE phase carries a 64 MiB per-file cap (`SandboxParams.
+  fsize_limit_bytes`, new; run containers keep 8 MiB everywhere).
+- **Pins** — `rust:1-alpine@sha256:18f97694…`, `golang:1.25-alpine@sha256:
+  1ae0735f…` (index digests, multi-arch) wired into worker defaults
+  (`SANDBOX_IMAGE_RUST`/`SANDBOX_IMAGE_GO`), Makefile, compose, both
+  .env.examples, DEPLOY.md §5 (+ §5.1 pipeline notes, go.mod bump coupling).
+  The gcc:14 TAG drifted upstream mid-phase — the pin correctly stayed.
+- **API/frontend** — Language enum + `extension_for` (`.rs`/`.c`/`.go`,
+  one-extension-per-language shape kept); authoring/update validation accepts
+  the new languages (serde; unknown → 422); types.ts + StatementForm selects
+  (language + reference solution) + submit-page extension map; badges render
+  via `.toUpperCase()` (covered).
+- **Curation parity** — check.rs needed NO changes (it drives only
+  `prepare_and_compile` + `execute_subtask`, both registry-driven; the
+  reference-language match check is enum-generic).
+- **Tests** — worker suite 94 (was 77): +8 Docker-gated judging (rust/c/go
+  trivial → 100%, go files mode → 100%, go third-party import → `compile_error`
+  fast-fail, rust/c/go broken source → `compile_error` + submission failed),
+  +9 unit (byte-identical legacy command pins, new-language commands,
+  launch/naming, go.mod staging, java class parsing moved from compile.rs,
+  registry↔API extension-map agreement, per-container fsize rendering,
+  run-wrapper 8 MiB cap pin). API suite 143 (was 139): +2 statement-validation
+  (new languages accepted; unknown language 422), +2 upload-extension
+  (`.rs`/`.c`/`.go` accepted + persisted; mismatches 400); schema enum lock
+  extended (language.rust/c/go). 237 cargo assertions total.
+- **Carry-over (Phase 11 review nits)** — queue_recovery.rs: the two
+  "EXPECTED TO FAIL on the review tree" contract-pin docstrings (and the
+  section header) flipped to historical past tense; the concurrency test now
+  deletes its `:processing` key after the worker kill (kill-race orphan
+  cleanup).
+- **Phase 11 queue/timing untouched** — new pipelines run through the same
+  `run_sandbox`/wrapper/`.etime`/watchdog paths; recovery demonstrated E2E
+  (killed worker's job requeued by the next worker, attempt=2).
+
+**Key files**: `apps/worker/src/{languages,compile,runner,config,docker,models}.rs`,
+`apps/worker/tests/{sandbox,common/mod,queue_recovery}.rs`, `migrations/0006_languages_rust_c_go.sql`,
+`apps/api/src/{models,storage}.rs` + `tests/{schema,statements,submissions}.rs`,
+`apps/web/src/lib/{types.ts,components/StatementForm.svelte}`,
+`apps/web/src/routes/statements/[slug]/submit/+page.svelte`,
+`Makefile`, `.env.example`, `deploy/{docker-compose.yml,.env.example}`, `docs/DEPLOY.md`
+
+**Verify by**:
+```sh
+make lint && make test && make test-judging   # 237 cargo assertions; sandbox 20/20
+make web-check
+PREPASS_RUN_DOCKER_TESTS=1 cargo test -p prepass-worker --test sandbox -- rust_ c_ go_ -- --nocapture
+```
+
+**Notes / gotchas**
+- **Go compile needs a bigger per-file cap** (64 MiB vs the 8 MiB default):
+  the compiler's intermediate package archives exceed 8 MiB. The cap is
+  per-spec (registry) and applies to the compile container only — submission
+  output caps are unchanged. Go cold-cache builds peak ~64 MB of staging
+  (work dir + cache) — inside the default 256 MB watchdog, but stdlib-heavy
+  programs use more (raise `SANDBOX_DISK_MAX_MB` if Go compiles ever fail
+  with a disk detail).
+- **`go.mod`'s `go` directive is coupled to the pinned image's toolchain
+  major** (1.25). Bumping the Go image to a different major.minor must bump
+  the directive in `languages.rs` in the same change (`GOTOOLCHAIN=local`
+  fails the compile otherwise — deliberate, no downloads).
+- **Go builds are stdlib-only by construction**: `GOPROXY=off` +
+  `--network none` — a third-party import fails fast with a compiler error
+  (pinned by `go_third_party_import_fails_fast_with_compile_error`).
+- **`rustc -O`** is the stable opt-level shorthand (verified on the pinned
+  image); no Cargo, no registry, no writable HOME needed.
+- The `gcc:14` tag drifted upstream during the phase (new index digest) —
+  the pin stayed put; C reuses it. Reminder that tag pins float, digest pins
+  don't.
+- **OrbStack file-sharing wedge (macOS dev machines)** — hit mid-phase:
+  OrbStack's file-sharing can wedge on bind mounts of host paths under
+  `/Users` (esp. `~/Documents`): sandbox containers then hang in `Created`
+  and cannot be inspected/killed/removed, and new mounts of those paths
+  stall. Mounts of `/tmp`, `$TMPDIR` and `/opt/homebrew` are unaffected — and
+  the test suites stage under `$TMPDIR`, so **all gates and Linux CI are
+  unaffected** (this was an environment issue, not a Phase 12 code issue:
+  the full judging suite was green before the degradation and ~15 Go builds
+  succeeded before it). Recovery is a full OrbStack restart:
+  `osascript -e 'quit app "OrbStack"'; pkill -f -i orbstack; open -a OrbStack`.
+  If it recurs, the user-level fixes are OrbStack's Documents-folder
+  permission (System Settings → Privacy & Security → Files and Folders) or a
+  Mac restart. Leftover `Created`-state containers from a wedged daemon
+  clear on the restart.

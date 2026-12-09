@@ -10,7 +10,10 @@
   const EXPECTED_EXT: Record<string, string> = {
     python: '.py',
     cpp: '.cpp',
-    java: '.java'
+    java: '.java',
+    rust: '.rs',
+    c: '.c',
+    go: '.go'
   };
 
   let stmt = $state<StatementDetail | null>(null);

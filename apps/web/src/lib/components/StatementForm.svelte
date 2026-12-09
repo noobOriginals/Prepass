@@ -232,6 +232,9 @@
         <option value="python">Python</option>
         <option value="cpp">C++</option>
         <option value="java">Java</option>
+        <option value="rust">Rust</option>
+        <option value="c">C</option>
+        <option value="go">Go</option>
       </select>
     </div>
     <div>
@@ -256,6 +259,9 @@
           <option value="python">Python</option>
           <option value="cpp">C++</option>
           <option value="java">Java</option>
+          <option value="rust">Rust</option>
+          <option value="c">C</option>
+          <option value="go">Go</option>
         </select>
       </div>
     </div>

@@ -6,6 +6,8 @@
 //!
 //! Coverage:
 //!   - Python/C++/Java pipelines each produce 100% on a trivial program
+//!   - Phase 12: Rust/C/Go pipelines (100% on a trivial program, Go also in
+//!     files mode) and compile failure → `compile_error` for each
 //!   - Wrong answer, time limit, memory limit, numeric tolerance,
 //!     unordered lines, file-based I/O, custom evaluator (full + partial)
 //!   - Example subtask excluded from scoring; weights; aggregate persistence
@@ -31,6 +33,8 @@ fn test_config(storage_dir: std::path::PathBuf) -> WorkerConfig {
         image_python: "python:3.12-alpine".into(),
         image_cpp: "gcc:14".into(),
         image_java: "eclipse-temurin:21-jdk-alpine".into(),
+        image_rust: "rust:1-alpine".into(),
+        image_go: "golang:1.25-alpine".into(),
         docker_bin: "docker".into(),
         staging_dir: std::env::temp_dir()
             .join(format!(
@@ -633,4 +637,247 @@ async fn java_trivial_program_scores_100() {
     assert_eq!(results[0].verdict, "correct");
 
     db.cleanup().await;
+}
+
+// ------------------------------------------------------------------
+// Phase 12 — Rust / C / Go pipelines
+// ------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_trivial_program_scores_100() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: Some("ignored".to_string()),
+        expected_output: Some("hello".to_string()),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "rust",
+        "stdin",
+        "fn main() { println!(\"hello\"); }\n",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!(outcome.scored);
+    assert!((outcome.aggregate_pct - 100.0).abs() < 0.5);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "correct");
+    assert!(results[0].memory_ok);
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c_trivial_program_scores_100() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: Some("ignored".to_string()),
+        expected_output: Some("hello".to_string()),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "c",
+        "stdin",
+        "#include <stdio.h>\nint main(void) { printf(\"hello\"); return 0; }\n",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!(outcome.scored);
+    assert!((outcome.aggregate_pct - 100.0).abs() < 0.5);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "correct");
+    assert!(results[0].memory_ok);
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_trivial_program_scores_100() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: Some("ignored".to_string()),
+        expected_output: Some("hello".to_string()),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "go",
+        "stdin",
+        "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Print(\"hello\") }\n",
+        &[spec],
+    )
+    .await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!(outcome.scored);
+    assert!((outcome.aggregate_pct - 100.0).abs() < 0.5);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "correct");
+    assert!(results[0].memory_ok);
+
+    db.cleanup().await;
+}
+
+/// Files mode for a Phase 12 language (Go): the program reads the staged
+/// `input/` tree and writes the `output/` tree — the same staging contract as
+/// the Python files-mode test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_files_mode_works() {
+    if !sandbox_available() {
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: None,
+        input_files: Some(vec![("in.txt".to_string(), b"hello\n".to_vec())]),
+        expected_output: None,
+        expected_files: Some(vec![("out.txt".to_string(), b"hello\n".to_vec())]),
+        io_mode: Some("files".to_string()),
+        comparison: "file_diff",
+        ..stdin_spec(1.0)
+    };
+    let source = "package main\n\nimport \"os\"\n\nfunc main() {\n\tdata, err := os.ReadFile(\"input/in.txt\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tif err := os.MkdirAll(\"output\", 0o777); err != nil {\n\t\tpanic(err)\n\t}\n\tif err := os.WriteFile(\"output/out.txt\", data, 0o644); err != nil {\n\t\tpanic(err)\n\t}\n}\n";
+    let seeded = seed_submission(&db.pool, &storage, "go", "files", source, &[spec]).await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!((outcome.aggregate_pct - 100.0).abs() < 0.5);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results[0].verdict, "correct");
+
+    db.cleanup().await;
+}
+
+/// Compile failure → every graded subtask gets `compile_error`, the run
+/// finalizes unscored, the submission ends `failed` (Phase 4 contract — now
+/// proven for each Phase 12 language).
+async fn assert_compile_error(language: &'static str, source: &'static str) {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let storage = storage_tmpdir();
+    let spec = SubtaskSpec {
+        input_text: Some("ignored".to_string()),
+        expected_output: Some("hello".to_string()),
+        ..stdin_spec(1.0)
+    };
+    let seeded = seed_submission(&db.pool, &storage, language, "stdin", source, &[spec]).await;
+
+    let outcome = process_submission(&db.pool, &test_config(storage), seeded.submission_id)
+        .await
+        .unwrap();
+    assert!(
+        !outcome.scored,
+        "{language}: a broken source must not score"
+    );
+    assert_eq!(outcome.aggregate_pct, 0.0);
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0].verdict, "compile_error",
+        "{language}: broken source must produce compile_error"
+    );
+    assert!(
+        results[0].diff_summary.is_some(),
+        "{language}: the failure detail must be carried"
+    );
+
+    let status: String = sqlx::query_scalar("SELECT status::text FROM submissions WHERE id = $1")
+        .bind(seeded.submission_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "failed");
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_broken_source_fails_with_compile_error() {
+    if !sandbox_available() {
+        return;
+    }
+    assert_compile_error(
+        "rust",
+        "fn main() { let x: u32 = \"not a number\"; println!(\"{x}\"); }\n",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c_broken_source_fails_with_compile_error() {
+    if !sandbox_available() {
+        return;
+    }
+    assert_compile_error("c", "int main(void) { this is @@@ not valid C }\n").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_broken_source_fails_with_compile_error() {
+    if !sandbox_available() {
+        return;
+    }
+    assert_compile_error(
+        "go",
+        "package main\n\nfunc main() { this is @@@ not valid Go }\n",
+    )
+    .await;
+}
+
+/// Phase 12 (reviewer-added): the documented Go failure mode — a stray
+/// third-party import must fail FAST with `compile_error` (`GOPROXY=off` +
+/// `--network none` make module fetching impossible; DEPLOY.md §5.1), never
+/// hang and never silently score.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_third_party_import_fails_fast_with_compile_error() {
+    if !sandbox_available() {
+        return;
+    }
+    assert_compile_error(
+        "go",
+        "package main\n\nimport _ \"github.com/example/does-not-exist\"\n\nfunc main() {}\n",
+    )
+    .await;
 }

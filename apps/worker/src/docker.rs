@@ -16,10 +16,14 @@
 //!   daemon default profile for the rest of the process lifetime. This
 //!   seccomp fallback is intentional (unlike the runtime probe, which fails
 //!   fast).
-//! - `--ulimit fsize=<8 MiB in bytes>` + `--ulimit core=0` bound per-file
+//! - `--ulimit fsize=<bytes>` + `--ulimit core=0` bound per-file
 //!   writes and disable core dumps at the container level, in addition to the
 //!   in-wrapper `ulimit -f` (shell units are 512-byte blocks — 16384 blocks =
 //!   8 MiB; the docker `--ulimit` value is raw bytes — see `FILESIZE_LIMIT_BYTES`).
+//!   The fsize cap defaults to 8 MiB for every container; a language's
+//!   COMPILE phase may raise it via its registry spec (Go's compiler writes
+//!   larger intermediate archives — Phase 12). Run containers always keep
+//!   the default.
 //! - Staging disk watchdog: while the container runs, the worker polls the
 //!   per-run staging dir (worker-side view) every `DISK_POLL_INTERVAL_MS`;
 //!   on exceed it kills the container and reports `disk_exceeded` so the
@@ -38,7 +42,7 @@
 //!   kernel OOM killer — inspect-driven, with an exit-137 fallback for
 //!   runtimes whose cgroup layout lacks peak files, e.g. gVisor).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -167,6 +171,14 @@ pub struct SandboxParams<'a> {
     /// Staging disk cap in BYTES for the watchdog (0 disables it). The
     /// runner sets it from `WorkerConfig::disk_max_mb`.
     pub disk_max_bytes: u64,
+    /// Per-file size cap in BYTES for this container (`--ulimit fsize`, raw
+    /// bytes — the docker value; the in-wrapper `ulimit -f` uses 512-byte
+    /// blocks). Defaults to [`FILESIZE_LIMIT_BYTES`] (8 MiB) for every run
+    /// container; the COMPILE phase of a language may raise it via its
+    /// registry spec (Go's compiler writes >8 MiB intermediate archives —
+    /// Phase 12). Run containers always keep the default: a submission's own
+    /// output stays capped at what the worker reads back.
+    pub fsize_limit_bytes: u64,
 }
 
 impl<'a> SandboxParams<'a> {
@@ -194,6 +206,7 @@ impl<'a> SandboxParams<'a> {
             seccomp_profile_host_path: None,
             watch_dir: None,
             disk_max_bytes: 0,
+            fsize_limit_bytes: FILESIZE_LIMIT_BYTES,
         }
     }
 }
@@ -411,8 +424,10 @@ fn build_run_args(params: &SandboxParams<'_>, use_seccomp: bool) -> Vec<String> 
         // Container-level file-size cap (bytes) + no core dumps — bounds
         // disk fill even if the in-wrapper ulimit is bypassed (units:
         // docker --ulimit values are raw bytes; see FILESIZE_LIMIT_BYTES).
+        // The cap is per-container: run containers keep the 8 MiB default,
+        // the Go compile phase raises it via its registry spec (Phase 12).
         "--ulimit".into(),
-        format!("fsize={FILESIZE_LIMIT_BYTES}"),
+        format!("fsize={}", params.fsize_limit_bytes),
         "--ulimit".into(),
         "core=0".into(),
         "--cap-drop".into(),
@@ -542,21 +557,10 @@ async fn inspect_state(
     Ok((oom, code, started_at, finished_at))
 }
 
-/// Stage a source file into the staging dir and read it (as UTF-8) for
-/// sanity-checking before the sandbox runs.
-pub fn stage_source(
-    staging_dir: &Path,
-    language: crate::models::Language,
-    source: &str,
-) -> std::io::Result<PathBuf> {
-    let path = staging_dir.join(format!("solution.{}", language.extension()));
-    std::fs::write(&path, source)?;
-    Ok(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// A fake docker CLI that records every invocation's args (one arg per
     /// line, `===CALL===` between invocations) and behaves like a daemon for
@@ -769,5 +773,61 @@ esac
     #[test]
     fn dir_size_missing_dir_is_zero() {
         assert_eq!(dir_size_bytes(Path::new("/nonexistent/prepass-test")), 0);
+    }
+
+    /// Phase 12 (reviewer-added): the container-level per-file cap renders
+    /// from `SandboxParams::fsize_limit_bytes` in RAW BYTES (the docker
+    /// `--ulimit` unit — NOT the shell's 512-byte blocks). Default = 8 MiB
+    /// for every run container; a language's compile spec may raise it (Go:
+    /// 64 MiB) without touching any other container.
+    #[test]
+    fn fsize_limit_renders_raw_bytes_per_container() {
+        assert_eq!(FILESIZE_LIMIT_BYTES, 8 * 1024 * 1024);
+        let staging = std::env::temp_dir();
+
+        // Default params (what every RUN container uses) → 8 MiB in bytes.
+        let default_params = SandboxParams::new("img", "c-default", "true", &staging, 512, 1000);
+        let args = build_run_args(&default_params, false);
+        assert_eq!(
+            ulimit_values(&args).get("fsize").map(String::as_str),
+            Some("8388608"),
+            "default container cap must be 8 MiB in raw bytes: {args:?}"
+        );
+        assert_eq!(
+            ulimit_values(&args).get("core").map(String::as_str),
+            Some("0"),
+            "core=0 must survive: {args:?}"
+        );
+
+        // The raised cap (Go compile spec) → 64 MiB in bytes, still raw.
+        let mut raised = SandboxParams::new("img", "c-raised", "true", &staging, 512, 1000);
+        raised.fsize_limit_bytes = crate::languages::GO_COMPILE_FSIZE_LIMIT_BYTES;
+        let args = build_run_args(&raised, false);
+        assert_eq!(
+            ulimit_values(&args).get("fsize").map(String::as_str),
+            Some("67108864"),
+            "raised cap must render as raw bytes (64 MiB): {args:?}"
+        );
+        assert_eq!(
+            ulimit_values(&args).get("core").map(String::as_str),
+            Some("0"),
+            "core=0 must survive the raised cap: {args:?}"
+        );
+    }
+
+    /// Collect `--ulimit name=value` pairs into a name → value map.
+    fn ulimit_values(args: &[String]) -> std::collections::HashMap<String, String> {
+        let mut map = std::collections::HashMap::new();
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--ulimit" {
+                if let Some(value) = iter.next() {
+                    if let Some((name, val)) = value.split_once('=') {
+                        map.insert(name.to_string(), val.to_string());
+                    }
+                }
+            }
+        }
+        map
     }
 }

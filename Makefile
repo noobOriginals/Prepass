@@ -6,9 +6,12 @@ DC := docker compose
 # Pinned sandbox images — match the worker's defaults (docs/DEPLOY.md §5).
 # The worker resolves SANDBOX_IMAGE_* from the env; the digest-pinned defaults
 # keep the image check consistent with a stock .env. Override on the command line.
+# C reuses SANDBOX_IMAGE_CPP (the pinned gcc image provides gcc + g++).
 SANDBOX_IMAGE_PYTHON ?= python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
 SANDBOX_IMAGE_CPP ?= gcc:14@sha256:23d8491750e365f14d8c923822163e5d2df7668df379d848ce4838adb621f65b
 SANDBOX_IMAGE_JAVA ?= eclipse-temurin:21-jdk-alpine@sha256:c07bb82e004a166b5d3d63b84ad70e2e822f228505e2e0c0b8dfdc2890d22f13
+SANDBOX_IMAGE_RUST ?= rust:1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
+SANDBOX_IMAGE_GO ?= golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -76,7 +79,7 @@ test: up ## Run the full test suite (cargo test --workspace)
 	cargo test --workspace
 
 test-judging: up ## Run judging-engine tests (needs Docker + sandbox images)
-	@for img in "$(SANDBOX_IMAGE_PYTHON)" "$(SANDBOX_IMAGE_CPP)" "$(SANDBOX_IMAGE_JAVA)"; do \
+	@for img in "$(SANDBOX_IMAGE_PYTHON)" "$(SANDBOX_IMAGE_CPP)" "$(SANDBOX_IMAGE_JAVA)" "$(SANDBOX_IMAGE_RUST)" "$(SANDBOX_IMAGE_GO)"; do \
 		if ! docker image inspect "$$img" >/dev/null 2>&1; then \
 			echo "pulling $$img…"; \
 			docker pull "$$img"; \

@@ -40,6 +40,8 @@ fn test_config(storage_dir: std::path::PathBuf, kill_grace_ms: u64) -> WorkerCon
         image_python: "python:3.12-alpine".into(),
         image_cpp: "gcc:14".into(),
         image_java: "eclipse-temurin:21-jdk-alpine".into(),
+        image_rust: "rust:1-alpine".into(),
+        image_go: "golang:1.25-alpine".into(),
         docker_bin: "docker".into(),
         staging_dir: std::env::temp_dir()
             .join(format!(

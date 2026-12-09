@@ -138,8 +138,12 @@ and executes each hidden subtask in a Docker sandbox (`--network none`,
 explicit seccomp profile, file-size/core ulimits, staging disk watchdog) with
 pinned base images. It persists `judge_runs`, per-subtask `subtask_results`
 and the cached aggregate in `scores`. Python is compiled in no step; C++ uses
-`g++ -O2 -std=c++20` and Java uses `javac` (javac requires the file name to
-match the public class, so sources are staged as `<ClassName>.java`).
+`g++ -O2 -std=c++20`, C uses `gcc -O2 -std=c11`, Rust uses `rustc -O`
+(single file, no Cargo), Java uses `javac` (javac requires the file name to
+match the public class, so sources are staged as `<ClassName>.java`) and Go
+uses `go build` against a staged minimal `go.mod` (stdlib-only, offline).
+The per-language pipelines live in the worker's language registry
+(`apps/worker/src/languages.rs`).
 
 Each run writes stdout/stderr and (in file mode) output files under a per-run
 staging directory, plus `.peakmem` from the cgroup peak-memory file (probe

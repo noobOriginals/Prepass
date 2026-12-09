@@ -176,6 +176,47 @@ async fn create_statement_returns_201_with_slug_and_hidden_subtasks_visible_to_a
     db.cleanup().await;
 }
 
+/// Phase 12: statement authoring accepts the new languages (Rust, C, Go) —
+/// the language enum (migrations/0006) + the API enum + serde validation
+/// all agree; the response echoes the stored language.
+#[tokio::test]
+async fn create_accepts_phase12_languages_rust_c_go() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    for language in ["rust", "c", "go"] {
+        let mut body = valid_statement_body();
+        body["language"] = json!(language);
+        body["title"] = json!(format!("Phase 12 {language} statement"));
+        let (status, resp) = create_statement(&db, &token, body).await;
+        assert_eq!(status, StatusCode::CREATED, "language {language}: {resp}");
+        assert_eq!(resp["language"], json!(language));
+    }
+
+    db.cleanup().await;
+}
+
+/// An unknown language stays rejected (422 — serde enum validation, same
+/// path as unknown fields).
+#[tokio::test]
+async fn create_rejects_unknown_language() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    let mut body = valid_statement_body();
+    body["language"] = json!("brainfuck");
+    let (status, resp) = create_statement(&db, &token, body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {resp}");
+
+    db.cleanup().await;
+}
+
 #[tokio::test]
 async fn create_statement_requires_auth() {
     let Some(db) = TestDb::new().await else {

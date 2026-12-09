@@ -373,6 +373,9 @@ pub fn ext_for(language: &str) -> &'static str {
     match language {
         "cpp" => "cpp",
         "java" => "java",
+        "rust" => "rs",
+        "c" => "c",
+        "go" => "go",
         _ => "py",
     }
 }

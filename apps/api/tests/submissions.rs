@@ -225,6 +225,37 @@ async fn publish_statement(db: &TestDb, token: &str) -> String {
     slug
 }
 
+/// Like `publish_statement`, but for a specific language (Phase 12 tests).
+async fn publish_statement_with_language(db: &TestDb, token: &str, language: &str) -> String {
+    let mut body = valid_statement_body();
+    body["language"] = json!(language);
+    body["title"] = json!(format!("{language} statement"));
+
+    let h = harness(db);
+    let (status, resp) = request(
+        h.router,
+        Method::POST,
+        "/api/statements",
+        Some(body),
+        Some(token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create failed: {resp}");
+    let slug = resp["slug"].as_str().unwrap().to_string();
+
+    let h = harness(db);
+    let (status, _) = request(
+        h.router,
+        Method::POST,
+        &format!("/api/author/statements/{slug}/publish"),
+        None,
+        Some(token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "publish failed");
+    slug
+}
+
 const FAKE_SOURCE: &str = "a, b = map(int, input().split())\nprint(a + b)\n";
 
 /// Submit a source file; returns (harness, status, body).
@@ -375,6 +406,96 @@ async fn submit_rejects_language_extension_mismatch() {
     let (status, body) = submit(&h, &slug, &token, "solution.cpp", b"int main() {}").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
     assert!(body["error"]["message"].as_str().unwrap().contains(".py"));
+    db.cleanup().await;
+}
+
+/// Phase 12: a statement in Rust/C/Go accepts the matching upload extension
+/// (`.rs`, `.c`, `.go`) — the upload map in `storage::extension_for` and the
+/// language enum agree. Needs a real Redis for the enqueue assertion (same
+/// gating as the python happy path).
+#[tokio::test]
+async fn submit_accepts_phase12_language_extensions() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let redis_url = std::env::var("REDIS_URL").unwrap_or_default();
+    if redis_url.is_empty() {
+        eprintln!("skipping: REDIS_URL is not set (no real judging queue)");
+        return;
+    }
+    let (token, _handle) = register_user(&db).await;
+
+    let cases: [(&str, &str, &[u8]); 3] = [
+        ("rust", "solution.rs", b"fn main() { println!(\"hi\"); }\n"),
+        ("c", "solution.c", b"int main(void) { return 0; }\n"),
+        ("go", "solution.go", b"package main\n\nfunc main() {}\n"),
+    ];
+    for (language, filename, source) in cases {
+        let slug = publish_statement_with_language(&db, &token, language).await;
+        let h = app(&db, &redis_url, 262_144);
+        let (status, body) = submit(&h, &slug, &token, filename, source).await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "language {language}: body {body}"
+        );
+        let id = body["id"].as_str().unwrap().to_string();
+
+        // The job landed on the queue; clean it up so the queue is left as
+        // we found it.
+        use redis::AsyncCommands;
+        let client = redis::Client::open(redis_url.clone()).unwrap();
+        let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+        let payload: String = serde_json::json!({ "submission_id": id }).to_string();
+        conn.lrem::<_, _, usize>("prepass:judge", 1, payload)
+            .await
+            .unwrap();
+
+        // The source was stored under the language's extension.
+        let source_path = std::path::Path::new(&h.storage_dir)
+            .join("submissions")
+            .join(&id)
+            .join(format!(
+                "source.{}",
+                match language {
+                    "rust" => "rs",
+                    "c" => "c",
+                    _ => "go",
+                }
+            ));
+        assert!(
+            source_path.exists(),
+            "source file missing: {}",
+            source_path.display()
+        );
+    }
+
+    db.cleanup().await;
+}
+
+/// Phase 12 mismatch: a C++ upload to a Rust statement (and vice versa) is
+/// rejected before any persistence/enqueue — no Redis needed.
+#[tokio::test]
+async fn submit_rejects_phase12_extension_mismatch() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _handle) = register_user(&db).await;
+
+    let rust_slug = publish_statement_with_language(&db, &token, "rust").await;
+    let h = harness(&db);
+    let (status, body) = submit(&h, &rust_slug, &token, "solution.cpp", b"int main() {}").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains(".rs"));
+
+    let go_slug = publish_statement_with_language(&db, &token, "go").await;
+    let h = harness(&db);
+    let (status, body) = submit(&h, &go_slug, &token, "solution.go.txt", b"package main").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains(".go"));
+
     db.cleanup().await;
 }
 

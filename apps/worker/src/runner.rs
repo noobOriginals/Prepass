@@ -19,10 +19,11 @@ use std::time::Instant;
 
 use base64::Engine;
 
-use crate::compile::{self, java_main_class};
+use crate::compile;
 use crate::config::WorkerConfig;
 use crate::db::{self, SubtaskResultRow};
 use crate::docker::{read_peak_memory_bytes, run_sandbox, SandboxOutcome, SandboxParams};
+use crate::languages;
 use crate::models::{
     ComparisonType, IoMode, Language, SubmissionStatus, SubtaskRecord, SubtaskVerdict,
 };
@@ -382,10 +383,14 @@ pub(crate) struct PreparedSolution {
     pub java_class: Option<String>,
 }
 
-/// Stage a solution's source into `staging` and compile it (Python skips the
-/// compile step). Returns the prepared artifacts and — on compile failure —
-/// the compiler stderr tail; a `None` second element means the source is
-/// ready to run.
+/// Stage a solution's source into `staging` and compile it (interpreted
+/// languages skip the compile step). Returns the prepared artifacts and — on
+/// compile failure — the compiler stderr tail; a `None` second element means
+/// the source is ready to run.
+///
+/// Everything language-specific (source naming, extra staged files like
+/// Go's `go.mod`, the compile command) comes from the language registry
+/// (`crate::languages`) — Phase 12.
 pub(crate) async fn prepare_and_compile(
     config: &WorkerConfig,
     staging: &StagingGuard,
@@ -393,30 +398,31 @@ pub(crate) async fn prepare_and_compile(
     source: &str,
     name_seed: uuid::Uuid,
 ) -> Result<(PreparedSolution, Option<String>), JudgeError> {
+    let spec = languages::spec_for(language);
+
     // Stage the source — under the public class name for Java (javac requires
-    // the file name to match), otherwise as solution.<ext>.
-    let java_main_name = if language == Language::Java {
-        Some(java_main_class(source, "solution"))
-    } else {
-        None
-    };
-    let source_name = if language == Language::Java {
-        let class_name = java_main_name
-            .clone()
-            .unwrap_or_else(|| "solution".to_string());
-        format!("{class_name}.java")
-    } else {
-        format!("solution.{}", language.extension())
-    };
+    // the file name to match), otherwise as solution.<ext> — plus any extra
+    // files the language needs beside it (Go's minimal go.mod).
+    let source_name = languages::stage_source_name(spec, source);
     std::fs::write(staging.root().join(&source_name), source)
         .map_err(|e| JudgeError::Resource(e.to_string()))?;
+    for (name, content) in spec.extra_staged_files {
+        std::fs::write(staging.root().join(name), content)
+            .map_err(|e| JudgeError::Resource(e.to_string()))?;
+    }
     create_writable_dir(&staging.root().join("compiled"))?;
 
+    let java_class = match spec.source_naming {
+        languages::SourceNaming::JavaPublicClass => {
+            Some(languages::java_main_class(source, "solution"))
+        }
+        languages::SourceNaming::FixedExtension => None,
+    };
     let prepared = PreparedSolution {
-        java_class: java_main_name.clone(),
+        java_class: java_class.clone(),
     };
 
-    if language == Language::Python {
+    if spec.compile.is_none() {
         return Ok((prepared, None));
     }
 
@@ -424,7 +430,7 @@ pub(crate) async fn prepare_and_compile(
     let compile_name = container_name(name_seed, "compile", -1);
     let compile = compile::compile_source(
         config,
-        language,
+        spec,
         &image,
         staging,
         &compile_name,
@@ -670,7 +676,8 @@ pub(crate) async fn execute_subtask(
     }
 
     // ---- run the sandbox ----
-    let launch = launch_command(language, java_class);
+    let spec = languages::spec_for(language);
+    let launch = languages::launch_command(spec, java_class);
     let wrapper = run_wrapper(io, &launch, pos);
     let run_name = container_name(ctx.name_seed, "run", pos);
     let hardening = build_hardening(config, staging)?;
@@ -1128,17 +1135,6 @@ async fn run_custom_evaluator(
     }
 }
 
-fn launch_command(language: Language, java_class: Option<&str>) -> String {
-    match language {
-        Language::Python => "python3 /work/solution.py".to_string(),
-        Language::Cpp => "/work/compiled/solution.bin".to_string(),
-        Language::Java => {
-            let class = java_class.unwrap_or("solution");
-            format!("java -cp /work/compiled {class}")
-        }
-    }
-}
-
 fn run_wrapper(io: IoMode, launch: &str, pos: i32) -> String {
     let sub = format!("/work/sub/{pos}");
     let peak_probe = peak_probe();
@@ -1263,6 +1259,25 @@ mod tests {
             assert!(
                 t0 < launch && launch < t1,
                 "timestamps must bracket the program"
+            );
+        }
+    }
+
+    /// Phase 12 (reviewer-added): the RUN wrapper keeps the 8 MiB per-file
+    /// cap (16384 × 512-byte blocks) for every language and I/O mode — only
+    /// the COMPILE phase may raise the cap (Go's registry spec), and that
+    /// happens via `SandboxParams::fsize_limit_bytes`, never via the wrapper.
+    #[test]
+    fn run_wrapper_keeps_the_8mib_fsize_cap_for_every_language() {
+        for io in [IoMode::Stdin, IoMode::Files] {
+            let wrapper = run_wrapper(io, "/work/compiled/solution.bin", 0);
+            assert!(
+                wrapper.contains("ulimit -f 16384"),
+                "run wrapper must keep the 8 MiB ulimit -f cap: {wrapper}"
+            );
+            assert!(
+                !wrapper.contains("ulimit -f 131072"),
+                "run wrapper must never carry the raised (compile-only) cap: {wrapper}"
             );
         }
     }

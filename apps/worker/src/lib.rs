@@ -9,6 +9,7 @@ pub mod compile;
 pub mod config;
 pub mod db;
 pub mod docker;
+pub mod languages;
 pub mod models;
 pub mod queue;
 pub mod runner;

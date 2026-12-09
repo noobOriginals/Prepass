@@ -21,6 +21,11 @@ pub struct WorkerConfig {
     pub image_python: String,
     pub image_cpp: String,
     pub image_java: String,
+    /// Phase 12: Rust pipeline image (`rust:1-alpine`). C deliberately has
+    /// no image of its own — it reuses `image_cpp` (the pinned gcc image).
+    pub image_rust: String,
+    /// Phase 12: Go pipeline image (`golang:*-alpine`).
+    pub image_go: String,
     /// Path to the docker CLI used to spawn sandbox containers.
     pub docker_bin: String,
     /// Worker-side staging root (container view). Staged files are written
@@ -137,6 +142,16 @@ impl WorkerConfig {
             "eclipse-temurin:21-jdk-alpine@sha256:c07bb82e004a166b5d3d63b84ad70e2e822f228505e2e0c0b8dfdc2890d22f13"
                 .to_string()
         });
+        // Phase 12: Rust + Go pins (index digests — multi-arch; C reuses the
+        // gcc pin above). Bump procedure: docs/DEPLOY.md §5.
+        let image_rust = env::var("SANDBOX_IMAGE_RUST").unwrap_or_else(|_| {
+            "rust:1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915"
+                .to_string()
+        });
+        let image_go = env::var("SANDBOX_IMAGE_GO").unwrap_or_else(|_| {
+            "golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59"
+                .to_string()
+        });
         let docker_bin = env::var("DOCKER_BIN").unwrap_or_else(|_| "docker".to_string());
         let evaluator_time_limit_ms = env::var("JUDGE_EVALUATOR_TIME_LIMIT_MS")
             .ok()
@@ -171,6 +186,8 @@ impl WorkerConfig {
             image_python,
             image_cpp,
             image_java,
+            image_rust,
+            image_go,
             docker_bin,
             evaluator_time_limit_ms,
             heartbeat_file,
@@ -182,12 +199,11 @@ impl WorkerConfig {
         }
     }
 
-    /// Pinned sandbox image for a language.
+    /// Pinned sandbox image for a language — resolved through the language
+    /// registry (`crate::languages`), the single place the image mapping
+    /// lives (C deliberately reuses the C++/gcc pin; Phase 12).
     pub fn image_for(&self, language: super::models::Language) -> &str {
-        match language {
-            super::models::Language::Python => &self.image_python,
-            super::models::Language::Cpp => &self.image_cpp,
-            super::models::Language::Java => &self.image_java,
-        }
+        let spec = super::languages::spec_for(language);
+        (spec.image)(self)
     }
 }

@@ -105,7 +105,9 @@ pub struct AuthResponse {
 
 // ---------------------------------------------------------------- statements
 
-/// Statements supported languages (docs/PLAN.md §1).
+/// Statements supported languages (docs/PLAN.md §1; Rust/C/Go added in
+/// Phase 12 — mirrors the Postgres `language` enum, migrations/0001 + 0006,
+/// and the worker's `Language`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "language", rename_all = "lowercase")]
@@ -113,6 +115,9 @@ pub enum Language {
     Python,
     Cpp,
     Java,
+    Rust,
+    C,
+    Go,
 }
 
 impl Language {
@@ -121,6 +126,9 @@ impl Language {
             Language::Python => "python",
             Language::Cpp => "cpp",
             Language::Java => "java",
+            Language::Rust => "rust",
+            Language::C => "c",
+            Language::Go => "go",
         }
     }
 }
