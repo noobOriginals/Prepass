@@ -49,7 +49,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 14 — Route migration & SPA polish | ✅ Done | `2b0d9a9` |
 | 15 — E2E harness & CI | ✅ Done | `44aa0d4` |
 | 16 — Operational readiness | ✅ Done | `6ebd70b` |
-| 17 — Statement integrity & edit policy | ✅ Done | _(this commit)_ |
+| 17 — Statement integrity & edit policy | ✅ Done | `38f4cec` |
 
 **Next up: Phase 18 — Moderation & statement lifecycle**
 
