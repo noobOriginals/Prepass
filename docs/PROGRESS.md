@@ -55,7 +55,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 20 — Statement validation, quality lint & reference solutions | ✅ Done | `729c685` |
 | 21 — File-mode authoring & display | ✅ Done | `7318807` |
 | 22 — Browse search, filter & account UX | ✅ Done | `eb961ba` |
-| 23 — Test generators, stress testing & special-judge polish | ✅ Done | _(this commit)_ |
+| 23 — Test generators, stress testing & special-judge polish | ✅ Done | `b6b6796` |
 
 **Next up: Phase 24 — Curation v2: editorial review & comments**
 
