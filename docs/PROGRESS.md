@@ -47,8 +47,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 12 — Languages: Rust, C, Go | ✅ Done | `8fe9873` |
 | 13 — Design system, dark mode & rich-text foundations | ✅ Done | `0f2b903` |
 | 14 — Route migration & SPA polish | ✅ Done | `2b0d9a9` |
+| 15 — E2E harness & CI | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 15 — E2E harness & CI**
+**Next up: Phase 16 — Operational readiness**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -1175,3 +1176,162 @@ python3 apps/web/contrast-check.py # all 36 pairs, both themes
   fires `onclose`. Pinned by the reviewer's 5 mount tests.
 - No new deps; `app.html`/CSP untouched; Rust untouched (`make test` green,
   `make lint` clean).
+
+### Phase 15 — E2E harness & CI — ✅ Done
+
+**Scope**: browser-level regression protection for the golden paths — an
+`apps/e2e` Playwright package driving the REAL production stack's UI (golden
+path + curation path + the Phase 13/14 deferred UI verifications), a `make e2e`
+full lifecycle mirroring the smoke discipline, and a CI job mirroring the smoke
+job. The harness earned its keep immediately: it surfaced two real product
+bugs, both fixed in-phase.
+
+**Done**
+- **apps/e2e Playwright package** — `@playwright/test` pinned to 1.65.2;
+  chromium-only project; `baseURL` from `E2E_BASE_URL` (default
+  `http://127.0.0.1:8080`); `workers: 1` + `fullyParallel: false` (shared
+  stack); generous timeouts (judging is real: 420 s/test, 240 s judging
+  polls); `trace: retain-on-failure` + `screenshot: only-on-failure`;
+  `retries: 0`; a `globalSetup` that fails fast with a clear message when the
+  stack is unreachable. Browsers install to a workspace-local
+  `apps/e2e/.playwright-browsers` (the config defaults
+  `PLAYWRIGHT_BROWSERS_PATH` there; an explicit env value wins) because
+  sandboxed dev machines can't write `~/.cache`/`~/Library/Caches`.
+  `test-results/`, `playwright-report/`, `node_modules/` and the browser dir
+  are gitignored (verified via `git check-ignore` + `git add --dry-run`).
+  Browser install is wired three ways: `make e2e-browser`, `scripts/e2e.sh`
+  (idempotent), and the CI `--with-deps` step.
+- **Golden-path spec** (`tests/golden-path.spec.ts`) — register → author
+  (Python, stdin/exact, example + 2 hidden subtasks via "+ Add subtask",
+  reference solution) → publish → submit a trivial correct `.py` (file upload)
+  → results page polls to `scored` → aggregate **100.0%** + every per-subtask
+  verdict **Correct** (hidden rows only; the example is excluded per Phase
+  4/5). Also asserts the browse listing (User-created tab + "Not
+  curator-verified" badge + meta line), statement-page markdown rendering
+  (`**…**` → `<strong>`) + example with expected output + disclaimer, and the
+  results-page category badge + disclaimer.
+- **Curation-path spec** (`tests/curation.spec.ts`) — author creates +
+  publishes + submits for curation (reference solution included) → worker
+  auto-check runs → seeded admin logs in (a second browser context) → promotes
+  the author to curator through the `/admin` role-select UI → the (now-curator)
+  author sees the role-gated **Review** nav link, opens the curation inbox +
+  request → the approve gate is verified (Approve disabled until
+  `reference_solution_passed`) → approve → the **Curated** badge flips across
+  the review page, the public statement page, the browse Curated tab (and gone
+  from User-created), and the author's edit panel.
+- **Phase 13/14 deferred verifications** (`tests/ui-verification.spec.ts`) —
+  custom 404 (unknown route → "Page not found" + home/browse CTAs); 375px
+  (landing/browse/statement/results: `scrollWidth <= innerWidth`, no
+  horizontal page scroll, + mobile-nav hamburger open → links visible → Escape
+  closes & refocuses the toggle → link-click closes); dark-mode persistence
+  across reload (`prepass-theme` localStorage + `data-theme` attribute +
+  rendered body background); admin reset-modal focus trap (focus moves in,
+  Tab/Shift+Tab trapped, Escape closes — confirmation opened + cancelled, no
+  reset ever executed); browse-tab roving tabindex (ArrowLeft/Right move AND
+  activate, Home/End jump).
+- **make e2e + scripts/e2e.sh** — full lifecycle mirroring smoke: render a
+  throwaway `deploy/.env` if missing (never overwrite), `pnpm install
+  --frozen-lockfile`, idempotent `playwright install chromium`, `make
+  deploy-up`, wait for `/health/ready`, seed the dedicated e2e admin, run
+  Playwright, teardown via an EXIT trap (`E2E_KEEP_STACK=1` keeps the stack for
+  debugging; the failure-artifact location is printed). `make e2e-browser`
+  pre-installs the browser. Runnable identically locally and from CI.
+- **CI e2e job** — mirrors smoke (`main` + `workflow_dispatch`): pnpm install,
+  `playwright install --with-deps chromium`, render throwaway `deploy/.env`,
+  `make e2e`, `down -v` under `if: always()`. Smoke-scale runtime (the stack
+  build dominates).
+- **Two product bugs found by the new harness, fixed in-phase** (details in
+  Notes): the authoring form was silently un-submittable with the default
+  Weight (an HTML step mismatch — release-blocking), and the custom 404 never
+  showed "Page not found" (SvelteKit 3.5 passes no `status` prop to
+  `+error.svelte`). Both fixed; a numeric-input sweep confirmed no other step
+  mismatches.
+- **Docs / build hygiene** — `docs/DEPLOY.md` §7.1 "Browser E2E suite" + a
+  README "End-to-end tests" section. `.dockerignore` added: builds were
+  shipping ~9.2 GB of `target/` + `node_modules` (and `.env` secrets) as the
+  Docker build context — now ~400 KB.
+
+**Tests** — `make e2e` **7/7 green** (~21–23 s suite): golden path, curation
+path, 404, 375px + mobile nav, dark mode, modal focus trap, tabs keyboard.
+Exit-verified across 3 local runs (incl. a dirty-stack re-run) and re-verified
+independently by the reviewer. Frontend vitest is now **70** (65 + the
+reviewer's 5 `+error.test.ts` tests pinning the 404/500 branches of the fixed
+`+error.svelte`, rendered via a `$app/state` stub plugin added to
+`apps/web/vitest.config.ts`). Gates: `web-check` ✓ (svelte-check 0/0),
+`web-test` 70/70 ✓, `lint` ✓, `audit` ✓ (cargo: pre-existing allowed chrono
+warning; pnpm: clean incl. the new `@playwright/test`).
+
+**Key files**: `apps/e2e/{package.json,playwright.config.ts,.gitignore}`,
+`apps/e2e/tests/{golden-path,curation,ui-verification}.spec.ts` + `helpers.ts`
++ `global-setup.ts`, `scripts/e2e.sh`, `Makefile` (`e2e`, `e2e-browser`),
+`.github/workflows/ci.yml` (`e2e` job), `.dockerignore`,
+`apps/web/src/lib/components/StatementForm.svelte` +
+`apps/web/src/routes/+error.svelte` (bug fixes),
+`apps/web/src/routes/+error.test.ts` + `apps/web/vitest.config.ts` (reviewer's
+404/500 unit tests), `docs/DEPLOY.md`, `README.md`.
+
+**Verify by**:
+```sh
+make e2e            # full lifecycle: env → deploy-up → seed → Playwright → teardown
+make e2e-browser    # (pre-install chromium; make e2e does it)
+make web-check && make web-test && make lint && make audit
+```
+
+**Notes / gotchas**
+- **Product bug #1 (fixed in-phase) — authoring form silently un-submittable
+  with the default Weight** (release-blocking). `StatementForm`'s Weight input
+  was `min="0.01" step="0.1"` with the form's own default `"1"`; HTML step
+  validation only accepts `min + k·step`, so `"1"` is a step mismatch and the
+  browser blocks the submit with **no error, no navigation, no request**
+  (`form.checkValidity()` false — verified in a real browser). **Pre-existing
+  since Phase 3** (the form's creation; `git log -S 'step="0.1"'` → 29dd3a6) —
+  latent until a browser E2E exercised the real form (the smoke/API tests
+  create statements via the API, where weight comes from the server's `DEFAULT
+  1.0`); **not a Phase 14 regression**. Fixed `step="0.1" → "0.01"` (makes the
+  default valid; matches the client rule 0 < weight ≤ 100 and the server's
+  `DOUBLE PRECISION DEFAULT 1.0 CHECK (weight > 0)`). A full numeric-input
+  sweep (all 6 `type="number"` inputs app-wide) found no other mismatches;
+  documented-but-unchanged: Weight `min="0.01"` is marginally stricter than the
+  client's `weight > 0` at the lower bound (pre-existing nuance, not a
+  step-validity issue).
+- **Product bug #2 (fixed in-phase) — custom 404 never showed "Page not
+  found".** SvelteKit 3.5's client runtime (`src/runtime/components/root.svelte`)
+  passes only `{data, form, params, error}` to route components — there is **no
+  `status` prop** — so `+error.svelte`'s `status === 404` branch was dead and
+  unknown routes rendered the generic "Something went wrong". Fixed to read
+  `$page.status`/`$page.error` from `$app/state` (the 404 status was always
+  there). Phase 14 verified this only structurally (index.html served + error
+  page renders), never the status-aware branch in a browser — Phase 15 is the
+  first real check and caught it. Pinned by the reviewer's 5 `+error.test.ts`
+  unit tests.
+- **Headless-shell rAF (harness, fixed)** — the bundled chromium headless-shell
+  build produces **no animation frames** in some environments (sandboxed
+  macOS/OrbStack: `requestAnimationFrame` never fires, even on `about:blank`),
+  and every Playwright click waits for the target to be "stable" across two rAF
+  ticks — so with the shell every click deadlocked to timeout. Pinned
+  `channel: 'chromium'` (new-headless) in `playwright.config.ts`; it fires rAF
+  in every environment tested.
+- **Dedicated e2e admin + self-approve** — the suite seeds
+  `e2e-admin@prepass.local` (throwaway password by default;
+  `E2E_ADMIN_EMAIL`/`E2E_ADMIN_PASSWORD` overridable) so it never touches a
+  "real" admin on a long-lived stack. The admin is used only to log in and
+  promote a run-created author; the author then **self-approves** (the API does
+  not exclude self-approval — matches the phase scope and exercises the
+  role-change → Review-link → inbox → approve chain).
+- **Isolation contract** — per-run unique identities (timestamp+random suffix →
+  email/handle/slug/title/subtask payloads); `workers: 1`; assertions scoped to
+  the run's unique title (lists are newest-first → page 1); no shared/global
+  mutations. ≤2 registrations/run (throttle 5/email/hour, unique emails); 1
+  statement + 1 submission per user.
+- **make e2e teardown** — default tears the stack down (`deploy-down`, data
+  persists in named volumes); `E2E_KEEP_STACK=1` keeps it. Failure artifacts:
+  `apps/e2e/test-results/` (traces/screenshots) + `apps/e2e/playwright-report/`
+  (`pnpm --dir apps/e2e report`).
+- **CI first-run watch item** — the `e2e` CI job had not yet run on a fresh
+  GitHub runner when this phase landed. Watch the first `e2e` job for: the
+  chromium `--with-deps` system-lib install, the production stack build, and
+  the suite against a cold stack (sandbox image pull on first submission).
+  Local runs are exit-verified; CI is the remaining unknown.
+- Local `migrations/0005+0006` were mode 600 on this machine (a local artifact
+  — git tracks 100644), which broke the prod image build (`migrate` runs as uid
+  1000); `chmod 644` applied locally, not a repo change.

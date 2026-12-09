@@ -1,0 +1,15 @@
+{
+  "name": "e2e",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Prepass browser E2E suite (Phase 15) — Playwright/chromium driving the production stack's real UI.",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "report": "playwright report"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}

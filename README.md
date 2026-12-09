@@ -149,6 +149,33 @@ make deploy-up
 make smoke                           # end-to-end: register → publish → upload → scored 100%
 ```
 
+## End-to-end tests
+
+Two layers verify a deployment, both against the **production stack**
+(`deploy/`, project `prepass-prod`):
+
+- `make smoke` — API-level golden path (`scripts/smoke.sh`): register →
+  publish → upload → judged → 100%. Needs a running stack (`make deploy-up`).
+- `make e2e` — the same golden paths **through the real browser UI**
+  (Playwright/chromium, `apps/e2e`): register → author → publish → submit →
+  scored 100%, the full curation path (auto-check → admin promotes a curator
+  → approve → Curated badge), plus the UI verifications (custom 404, 375px
+  mobile layout + nav, dark-mode persistence, modal focus trap, tab keyboard
+  navigation). One command runs the whole lifecycle — throwaway `deploy/.env`
+  if missing, `deploy-up`, health wait, admin seed, the suite, teardown — so
+  local and CI run it identically.
+
+```sh
+make e2e                             # full lifecycle; E2E_KEEP_STACK=1 keeps the stack up
+make e2e-browser                     # (pre-install the chromium browser; `make e2e` does it)
+```
+
+Every run creates its own users/statements (unique per-run identities), so
+re-runs are safe. Failure artifacts: `apps/e2e/test-results/` (traces +
+screenshots) and `apps/e2e/playwright-report/`. Details: **docs/DEPLOY.md
+§7/§7.1**. CI runs both on `main` + manual dispatch (the `smoke` and `e2e`
+jobs).
+
 ## Judging
 
 `prepass-worker` consumes judging jobs from the Redis list (`prepass:judge`)

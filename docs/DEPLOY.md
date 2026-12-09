@@ -305,6 +305,57 @@ It registers a fresh random user each run, so it is safe to re-run.
 CI (`.github/workflows/ci.yml`) runs the same test on the main branch
 (`smoke` job) after build.
 
+### 7.1 Browser E2E suite (Phase 15)
+
+The smoke test drives the API directly; the E2E suite (`apps/e2e`,
+Playwright/chromium) drives the **real UI** of the same production stack:
+
+- **Golden path** — register → author (Python, stdin/exact, example + hidden
+  subtasks + reference solution) → publish → submit a solution → results page
+  polls to `scored` → aggregate 100% with correct per-subtask verdicts; plus
+  the browse badge ("Not curator-verified"), statement-page markdown +
+  example, and the results-page category badge + disclaimer.
+- **Curation path** — author submits for curation → the worker's auto-check
+  runs the reference solution → the seeded admin promotes the author to
+  curator through `/admin` → the author approves in the curation inbox →
+  the statement flips to **Curated** (browse + statement header).
+- **UI verifications** — custom 404, 375px viewport (no horizontal scroll on
+  landing/browse/statement/results + mobile-nav open/close/Escape), dark-mode
+  persistence, the admin reset modal's focus trap, and browse-tab keyboard
+  navigation (roving tabindex).
+
+One command runs the whole lifecycle — throwaway `deploy/.env` (if missing),
+`deploy-up`, health wait, admin seed, the suite, teardown:
+
+```sh
+make e2e            # local + CI use the same entry point
+```
+
+Details:
+
+- **Seeded admin** — the suite seeds a *dedicated* e2e admin
+  (`e2e-admin@prepass.local`, throwaway password by default) so it never
+  touches a "real" admin account on a long-lived stack. Override with
+  `E2E_ADMIN_EMAIL` / `E2E_ADMIN_PASSWORD` (the specs read the same vars).
+- **Isolation** — every run registers its own users and creates
+  run-unique statements/slugs; nothing shared is mutated. Re-runs are safe
+  (the registration throttle is per-email, and every email is new).
+- **Judging is real** — the worker judges through the Docker sandbox with the
+  pinned images (pulled on demand on a cold host); polling budgets are
+  generous accordingly. The browser itself installs to
+  `apps/e2e/.playwright-browsers` (`make e2e-browser`, idempotent; the suite's
+  config defaults `PLAYWRIGHT_BROWSERS_PATH` there — sandboxed dev machines
+  can't write `~/.cache`).
+- **Debugging** — failures leave traces/screenshots in
+  `apps/e2e/test-results/` and an HTML report in `apps/e2e/playwright-report/`
+  (`pnpm --dir apps/e2e report`). `E2E_KEEP_STACK=1 make e2e` leaves the stack
+  running afterwards. Running `pnpm --dir apps/e2e test` directly works
+  against an already-running stack (`make deploy-up` first; `E2E_BASE_URL`
+  overrides the default `http://127.0.0.1:8080` — match `WEB_PORT`).
+- **CI** — the `e2e` job (main branch + manual dispatch, mirroring `smoke`)
+  installs chromium with `--with-deps`, renders the throwaway env, runs
+  `make e2e`, and resets the volumes (`down -v`).
+
 ## 8. Upgrade & rollback
 
 ```sh

@@ -1,0 +1,10 @@
+# Playwright artifacts — never commit browsers, traces, or reports.
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+node_modules/
+# Workspace-local browser install (PLAYWRIGHT_BROWSERS_PATH — the sandboxed
+# dev machines can't write ~/Library/Caches or ~/.cache; `make e2e-browser`
+# installs here and playwright.config.ts defaults to this path).
+.playwright-browsers/

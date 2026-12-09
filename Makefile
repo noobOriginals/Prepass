@@ -1,4 +1,4 @@
-.PHONY: help up down logs dev dev-web build test test-judging check lint web-check web-test fmt clippy hooks progress clean db-migrate db-seed deploy-up deploy-down deploy-migrate deploy-logs deploy-seed smoke audit
+.PHONY: help up down logs dev dev-web build test test-judging check lint web-check web-test fmt clippy hooks progress clean db-migrate db-seed deploy-up deploy-down deploy-migrate deploy-logs deploy-seed smoke e2e e2e-browser audit
 
 # --- configuration -----------------------------------------------------------
 
@@ -14,7 +14,7 @@ SANDBOX_IMAGE_RUST ?= rust:1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0d
 SANDBOX_IMAGE_GO ?= golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59
 
 help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 # --- services ----------------------------------------------------------------
 
@@ -116,6 +116,19 @@ hooks: ## Install git pre-commit/pre-push hooks (lint+frontend on commit; test+b
 
 smoke: ## End-to-end production smoke test (needs the production stack running; scripts/smoke.sh)
 	./scripts/smoke.sh
+
+# --- browser E2E (Phase 15) -----------------------------------------------------
+
+# Workspace-local chromium install: sandboxed dev machines can't write the
+# default ~/.cache / ~/Library/Caches browser locations, and apps/e2e's
+# playwright.config.ts defaults PLAYWRIGHT_BROWSERS_PATH to this directory.
+E2E_BROWSERS_DIR := $(CURDIR)/apps/e2e/.playwright-browsers
+
+e2e-browser: ## Install the chromium browser for `make e2e` (idempotent)
+	PLAYWRIGHT_BROWSERS_PATH="$(E2E_BROWSERS_DIR)" pnpm --dir apps/e2e exec playwright install chromium
+
+e2e: ## Browser E2E suite vs the production stack — full lifecycle: scripts/e2e.sh (env → deploy-up → seed → Playwright → teardown)
+	./scripts/e2e.sh
 
 # --- security audit (Phase 9) ---------------------------------------------------
 

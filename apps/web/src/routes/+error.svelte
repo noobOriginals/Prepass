@@ -1,20 +1,23 @@
 <script lang="ts">
-  // SvelteKit error page (Phase 14). Unknown routes hit the adapter-static
-  // SPA fallback (the API serves index.html for unmatched non-API paths —
-  // apps/api/src/lib.rs fallback_service), the client router cannot match
-  // them, and this page renders with status 404. Real render errors surface
-  // here with their status/message too (500 etc.).
+  // SvelteKit error page (Phase 14; status wiring fixed in Phase 15). Unknown
+  // routes hit the adapter-static SPA fallback (the API serves index.html for
+  // unmatched non-API paths — apps/api/src/lib.rs fallback_service), the client
+  // router cannot match them, and this page renders with status 404. Real render
+  // errors surface here with their status/message too (500 etc.).
+  import { page } from '$app/state';
   import { Button } from '#lib/components/ui';
 
-  // Kit passes the failed render's status + error; annotate explicitly —
-  // there is no generated +error prop type.
-  let { status, error }: { status: number; error: Error | null } = $props();
-
-  const notFound = $derived(status === 404);
+  // Read the status/error from the page store, NOT from props: SvelteKit 3.5's
+  // client runtime (src/runtime/components/root.svelte) passes only
+  // {data, form, params, error} to route components — there is no `status`
+  // prop — so a `status` prop is always undefined and the 404 branch below was
+  // dead (Phase 15 E2E finding). $page.status/$page.error carry the handled
+  // error's status + message (e.g. 404 "Not Found" for unknown routes).
+  const notFound = $derived(page.status === 404);
   const message = $derived(
     notFound
       ? "That page doesn't exist — it may have been moved, or the link is wrong."
-      : error?.message || 'An unexpected error occurred while rendering this page.'
+      : page.error?.message || 'An unexpected error occurred while rendering this page.'
   );
 </script>
 
@@ -23,7 +26,7 @@
 </svelte:head>
 
 <div class="error-page">
-  <p class="error-page__status" aria-hidden="true">{status || 'Error'}</p>
+  <p class="error-page__status" aria-hidden="true">{page.status || 'Error'}</p>
   <h1>{notFound ? 'Page not found' : 'Something went wrong'}</h1>
   <p class="muted">{message}</p>
   <div class="error-page__actions">

@@ -159,3 +159,39 @@ jobs:
       - name: Tear down + reset volumes
         if: always()
         run: docker compose -f deploy/docker-compose.yml down -v
+
+  e2e:
+    # Browser E2E (Phase 15) — the golden paths, curation and the UI
+    # verifications driven through the REAL production stack with
+    # Playwright/chromium. Mirrors the smoke job (main + manual dispatch;
+    # the stack build dominates the runtime, same scale). `make e2e` runs
+    # the full lifecycle itself (scripts/e2e.sh: deploy-up → wait → seed →
+    # Playwright → teardown); this job pre-installs the browser with system
+    # deps and pre-renders the throwaway env, then resets the volumes.
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      # Same workspace-local browser dir the Makefile target and
+      # scripts/e2e.sh use (apps/e2e/playwright.config.ts defaults to it).
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/apps/e2e/.playwright-browsers
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.26.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Install Playwright chromium (+ system deps)
+        run: pnpm --dir apps/e2e exec playwright install --with-deps chromium
+      - name: Render throwaway production env
+        run: |
+          printf 'POSTGRES_PASSWORD=ci-e2e-password-123\nJWT_SECRET=ci-e2e-jwt-secret-0123456789abcdef0123456789abcdef0123456789abcdef\n' > deploy/.env
+      - name: Run the E2E suite (deploy-up → seed → Playwright → teardown)
+        run: make e2e
+      - name: Tear down + reset volumes
+        if: always()
+        run: docker compose -f deploy/docker-compose.yml down -v

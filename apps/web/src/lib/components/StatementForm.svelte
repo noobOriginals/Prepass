@@ -291,7 +291,7 @@
       </div>
 
       <div class="row three subtask-fields">
-        <Input bind:value={sub.weight} label="Weight" type="number" min="0.01" max="100" step="0.1" />
+        <Input bind:value={sub.weight} label="Weight" type="number" min="0.01" max="100" step="0.01" />
         <Input bind:value={sub.time_target_ms} label="Time target (ms)" type="number" min="1" />
         <Input bind:value={sub.time_limit_ms} label="Time limit (ms)" type="number" min="1" />
       </div>

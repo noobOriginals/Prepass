@@ -153,7 +153,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: migrate all existing routes (~15) to the component system; mobile nav collapse; responsive tables/forms verified at 375px; a11y pass (labels, focus order, contrast); landing refresh (hero, how-it-works browse→upload→scored, feature grid, CTAs); about page aligned; `+error.svelte` (404/500 with home CTA) rendered for unknown routes via the SPA fallback.
   - Acceptance: all routes migrated; 375px usable; custom 404; gates green.
 
-- [ ] **Phase 15 — E2E harness & CI**
+- [x] **Phase 15 — E2E harness & CI**
   - Goal: browser-level regression protection for golden paths.
   - Deliverables: `apps/e2e` Playwright package — golden path (register → author via UI → publish → submit → results 100%) + curation path (author submits → admin promotes curator → approve → Curated badge); admin seeded via `make deploy-seed`; `make e2e`; CI job mirroring the smoke job (production stack, main branch + manual dispatch). Every later user-visible phase extends these specs.
   - Acceptance: `make e2e` green locally and in CI.
