@@ -60,8 +60,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 25 — Profiles, contribution history & reputation | ✅ Done | `9b8a55d` |
 | 26 — Favourites & collections | ✅ Done | `7559f64` |
 | 27 — Discussions & community moderation | ✅ Done | `a0e008d` |
+| 28 — Tags & difficulty ratings | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 28 — Tags & difficulty ratings**
+**Next up: Phase 29 — Leaderboards**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -3208,3 +3209,162 @@ make smoke                      # reviewer re-ran: register → publish → uplo
   (the scope 404s/403s are pinned in phase27.rs + phase27_review.rs); the
   sanitized-renderer line (no `{@html}` outside `Markdown.svelte`) is
   grep-pinned.
+
+### Phase 28 — Tags & difficulty ratings — ✅ Done
+
+**Scope**: problem metadata (roadmap 5) — the tag vocabulary (authors
+assign/create; curators adjust on approval), difficulty ratings (1–5,
+author-set), browse filters + tag pages (`/tags/{slug}`) + statement badges.
+
+**Done**
+- **Migration 0015 (additive)** — `tags` (name UNIQUE + 1..=50 CHECK — the
+  documented cap, auto-generated slug UNIQUE — the `/tags/{slug}` route key,
+  `lower(name)` unique index = the case-insensitive-dedup invariant,
+  created_at; NO updated_at — tags are immutable this phase: no update or
+  delete endpoint), `statement_tags` (both FKs CASCADE, UNIQUE pair,
+  indexes on both FKs), `statements.difficulty` (smallint nullable, CHECK
+  1..=5, no backfill). Documented stances: a deleted statement cascades its
+  LINKS (the tags survive — shared vocabulary); tags are NEVER DELETED in
+  this phase (no delete endpoint; an unused tag just sits). Staged-on-data
+  proof + contract pins (`schema.rs`, 20 tests).
+- **Tagging API** — the create/update statement endpoints accept
+  `tags: string[]` (names): trimmed, case-insensitively deduped (first
+  casing canonical), capped ≤10 distinct / ≤50 chars (400s); missing tags
+  CREATED (assign-or-create — `lower(name)` match, slug collision suffixes,
+  ON CONFLICT + re-resolve races never 500). The PUT is a FULL REPLACEMENT
+  (omitted/empty clears — the generator_source stance). `GET /api/tags`
+  (name/slug/statement_count — the count follows the BROWSE VISIBILITY rule)
+  + `GET /api/tags/{slug}` (404 unknown). Every statement DTO carries
+  `tags` (name + slug — the shared SUMMARY_COLUMNS rule:
+  browse/favourites/collection-items/author-list never drift). **Curator
+  override**: the approve path accepts optional `tags` — Some REPLACES the
+  author's set atomically with the approval (empty clears), None keeps;
+  reject ignores it.
+- **Difficulty** — author-set 1..=5 nullable (400 outside); rides the public
+  DTOs; the update replaces (null clears).
+- **Browse filters** — `?tag=` (SLUG only — the route key; unknown slug →
+  the documented EMPTY page, the Phase 26 favourites-anonymous precedent),
+  `?difficulty=` (1..=5; invalid 400 — the language/sort strictness),
+  `?sort=` gains `difficulty` (ascending, NULLS LAST). **Both filters + the
+  sort option ride `createBrowseUrlSync`** (the Phase 22 inheritance rule —
+  browse-state.ts parse/build + the guard; the guard-inheritance unit test
+  pins it). UI: tag PICKER fed by /api/tags + difficulty select + the sort
+  option; shareable URL state like every filter.
+- **Tag pages** — `/tags/{slug}`: the reused browse stretched-link card, the
+  tag's name + statement count, EmptyState for none, the repo's client-side
+  not-found card for an unknown slug. NO pagination (the API's 100-per-page
+  max + a truncation note — documented). The `/tags` index is SKIPPED (the
+  spec doesn't require it; the pages are linked from the statement badges +
+  the browse tag filter).
+- **Statement badges** — the statement page: difficulty badge + the FULL tag
+  set (linked to /tags/{slug}); the browse cards: difficulty + up to 3 tags
+  + "+N more" (the documented split; the tag links sit above the
+  stretched-link overlay).
+- **Authoring UI** — `TagInput` (new shared component: chips + suggestions
+  fed by /api/tags + free-text CREATE; keyboard nav; cap/name bounds
+  mirrored client-side; case-insensitive dedup mirror). StatementForm:
+  TagInput + difficulty Select (Unset/1–5), prefilled on edit. The curation
+  review page: reviewer-gated tag editor seeded from the author's tags —
+  the approve decision carries the set as the authoritative override (the
+  Phase 24 checklist pattern); the decision body is now the typed
+  `CurationDecisionRequest`.
+- **Review fixes (round 2 — the Unicode case-variant 500)** — review found
+  (and pinned RED-first, `phase28_review.rs` ×2, kept in-tree as the
+  regression guard): `normalize_tag_names` dedups with ASCII-only folding,
+  but the DB's `lower(name)` folds NON-ASCII case under en_US.utf8
+  (`lower('Ä') = lower('ä')`) — a request carrying ["Ä", "ä"] resolved both
+  names to the SAME tag id and the plain link INSERT hit UNIQUE
+  (statement_id, tag_id) → **500**. Fixed with **id-level dedup in
+  `resolve_tag_ids`** (first occurrence wins — the collapse semantics: one
+  tag, first casing canonical) as the primary fix + **`ON CONFLICT
+  (statement_id, tag_id) DO NOTHING`** on the link insert as the
+  belt-and-braces backstop; the shared helpers cover all three callers
+  (create/update/approve). The same pass added the **stable `lower(name)`-
+  sorted resolution** — deterministic lock ordering, closing the concurrent
+  speculative-insert deadlock edge the reviewer flagged (Postgres would
+  otherwise detect + abort one transaction; no corruption either way). The
+  pins assert the documented collapse on BOTH the create and PUT paths +
+  the cross-casing reuse of an existing tag (unregressed).
+- **Tests** — API `phase28.rs` **18** + `phase28_review.rs` **2** (the
+  reviewer's pins) + schema 0015 + Vitest **177** (+3 browse-state incl. the
+  guard-inheritance pin, +8 TagInput) + E2E **17/17** (NEW `tags.spec.ts`:
+  author w/ chips + difficulty → badges → tag page → not-found → browse
+  filters + sort, URL-shareable). **Workspace suite 508, 0 failed** — 506
+  (the round-1 tree) + the 2 review pins (recorded at 508 per the reviewer:
+  the pins are part of the phase's suite).
+
+**Key files**: `migrations/0015_tags_difficulty.sql`,
+`apps/api/src/handlers/tags.rs`,
+`apps/api/src/{models,validation,lib}.rs`,
+`apps/api/src/handlers/{statements,curation}.rs`,
+`apps/api/tests/{phase28,phase28_review,schema}.rs`,
+`apps/web/src/lib/components/TagInput.svelte` (+test/fixture),
+`apps/web/src/lib/{types,browse-state,browse-state.test}.ts`,
+`apps/web/src/lib/components/StatementForm.svelte`,
+`apps/web/src/routes/{statements,statements/[slug],tags/[slug],curation/[id]}/+page.svelte`,
+`apps/e2e/tests/{tags.spec.ts,helpers.ts}`
+
+**Verify by**:
+```sh
+make lint && make test          # 508 cargo tests (phase28 18, phase28_review 2, schema 20)
+make web-check && make web-test # svelte-check 0/0 + build; 177 vitest
+make e2e                        # 17/17 incl. the tags spec (green on the round-1 tree;
+                                #   the round-2 diff is API-level, pinned, behavior-neutral)
+make smoke                      # register → publish → upload → 100% (round-1 tree)
+# manual: /statements/new — assign a NEW tag (chips) + difficulty →
+#   publish → the statement page badges → click a tag badge → /tags/{slug}
+#   (name + count + the card) → /statements — the tag + difficulty filters
+#   + the difficulty sort (shareable URLs) → the curation review page's
+#   tag editor (curator) → approve with the adjusted set
+```
+
+**Notes / gotchas**
+- **The tag filter takes SLUGS only** (the `/tags/{slug}` route key) — names
+  are not accepted (deterministic identifier; every UI control writes
+  slugs). An unknown slug answers the EMPTY page (the favourites-anonymous
+  precedent), never a 400.
+- **Case-insensitive dedup is DB-enforced** — `lower(name)` unique index;
+  the API matches on `lower(name)` and stores the canonical (first) name.
+  "Algorithms"/"algorithms" can never coexist, even under a race.
+- **GENERAL LESSON (the round-2 fix) — ASCII-fold vs the DB's `lower()`**:
+  `normalize_tag_names` folds ASCII only (`eq_ignore_ascii_case`), but the
+  DB's collation folds NON-ASCII case too — a name-based dedup at the API
+  layer must NEVER assume its folding matches the DB's. The robust layer is
+  the RESOLVED-IDS dedup in `resolve_tag_ids` (what the DB actually matches
+  on), with the UNIQUE constraint as the invariant backstop — the Phase 26
+  favourites stance. Any future name-keyed dedup (handles, slugs, …) should
+  dedup at the resolved-key layer, not the input layer.
+- **Exotic folding note (no action)** — the lock-ordering sort key is Rust's
+  `to_lowercase()`, while the DB match is Postgres's `lower()`; for exotic
+  characters (e.g. `İ`/`i`) the two foldings may not agree exactly. Deadlock
+  safety holds for ANY deterministic order, and the canonical casing is
+  decided by the DB's `lower(name)` match — so the mismatch is benign;
+  recorded for future reference only.
+- **The PUT is a full replacement for tags/difficulty** (the
+  generator_source stance): an omitted/empty `tags` list or null
+  `difficulty` CLEARS them. The authoring form always sends both fields.
+- **The curator override is Some-replaces / None-keeps** — `Some([])` clears
+  explicitly; the reject path ignores the field. The override is atomic
+  with the approval (a 409'd approval changes nothing).
+- **Tags/difficulty are OUTSIDE the Phase 19 revision snapshot** — the diff
+  tracks the statement text/subtasks/reference solutions (the snapshot's
+  fixed shape); tag edits are not revision-diffed.
+- **`statement_count` follows the browse visibility rule** (published +
+  open) — the count always matches what the tag page + the `?tag=` filter
+  list (drafts/closed never surface).
+- **Tags are immutable / never deleted this phase** — no update or delete
+  endpoint (DELETE on `/api/tags/{slug}` answers 405; the tag survives);
+  the tag pages render a zero count for an unused tag. A future rename/gc
+  feature is a deliberate additive change.
+- **The tag page has no pagination** — one fetch at the API's 100-per-page
+  max + a truncation note (a >100-statement tag is far beyond scale; the
+  browse page owns pagination for the general case). Documented stance.
+- **The browse ListQuery structs stay LENIENT** (the Phase 22/26 convention);
+  the REQUEST DTOs stay strict (`deny_unknown_fields` — the Phase 27
+  handoff). Deliberate split, documented.
+- **New source files chmod 644** (the Phase 17/20 umask gotcha) — applied.
+- **chrono advisory (RUSTSEC-2026-0543)**: unchanged — no dependency changes
+  this phase; `make audit` not re-run (the lockfiles are untouched).
+- **Phase 33 handoff** — the seed-content binary should give the seeded
+  statements tags/difficulty (the spec's "tags/difficulty" seed item); the
+  tag vocabulary + endpoints are ready for it.

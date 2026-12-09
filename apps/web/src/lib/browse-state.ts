@@ -2,10 +2,12 @@
 // browse page's shareable filter state.
 //
 // The URL query string is the SINGLE source of truth for the browse
-// filters (tab/q/language/sort/page); the page's controls write to it and
-// a fetch effect reads from it, so back/forward navigation and shared
-// links restore the exact view. This module owns the mapping so the
-// behavior is unit-testable without a browser (browse-state.test.ts).
+// filters (tab/q/language/sort/page — Phase 26 added `favourited`,
+// Phase 28 added `tag` + `difficulty` + the difficulty sort); the page's
+// controls write to it and a fetch effect reads from it, so back/forward
+// navigation and shared links restore the exact view. This module owns the
+// mapping so the behavior is unit-testable without a browser
+// (browse-state.test.ts).
 //
 // Conventions:
 //   * Defaults are OMITTED from the serialized form — a default view keeps
@@ -25,9 +27,22 @@ export const DEFAULT_TAB: BrowseTab = 'curated';
  * (handlers/statements.rs `parse_language_filter`) and the `Language` type. */
 export const BROWSE_LANGUAGES = ['python', 'cpp', 'java', 'rust', 'c', 'go'] as const;
 
-export const BROWSE_SORTS = ['newest', 'oldest', 'title'] as const;
+// Phase 28: the difficulty sort joined the whitelist (the spec's "browse
+// filter/sort" — ascending, unset last; the API's order is the authority).
+export const BROWSE_SORTS = ['newest', 'oldest', 'title', 'difficulty'] as const;
 export type BrowseSort = (typeof BROWSE_SORTS)[number];
 export const DEFAULT_SORT: BrowseSort = 'newest';
+
+/** The difficulty filter whitelist — the API's 1..=5 scale (the spec's).
+ *  Mirrors the API's `?difficulty=` validation (handlers/statements.rs
+ *  `parse_difficulty_filter`); anything else converges to '' (all). */
+export const BROWSE_DIFFICULTIES = ['1', '2', '3', '4', '5'] as const;
+
+/** A tag slug's shape — the API's auto-generated slugs are lowercase
+ *  alphanumeric with single hyphens (validation.rs `generate_slug`). A
+ *  crafted URL carrying anything else converges to '' (all tags) — the
+ *  same forgiving convergence as the language/sort whitelists. */
+const TAG_SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 export interface BrowseFilters {
   /** The tab/category — always one of BROWSE_TABS. */
@@ -46,6 +61,15 @@ export interface BrowseFilters {
    *  answers an EMPTY page for anonymous callers (documented decision — the
    *  page shows a sign-in hint instead of an error). */
   favourited: boolean;
+  /** Phase 28: the tag filter — a tag SLUG (the `/tags/{slug}` route key;
+   *  the API's documented decision: slugs only, names are not accepted).
+   *  '' means "all tags"; a well-formed but UNKNOWN slug stays (the API
+   *  answers an EMPTY page — the favourites-anonymous precedent), a
+   *  malformed one converges to ''. */
+  tag: string;
+  /** Phase 28: the difficulty filter — '' means "all"; always one of
+   *  BROWSE_DIFFICULTIES otherwise. */
+  difficulty: string;
 }
 
 /** The builder accepts the plain-string shape of the filters (the page's
@@ -58,6 +82,8 @@ export interface BrowseFiltersInput {
   sort: string;
   page: number;
   favourited: boolean;
+  tag: string;
+  difficulty: string;
 }
 
 /** True when no filter differs from the default view (drives the
@@ -70,7 +96,9 @@ export function isDefaultView(f: BrowseFiltersInput): boolean {
     f.language === '' &&
     f.sort === DEFAULT_SORT &&
     f.page === 1 &&
-    !f.favourited
+    !f.favourited &&
+    f.tag === '' &&
+    f.difficulty === ''
   );
 }
 
@@ -111,7 +139,22 @@ export function parseBrowseSearch(search: string): BrowseFilters {
   // false, like every other crafted value.
   const favourited = params.get('favourited') === 'true';
 
-  return { tab, q, language, sort, page, favourited };
+  // Phase 28: the tag filter — a slug-shaped value passes through (an
+  // unknown-but-well-formed slug is a legitimate EMPTY result, the API's
+  // documented decision); a malformed one converges to '' (all), like
+  // every other crafted value.
+  const rawTag = params.get('tag') ?? '';
+  const tag = TAG_SLUG_RE.test(rawTag) ? rawTag : '';
+
+  // Phase 28: the difficulty filter — the API's 1..=5 whitelist; anything
+  // else converges to '' (all).
+  const rawDifficulty = params.get('difficulty');
+  const difficulty =
+    rawDifficulty !== null && (BROWSE_DIFFICULTIES as readonly string[]).includes(rawDifficulty)
+      ? rawDifficulty
+      : '';
+
+  return { tab, q, language, sort, page, favourited, tag, difficulty };
 }
 
 /** Serialize filters to a `location.search` string WITHOUT the leading '?'.
@@ -125,6 +168,10 @@ export function buildBrowseSearch(f: BrowseFiltersInput): string {
   if (f.language !== '') params.set('language', f.language);
   if (f.sort !== DEFAULT_SORT) params.set('sort', f.sort);
   if (f.favourited) params.set('favourited', 'true');
+  // Phase 28: the tag + difficulty filters ride the same serialization
+  // (defaults omitted — the default view stays `/statements`).
+  if (f.tag !== '') params.set('tag', f.tag);
+  if (f.difficulty !== '') params.set('difficulty', f.difficulty);
   if (f.page !== 1) params.set('page', String(f.page));
   return params.toString();
 }
@@ -144,6 +191,10 @@ export function buildBrowseApiQuery(f: BrowseFiltersInput, perPage: number): str
   // Phase 26: the favourites filter rides the API query too (only the
   // `true` value — the API's whitelist is true|false; false = no filter).
   if (f.favourited) params.set('favourited', 'true');
+  // Phase 28: the tag (slug) + difficulty filters ride the API query too
+  // (omitted at their defaults — the API's absent = no filter).
+  if (f.tag !== '') params.set('tag', f.tag);
+  if (f.difficulty !== '') params.set('difficulty', f.difficulty);
   return params.toString();
 }
 

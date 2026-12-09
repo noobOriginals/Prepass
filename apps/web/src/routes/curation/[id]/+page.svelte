@@ -10,17 +10,24 @@
   import CommentThread from '#lib/components/CommentThread.svelte';
   import QualityPanel from '#lib/components/QualityPanel.svelte';
   import EditorialChecklist from '#lib/components/EditorialChecklist.svelte';
+  import TagInput, { type TagDraft } from '#lib/components/TagInput.svelte';
   import { Alert, Badge, Button, Card, Textarea } from '#lib/components/ui';
   import { CHECKLIST_ITEMS } from '#lib/types';
   import type {
     AuthUser,
     AuthorStatement,
+    CurationDecisionRequest,
     CurationRequest,
     CurationRequestDetail,
     CurationDecision,
     EditorialChecklist as EditorialChecklistValue,
-    RevisionDetail
+    RevisionDetail,
+    Tag
   } from '#lib/types';
+
+  // Phase 28: the per-statement tag cap — mirrors the API's
+  // MAX_TAGS_PER_STATEMENT (handlers/tags.rs; the server 400s above it).
+  const MAX_TAGS_PER_STATEMENT = 10;
 
   let id = $derived(page.params.id as string);
 
@@ -47,6 +54,16 @@
   // the authoritative snapshot (the spec's "saved with the decision AND
   // live-savable").
   let checklist = $state<EditorialChecklistValue | null>(null);
+
+  // Phase 28: the curator's tag override (the spec's "curators may adjust
+  // tags on approval"). Initialized from the author's tags (an untouched
+  // set is a no-op replacement); the APPROVE decision carries the current
+  // set as the authoritative override (the Phase 24 checklist pattern —
+  // the decision never loses the curator's work). Reviewer-only: the
+  // control renders for curators/admins on pending requests; the API
+  // enforces the same gate (the owner sees the payload read-only).
+  let curatorTags = $state<TagDraft[]>([]);
+  let tagVocabulary = $state<Tag[]>([]);
   const failedChecklistCount = $derived.by(() => {
     const c = checklist;
     return c ? CHECKLIST_ITEMS.filter((item) => c[item.key].passed === false).length : 0;
@@ -74,6 +91,12 @@
       // Sync the checklist state BEFORE the detail lands — the
       // EditorialChecklist initializes from it at mount.
       checklist = loaded.request.checklist;
+      // Phase 28: seed the curator's tag override from the author's tags
+      // (the same live-sync-before-land pattern as the checklist).
+      curatorTags = (loaded.statement.tags ?? []).map((t) => ({
+        name: t.name,
+        slug: t.slug
+      }));
       detail = loaded;
       error = null;
       if (request?.decision === 'pending') {
@@ -99,6 +122,14 @@
     }
     try {
       user = await me();
+      // Phase 28: the tag override's suggestion vocabulary — reviewers
+      // only (the control is reviewer-gated; the owner never edits tags
+      // here). Silent failure: the control still accepts free text.
+      if (user?.role === 'curator' || user?.role === 'admin') {
+        void api<Tag[]>('/tags')
+          .then((list) => (tagVocabulary = list))
+          .catch(() => {});
+      }
       await load();
     } catch {
       // A 401 already started the /login redirect in the api client — do
@@ -124,20 +155,27 @@
     busy = true;
     error = null;
     const currentChecklist = checklist;
+    // Phase 28: the decision payload is typed (the repo's typed-contract
+    // convention). The APPROVE carries the curator's tag set as the
+    // authoritative override (initialized from the author's tags — an
+    // untouched set is a no-op replacement; the API's Some-replaces /
+    // None-keeps rule). The REJECT omits it (a rejection is feedback,
+    // never a public act — the API ignores the field there anyway).
+    const body: CurationDecisionRequest = {
+      note: trimmed || null,
+      checklist:
+        currentChecklist &&
+        CHECKLIST_ITEMS.some((item) => currentChecklist[item.key].passed !== null)
+          ? currentChecklist
+          : null
+    };
+    if (kind === 'approve') {
+      body.tags = curatorTags.map((t) => t.name);
+    }
     try {
       detail = await api<CurationRequestDetail>(`/curation/requests/${id}/${kind}`, {
         method: 'POST',
-        // The checklist rides the decision as the authoritative snapshot
-        // (the live-save PUT may have failed; the decision never loses the
-        // curator's work). null when untouched.
-        body: {
-          note: trimmed || null,
-          checklist:
-            currentChecklist &&
-            CHECKLIST_ITEMS.some((item) => currentChecklist[item.key].passed !== null)
-              ? currentChecklist
-              : null
-        }
+        body
       });
     } catch (e) {
       formError = e instanceof Error ? e.message : 'Failed to record the decision';
@@ -481,6 +519,23 @@
     <Card>
       <h2>Decision</h2>
       {#if request?.decision === 'pending'}
+        <!-- Phase 28: the curator's tag override (the spec's "curators may
+             adjust tags on approval"). Reviewer-only — the owner sees the
+             payload read-only (the API enforces the same gate). The
+             control is seeded from the author's tags; the adjusted set
+             replaces them on approve (the decision carries it as the
+             authoritative snapshot — the Phase 24 checklist pattern). -->
+        {#if isReviewer}
+          <div class="tag-override">
+            <TagInput
+              bind:selected={curatorTags}
+              available={tagVocabulary}
+              max={MAX_TAGS_PER_STATEMENT}
+              label="Tags (adjust before approving)"
+              help="Your adjusted tag set replaces the author's on approval. Leave it untouched to keep the author's tags."
+            />
+          </div>
+        {/if}
         <Textarea
           bind:value={note}
           label="Note to the author (optional)"
@@ -555,6 +610,11 @@
   }
   .stack-item {
     margin-top: var(--space-3);
+  }
+  /* Phase 28: the curator's tag override sits above the note in the
+     Decision card — a little breathing room below it. */
+  .tag-override {
+    margin-bottom: var(--space-3);
   }
   .autcheck-note {
     margin: 0;

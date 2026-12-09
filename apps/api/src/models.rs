@@ -342,7 +342,45 @@ pub struct CreateStatementRequest {
     /// validation.rs.
     #[serde(default)]
     pub generator_args: Option<serde_json::Value>,
+    /// Phase 28: tag NAMES the statement carries (assign-or-create — the
+    /// API matches existing tags case-insensitively and creates the
+    /// missing ones; the canonical name is stored). Trimmed + deduped +
+    /// capped (≤10, each ≤50 chars) in validation.rs; the PUT is a FULL
+    /// REPLACEMENT like every other field (omitted/null clears the tags —
+    /// the generator_source stance).
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// Phase 28: the author-set difficulty rating (1..=5; null/omitted =
+    /// unset). Validated in validation.rs (400 outside 1..=5); rides the
+    /// public DTOs. The PUT is a full replacement (omitted/null clears).
+    #[serde(default)]
+    pub difficulty: Option<i16>,
     pub subtasks: Vec<SubtaskInput>,
+}
+
+// ---------------------------------------------------------------- tags (Phase 28)
+
+/// A tag as it rides a statement DTO (public metadata — migration 0015).
+/// `name` is the canonical (stored) name; `slug` is the auto-generated
+/// `/tags/{slug}` route key. Tags are NEW metadata alongside the category
+/// (Phase 3) — the curation badge system is untouched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagRef {
+    pub name: String,
+    pub slug: String,
+}
+
+/// A tag as returned by the tag endpoints (`GET /api/tags`,
+/// `GET /api/tags/{slug}`). `statement_count` counts the statements the
+/// tag is linked to UNDER THE BROWSE VISIBILITY RULE (published + open —
+/// drafts/closed never surface, so the count always matches what the
+/// `/tags/{slug}` page and the `?tag=` browse filter list; documented
+/// Phase 28 decision).
+#[derive(Debug, Clone, Serialize)]
+pub struct Tag {
+    pub name: String,
+    pub slug: String,
+    pub statement_count: i64,
 }
 
 // ---------------------------------------------------------------- public responses
@@ -367,6 +405,13 @@ pub struct StatementSummary {
     pub created_at: DateTime<Utc>,
     pub hidden_subtask_count: i64,
     pub closed_at: Option<DateTime<Utc>>,
+    /// Phase 28: the statement's tags (public metadata — name + slug,
+    /// ordered by name). Rides EVERY summary surface (browse, favourites,
+    /// collection items, author list — the shared SUMMARY_COLUMNS rule:
+    /// one column list, every public surface, no drift).
+    pub tags: Vec<TagRef>,
+    /// Phase 28: the author-set difficulty (1..=5; null = unset).
+    pub difficulty: Option<i16>,
 }
 
 /// The one visible subtask — the example. Shown in public, exactly per
@@ -419,6 +464,11 @@ pub struct StatementDetail {
     /// anonymous caller simply gets `false` — one less round-trip than a
     /// separate state endpoint (documented Phase 26 decision).
     pub is_favourited: bool,
+    /// Phase 28: the statement's tags (public metadata — the FULL set;
+    /// the card truncation is a UI decision, the DTO carries everything).
+    pub tags: Vec<TagRef>,
+    /// Phase 28: the author-set difficulty (1..=5; null = unset).
+    pub difficulty: Option<i16>,
 }
 
 // ---------------------------------------------------------------- author responses
@@ -474,6 +524,12 @@ pub struct AuthorStatement {
     pub subtasks: Vec<SubtaskAuthor>,
     pub closed_at: Option<DateTime<Utc>>,
     pub closed_reason: Option<String>,
+    /// Phase 28: the statement's tags (public metadata — the author view
+    /// and the curation review payload carry them; the curator's approve
+    /// override adjusts this set).
+    pub tags: Vec<TagRef>,
+    /// Phase 28: the author-set difficulty (1..=5; null = unset).
+    pub difficulty: Option<i16>,
 }
 
 // ---------------------------------------------------------------- submissions
@@ -692,6 +748,20 @@ pub struct CurationDecisionRequest {
     pub note: Option<String>,
     #[serde(default)]
     pub checklist: Option<EditorialChecklist>,
+    /// Phase 28: the curator's tag override (the spec's "curators may
+    /// adjust tags on approval"). APPROVE-ONLY semantics (documented):
+    ///   * `Some(names)` REPLACES the author's tag set on approval — the
+    ///     names are normalized + resolved/created exactly like the
+    ///     authoring path (case-insensitive dedup, ≤10, ≤50 chars) and
+    ///     the links swap ATOMICALLY with the approval (same
+    ///     transaction; a 409'd approval changes nothing). An EMPTY list
+    ///     clears the tags.
+    ///   * `None` (omitted) KEEPS the author's tags untouched.
+    ///
+    /// The reject path IGNORES the field (a rejection is feedback, never
+    /// a public act — the tags stay the author's).
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 /// A curation request as returned by the API — never embedded in the public

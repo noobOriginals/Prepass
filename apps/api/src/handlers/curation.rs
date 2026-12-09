@@ -564,6 +564,11 @@ async fn load_pending_request_for_review(
 /// row + the `users.reputation` bump commit with the decision or roll back
 /// with it). A request can only be approved once (pending-only + the guarded
 /// flip), so the award fires exactly once per curation approval.
+///
+/// Phase 28: an optional `tags` override (the spec's "curators may adjust
+/// tags on approval") — `Some(names)` replaces the author's tag set
+/// atomically with the approval (an empty list clears it); `None`/omitted
+/// keeps the author's tags. The reject path ignores the field.
 pub async fn approve_curation_request(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -614,6 +619,17 @@ pub async fn approve_curation_request(
                     .map_err(|e| ApiError::internal(format!("checklist serialize: {e}")))?,
             )
         }
+        None => None,
+    };
+
+    // Phase 28: the curator's tag override (the spec's "curators may
+    // adjust tags on approval"). Normalized UP FRONT (a 400 costs nothing
+    // — the Phase 24 ordering); the resolution + link swap ride the
+    // approval transaction below, ATOMIC with the decision (a 409'd
+    // approval changes nothing). `Some(names)` REPLACES the author's tag
+    // set (an empty list clears it); `None` keeps the author's tags.
+    let curator_tags = match payload.tags.as_deref() {
+        Some(raw) => Some(crate::handlers::tags::normalize_tag_names(raw)?),
         None => None,
     };
 
@@ -669,6 +685,15 @@ pub async fn approve_curation_request(
     // approval — pinned by the phase-25 tests. reputation_events IS the audit
     // log for the award (no separate audit_events entry — see the module docs).
     crate::reputation::award_curator_accepted(&mut tx, author_id, row.statement_id).await?;
+
+    // Phase 28: the curator's tag override — the adjusted tag set replaces
+    // the author's links in the SAME transaction (assign-or-create: the
+    // names resolve exactly like the authoring path). Skipped entirely
+    // when the payload carries no `tags` (the author's set stands).
+    if let Some(names) = curator_tags {
+        let tag_ids = crate::handlers::tags::resolve_tag_ids(&mut tx, &names).await?;
+        crate::handlers::tags::set_statement_tags(&mut tx, row.statement_id, &tag_ids).await?;
+    }
 
     tx.commit().await.map_err(ApiError::internal)?;
 

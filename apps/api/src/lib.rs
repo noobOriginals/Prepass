@@ -170,6 +170,11 @@ pub fn router(state: AppState) -> Router {
             "/api/curation/requests/{id}/checklist",
             put(handlers::curation::update_curation_checklist),
         )
+        // Tags (Phase 28): the public tag vocabulary — the list feeds the
+        // authoring UI's tag picker + the browse tag filter; the single-tag
+        // endpoint backs the /tags/{slug} page (unknown slug → 404).
+        .route("/api/tags", get(handlers::tags::list_tags))
+        .route("/api/tags/{slug}", get(handlers::tags::get_tag))
         // Statements — public browse + authoring.
         .route(
             "/api/statements",

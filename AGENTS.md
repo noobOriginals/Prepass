@@ -218,7 +218,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: `discussion_comments` (statement, user, parent → two-level threading, markdown body ≤10k, soft-delete) + API + UI (sanitized markdown, pagination); per-user rate limits (cooldown + daily cap via the phase-10 limiter); report/flag flow (`comment_reports`) → moderator/admin queue (reuses the phase-18 admin surface); soft-delete by comment author + moderators/admins.
   - Acceptance: threads post/reply/render safely; rate limits enforced; reports reach the moderator queue; deletion respects soft-delete; E2E extended; tests green.
 
-- [ ] **Phase 28 — Tags & difficulty ratings**
+- [x] **Phase 28 — Tags & difficulty ratings**
   - Goal: problem metadata (roadmap 5).
   - Deliverables: `tags` + `statement_tags` (authors assign/create; curators may adjust on approval); browse filters + tag pages (`/tags/{slug}`) + statement badges; `statements.difficulty` (1–5, nullable, author-set) + authoring select + browse filter/sort + badges.
   - Acceptance: tagging + difficulty authorable, filterable, displayed; tests green.

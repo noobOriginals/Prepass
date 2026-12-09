@@ -21,6 +21,10 @@ pub mod profile;
 pub mod revisions;
 pub mod statements;
 pub mod submissions;
+/// Phase 28: tags — the tag vocabulary endpoints + the membership
+/// helpers (normalize/resolve/replace) shared by the authoring +
+/// curation-approve paths.
+pub mod tags;
 pub mod users;
 /// Phase 20: statement validation (on-demand runs + status polling) and the
 /// quality-lint endpoint. Distinct from the crate-root `validation` module

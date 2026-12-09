@@ -31,6 +31,7 @@
   import { GENERATOR_TEMPLATES } from '#lib/generator-templates';
   import { Alert, Badge, Button, Input, Select, Textarea, type SelectOption } from '#lib/components/ui';
   import FileRowsEditor from '#lib/components/FileRowsEditor.svelte';
+  import TagInput, { type TagDraft } from '#lib/components/TagInput.svelte';
   import { decodeFileContent, encodeFileContent, type FileRowDraft } from '#lib/files';
   import {
     lintStatementDraft,
@@ -52,11 +53,28 @@
     Language,
     IoMode,
     SubtaskAuthor,
-    SubtaskInput
+    SubtaskInput,
+    Tag
   } from '#lib/types';
 
   // Client-side sanity bounds; the server remains authoritative.
   const MAX_MEMORY_MB = 2048;
+
+  // Phase 28: the per-statement tag cap — mirrors the API's
+  // MAX_TAGS_PER_STATEMENT (handlers/tags.rs; the server 400s above it).
+  const MAX_TAGS_PER_STATEMENT = 10;
+
+  // Phase 28: the difficulty select — the spec's 1–5 scale + "Unset"
+  // (the API's nullable column; the values mirror the browse filter's
+  // whitelist — browse-state.ts BROWSE_DIFFICULTIES).
+  const DIFFICULTY_OPTIONS: SelectOption[] = [
+    { value: '', label: 'Unset' },
+    { value: '1', label: '1 — very easy' },
+    { value: '2', label: '2 — easy' },
+    { value: '3', label: '3 — medium' },
+    { value: '4', label: '4 — hard' },
+    { value: '5', label: '5 — very hard' }
+  ];
 
   interface SubtaskDraft {
     is_example: boolean;
@@ -176,6 +194,15 @@
   // generation (cleared on the next save attempt).
   let candidatesNotice = $state<string | null>(null);
 
+  // Phase 28: the tag + difficulty fields (saved with the statement via
+  // the existing POST/PUT — the full-replacement rule: the payload always
+  // carries both, the empty set/null clears). The tag control is a chips
+  // input fed by GET /api/tags + free-text creation (the API's
+  // assign-or-create rule); `tagVocabulary` is its suggestion list.
+  let tags = $state<TagDraft[]>([]);
+  let difficulty = $state('');
+  let tagVocabulary = $state<Tag[]>([]);
+
   function emptyFileRow(): FileRowDraft {
     return { path: '', content: '' };
   }
@@ -265,12 +292,22 @@
   });
 
   onMount(() => {
+    // Phase 28: the tag picker's vocabulary (silent failure — the control
+    // still accepts free-text creation; the API creates missing tags).
+    void api<Tag[]>('/tags')
+      .then((list) => (tagVocabulary = list))
+      .catch(() => {});
+
     if (mode === 'edit' && statement) {
       title = statement.title;
       slug = statement.slug;
       statement_md = statement.statement_md;
       language = statement.language;
       io_mode = statement.io_mode;
+      // Phase 28: prefill the tags (name + slug ride the DTO) + the
+      // difficulty (the select's string state; '' = unset).
+      tags = statement.tags.map((t) => ({ name: t.name, slug: t.slug }));
+      difficulty = statement.difficulty !== null ? String(statement.difficulty) : '';
       // Phase 20: prefill ALL reference solutions (the API stored up to 5).
       refSolutions = (statement.reference_solutions ?? []).map((s) => ({
         language: s.language,
@@ -564,6 +601,13 @@
     // parse to the JSON document the server stores as jsonb).
     body.generator_source = generator_source.trim() ? generator_source : null;
     body.generator_args = generator_args.trim() ? JSON.parse(generator_args) : null;
+    // Phase 28: the tags ride as NAMES (the API assigns/creates them —
+    // case-insensitive dedup, canonical names stored) + the difficulty as
+    // the number or null (unset). The PUT is a FULL REPLACEMENT: both
+    // fields always travel (the empty set/null clears — the
+    // generator_source stance).
+    body.tags = tags.map((t) => t.name);
+    body.difficulty = difficulty === '' ? null : Number(difficulty);
     return body;
   }
 
@@ -641,6 +685,24 @@
   <div class="row">
     <Select bind:value={language} options={LANGUAGE_OPTIONS} label="Language" />
     <Select bind:value={io_mode} options={IOMODE_OPTIONS} label="I/O mode" />
+  </div>
+
+  <!-- Phase 28: the difficulty select (the spec's 1–5 scale + "Unset" —
+       the API's nullable column) + the tag control (chips fed by
+       GET /api/tags + free-text creation; the API assigns/creates by
+       name). Both save with the statement via the existing POST/PUT. -->
+  <div class="form-field">
+    <Select bind:value={difficulty} options={DIFFICULTY_OPTIONS} label="Difficulty (optional)" />
+  </div>
+
+  <div class="form-field">
+    <TagInput
+      bind:selected={tags}
+      available={tagVocabulary}
+      max={MAX_TAGS_PER_STATEMENT}
+      label="Tags (optional)"
+      help="Assign existing tags or create new ones — up to {MAX_TAGS_PER_STATEMENT} per statement. Tags power the /tags pages and the browse tag filter."
+    />
   </div>
 
   <details class="ref-details">

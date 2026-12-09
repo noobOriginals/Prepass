@@ -28,6 +28,27 @@ export interface ReferenceSolution {
   source: string;
 }
 
+// ---------------------------------------------------------------- tags (Phase 28)
+
+/** A tag as it rides a statement DTO (public metadata — migration 0015).
+ *  `name` is the canonical (stored) name; `slug` is the auto-generated
+ *  `/tags/{slug}` route key. Tags are NEW metadata ALONGSIDE the category
+ *  (Phase 3) — keep in sync with apps/api/src/models.rs `TagRef`. */
+export interface TagRef {
+  name: string;
+  slug: string;
+}
+
+/** A tag as returned by the tag endpoints (`GET /api/tags`,
+ *  `GET /api/tags/{slug}`). `statement_count` counts the statements the
+ *  tag is linked to UNDER THE BROWSE VISIBILITY RULE (published + open).
+ *  Keep in sync with apps/api/src/models.rs `Tag`. */
+export interface Tag {
+  name: string;
+  slug: string;
+  statement_count: number;
+}
+
 export interface SubtaskInput {
   is_example: boolean;
   weight?: number;
@@ -59,6 +80,14 @@ export interface CreateStatementRequest {
   /** Phase 23: optional generator arguments — an arbitrary JSON document
    *  handed to the generator as a JSON file at argv[2]. */
   generator_args?: unknown | null;
+  /** Phase 28: tag NAMES the statement carries (assign-or-create — the
+   *  API matches existing tags case-insensitively and creates the missing
+   *  ones; ≤10 distinct, each ≤50 chars). The PUT is a FULL REPLACEMENT
+   *  (omitted/null clears — the generator_source stance). */
+  tags?: string[] | null;
+  /** Phase 28: the author-set difficulty rating (1..=5; null/omitted =
+   *  unset). The PUT is a full replacement (omitted/null clears). */
+  difficulty?: number | null;
   subtasks: SubtaskInput[];
 }
 
@@ -77,6 +106,12 @@ export interface StatementSummary {
    * Browse lists never contain closed statements (always null there); the
    * author list renders the "Closed" chip from it. */
   closed_at: string | null;
+  /** Phase 28: the statement's tags (public metadata — name + slug,
+   * ordered by name). Rides EVERY summary surface (browse, favourites,
+   * collection items, author list — the shared SUMMARY_COLUMNS rule). */
+  tags: TagRef[];
+  /** Phase 28: the author-set difficulty (1..=5; null = unset). */
+  difficulty: number | null;
 }
 
 export interface PublicExampleSubtask {
@@ -119,6 +154,11 @@ export interface StatementDetail {
    * `false` — the heart needs no second request (the documented fold-in;
    * keep in sync with apps/api/src/models.rs `StatementDetail`). */
   is_favourited: boolean;
+  /** Phase 28: the statement's tags — the FULL set (the card truncation is
+   * a UI decision; the DTO carries everything). */
+  tags: TagRef[];
+  /** Phase 28: the author-set difficulty (1..=5; null = unset). */
+  difficulty: number | null;
 }
 
 export interface SubtaskAuthor {
@@ -164,6 +204,11 @@ export interface AuthorStatement {
   /** Phase 18 close lifecycle: non-null means the statement is closed. */
   closed_at: string | null;
   closed_reason: string | null;
+  /** Phase 28: the statement's tags (the author view + the curation review
+   * payload carry them; the curator's approve override adjusts this set). */
+  tags: TagRef[];
+  /** Phase 28: the author-set difficulty (1..=5; null = unset). */
+  difficulty: number | null;
 }
 
 export interface Page<T> {
@@ -307,6 +352,17 @@ export interface ReferenceSolutionResponse {
 // ---------------------------------------------------------------- curation
 
 export type CurationDecision = 'pending' | 'approved' | 'rejected';
+
+/** Body for approve/reject (keep in sync with apps/api/src/models.rs
+ *  `CurationDecisionRequest`). Phase 28: `tags` is the curator's tag
+ *  override — APPROVE-ONLY semantics: an array REPLACES the author's tag
+ *  set on approval (an empty array clears it); omitted/null keeps the
+ *  author's tags. The reject path ignores the field. */
+export interface CurationDecisionRequest {
+  note?: string | null;
+  checklist?: EditorialChecklist | null;
+  tags?: string[] | null;
+}
 
 /** A curation request as returned by the API. Never shown to public users. */
 export interface CurationRequest {

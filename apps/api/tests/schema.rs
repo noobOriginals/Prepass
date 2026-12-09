@@ -3283,3 +3283,319 @@ async fn migration_0014_applies_on_a_database_with_data_and_enforces_its_rules()
         .await;
     }
 }
+
+#[tokio::test]
+async fn migration_0015_applies_on_a_database_with_data_and_enforces_its_rules() {
+    dotenvy::dotenv().ok();
+    let Some(base_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    let database = format!(
+        "prepass_schema_0015_test_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before UNIX epoch")
+            .as_nanos()
+    );
+    let admin = sqlx::PgPool::connect(&with_database(&base_url, "postgres"))
+        .await
+        .expect("connect to maintenance db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{database}""#))
+        .execute(&admin)
+        .await
+        .expect("create throwaway db");
+    drop(admin);
+
+    let url = with_database(&base_url, &database);
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to throwaway db");
+
+    // --- stage 1: apply migrations 0001–0014 only (the pre-Phase-28 schema).
+    let staged_dir = std::env::temp_dir().join(format!(
+        "prepass-schema-staged-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&staged_dir).expect("create staged migrations dir");
+    for name in [
+        "0001_init.sql",
+        "0002_judging.sql",
+        "0003_curation.sql",
+        "0004_submissions_failure_reason.sql",
+        "0005_sessions_audit_rate_limits.sql",
+        "0006_languages_rust_c_go.sql",
+        "0007_statement_integrity.sql",
+        "0008_revisions.sql",
+        "0009_statement_validations.sql",
+        "0010_test_generators.sql",
+        "0011_curation_v2.sql",
+        "0012_profiles_reputation.sql",
+        "0013_favourites_collections.sql",
+        "0014_discussions.sql",
+    ] {
+        std::fs::copy(migrations_dir().join(name), staged_dir.join(name))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    sqlx::migrate::Migrator::new(staged_dir.clone())
+        .await
+        .expect("load staged migrations")
+        .run(&pool)
+        .await
+        .expect("apply migrations 0001-0014");
+
+    // --- stage 2: pre-Phase-28 data (users + a statement + a favourite that
+    // 0015 must not disturb — the upgrade path).
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v28@example.com', 'hash', 'v28', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert author");
+    let statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v28-target', 't28', '# t28', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v28@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert statement");
+    sqlx::query(
+        "INSERT INTO favorites (user_id, statement_id)
+         VALUES ((SELECT id FROM users WHERE email = 'v28@example.com'), $1)",
+    )
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert favourite");
+
+    // --- stage 3: apply the full migration set — only 0015 runs.
+    sqlx::migrate::Migrator::new(migrations_dir())
+        .await
+        .expect("load migrations")
+        .run(&pool)
+        .await
+        .expect("apply migration 0015 on a database with data");
+
+    // The pre-Phase-28 rows survive 0015 untouched (additive).
+    let title: Option<String> = sqlx::query_scalar("SELECT title FROM statements WHERE id = $1")
+        .bind(statement_id)
+        .fetch_optional(&pool)
+        .await
+        .expect("check statement row");
+    assert_eq!(
+        title.as_deref(),
+        Some("t28"),
+        "0015 must not disturb statements"
+    );
+    let favorites_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM favorites")
+        .fetch_one(&pool)
+        .await
+        .expect("count favorites");
+    assert_eq!(favorites_left, 1, "0015 must not disturb favorites");
+
+    // ---- statements.difficulty: nullable, smallint, CHECK 1..=5. The
+    // pre-Phase-28 statement simply has no rating (NULL — no backfill).
+    let difficulty: Option<i16> =
+        sqlx::query_scalar("SELECT difficulty FROM statements WHERE id = $1")
+            .bind(statement_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read difficulty");
+    assert!(
+        difficulty.is_none(),
+        "existing statements default to NULL difficulty"
+    );
+    let col_type: String = sqlx::query_scalar(
+        "SELECT data_type FROM information_schema.columns
+         WHERE table_name = 'statements' AND column_name = 'difficulty'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read difficulty column type");
+    assert_eq!(col_type, "smallint", "difficulty must be a smallint column");
+
+    sqlx::query("UPDATE statements SET difficulty = 3 WHERE id = $1")
+        .bind(statement_id)
+        .execute(&pool)
+        .await
+        .expect("set difficulty");
+    for bad in [0i16, 6, -1] {
+        let rejected = sqlx::query("UPDATE statements SET difficulty = $2 WHERE id = $1")
+            .bind(statement_id)
+            .bind(bad)
+            .execute(&pool)
+            .await;
+        assert!(
+            rejected.is_err(),
+            "the difficulty CHECK must reject {bad} (the spec's 1–5 scale)"
+        );
+    }
+    sqlx::query("UPDATE statements SET difficulty = NULL WHERE id = $1")
+        .bind(statement_id)
+        .execute(&pool)
+        .await
+        .expect("difficulty must stay nullable (unset)");
+
+    // ---- tags: the name CHECK (1..=50), the exact-name UNIQUE, the
+    // lower(name) UNIQUE (the case-insensitive dedup invariant), the slug
+    // UNIQUE.
+    let tag_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO tags (name, slug) VALUES ('Algorithms', 'algorithms') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert tag");
+
+    let dup_name =
+        sqlx::query("INSERT INTO tags (name, slug) VALUES ('Algorithms', 'algorithms-2')")
+            .execute(&pool)
+            .await;
+    assert!(
+        dup_name.is_err(),
+        "the name UNIQUE must reject an exact duplicate"
+    );
+    let dup_lower =
+        sqlx::query("INSERT INTO tags (name, slug) VALUES ('algorithms', 'algorithms-3')")
+            .execute(&pool)
+            .await;
+    assert!(
+        dup_lower.is_err(),
+        "the lower(name) UNIQUE must reject a case-variant duplicate (the case-insensitive dedup invariant)"
+    );
+    let empty_name = sqlx::query("INSERT INTO tags (name, slug) VALUES ('', 'empty')")
+        .execute(&pool)
+        .await;
+    assert!(
+        empty_name.is_err(),
+        "the name CHECK must reject an empty name"
+    );
+    let over_name = sqlx::query("INSERT INTO tags (name, slug) VALUES ($1, 'over')")
+        .bind("x".repeat(51))
+        .execute(&pool)
+        .await;
+    assert!(
+        over_name.is_err(),
+        "the name CHECK must reject a name over 50 chars (the documented cap)"
+    );
+    let dup_slug = sqlx::query("INSERT INTO tags (name, slug) VALUES ('Other', 'algorithms')")
+        .execute(&pool)
+        .await;
+    assert!(
+        dup_slug.is_err(),
+        "the slug UNIQUE must reject a duplicate slug"
+    );
+
+    // ---- statement_tags: the UNIQUE pair, both FK indexes.
+    sqlx::query("INSERT INTO statement_tags (statement_id, tag_id) VALUES ($1, $2)")
+        .bind(statement_id)
+        .bind(tag_id)
+        .execute(&pool)
+        .await
+        .expect("insert statement tag");
+    let dup_link = sqlx::query("INSERT INTO statement_tags (statement_id, tag_id) VALUES ($1, $2)")
+        .bind(statement_id)
+        .bind(tag_id)
+        .execute(&pool)
+        .await;
+    assert!(
+        dup_link.is_err(),
+        "UNIQUE (statement_id, tag_id) must reject a duplicate link"
+    );
+
+    for (index, column) in [
+        ("statement_tags_statement_idx", "statement_id"),
+        ("statement_tags_tag_idx", "tag_id"),
+    ] {
+        let def: Option<String> = sqlx::query_scalar(
+            "SELECT indexdef FROM pg_indexes WHERE tablename = 'statement_tags' AND indexname = $1",
+        )
+        .bind(index)
+        .fetch_optional(&pool)
+        .await
+        .expect("read indexes");
+        assert!(
+            def.unwrap_or_else(|| panic!("{index} must exist"))
+                .contains(column),
+            "the {index} index must key on {column}"
+        );
+    }
+    let lower_idx: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE tablename = 'tags' AND indexname = 'tags_name_lower_uidx'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    assert!(
+        lower_idx
+            .expect("tags_name_lower_uidx must exist")
+            .contains("lower("),
+        "the tags lower(name) unique index must exist (the dedup invariant)"
+    );
+
+    // ---- the documented CASCADE stances: deleting a statement removes its
+    // tag LINKS but the TAGS survive (shared vocabulary); deleting a tag
+    // (manually — the API never deletes tags in this phase) removes its
+    // links.
+    let second_statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id, difficulty)
+         VALUES ('v28-second', 't28b', '# t28b', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v28@example.com'), 5)
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert second statement");
+    sqlx::query("INSERT INTO statement_tags (statement_id, tag_id) VALUES ($1, $2)")
+        .bind(second_statement_id)
+        .bind(tag_id)
+        .execute(&pool)
+        .await
+        .expect("link the second statement");
+
+    sqlx::query("DELETE FROM statements WHERE id = $1")
+        .bind(second_statement_id)
+        .execute(&pool)
+        .await
+        .expect("delete second statement");
+    let (links_left, tags_left): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM statement_tags)::bigint, (SELECT COUNT(*) FROM tags)::bigint",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count cascade remnants");
+    assert_eq!(
+        links_left, 1,
+        "the statement cascade must remove only the deleted statement's link"
+    );
+    assert_eq!(
+        tags_left, 1,
+        "the tags themselves must SURVIVE a statement deletion"
+    );
+
+    sqlx::query("DELETE FROM tags WHERE id = $1")
+        .bind(tag_id)
+        .execute(&pool)
+        .await
+        .expect("delete tag");
+    let links_after_tag_delete: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM statement_tags")
+        .fetch_one(&pool)
+        .await
+        .expect("count links after tag delete");
+    assert_eq!(
+        links_after_tag_delete, 0,
+        "the tag_id CASCADE must remove the tag's links (corruption backstop — the API never deletes tags)"
+    );
+
+    let _ = std::fs::remove_dir_all(&staged_dir);
+    if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {
+        let _ = sqlx::query(&format!(
+            r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
+        ))
+        .execute(&admin)
+        .await;
+    }
+}

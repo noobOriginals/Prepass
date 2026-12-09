@@ -5,6 +5,7 @@
   import { api, getToken } from '#lib/api';
   import { me } from '#lib/auth';
   import {
+    BROWSE_DIFFICULTIES,
     BROWSE_LANGUAGES,
     BROWSE_SORTS,
     DEFAULT_SORT,
@@ -16,7 +17,7 @@
     parseBrowseSearch,
     type BrowseFilters
   } from '#lib/browse-state';
-  import type { AuthUser, Page, StatementSummary } from '#lib/types';
+  import type { AuthUser, Page, StatementSummary, Tag } from '#lib/types';
   import {
     Alert,
     Badge,
@@ -83,16 +84,28 @@
   ];
 
   // Built from the shared whitelist (browse-state.ts) so the select can
-  // never drift from the API's accepted sort values.
+  // never drift from the API's accepted sort values. Phase 28: the
+  // difficulty sort joined the whitelist (ascending, unset last — the
+  // API's order is the authority).
   const SORT_LABELS: Record<string, string> = {
     newest: 'Newest first',
     oldest: 'Oldest first',
-    title: 'Title (A–Z)'
+    title: 'Title (A–Z)',
+    difficulty: 'Difficulty (easy first)'
   };
   const SORT_OPTIONS: SelectOption[] = BROWSE_SORTS.map((value) => ({
     value,
     label: SORT_LABELS[value]
   }));
+
+  // Phase 28: the difficulty filter select — the "all" entry is an explicit
+  // option (repo convention, like the language select); the values mirror
+  // the shared whitelist (browse-state.ts BROWSE_DIFFICULTIES = the API's
+  // 1..=5 scale).
+  const DIFFICULTY_OPTIONS: SelectOption[] = [
+    { value: '', label: 'All difficulties' },
+    ...BROWSE_DIFFICULTIES.map((value) => ({ value, label: `Difficulty ${value}` }))
+  ];
 
   // Control state mirrors the URL (the effect below re-syncs it on every
   // URL change — back/forward, shared links, canonicalization).
@@ -109,8 +122,23 @@
   // page + a sign-in hint (the documented decision).
   let favourited = $state(false);
   let authed = $state(false);
+  // Phase 28: the tag + difficulty filters — the URL stays the source of
+  // truth (they ride the SAME self-write guard; the Phase 22 inheritance
+  // rule: never compare against page.url directly). The tag filter is a
+  // PICKER fed by GET /api/tags (the documented choice: the vocabulary is
+  // the API's, the control writes slugs — the `/tags/{slug}` route key).
+  let tag = $state('');
+  let difficulty = $state('');
+  let tagVocabulary = $state<Tag[]>([]);
 
   onMount(async () => {
+    // The tag picker's vocabulary (public endpoint; a failure leaves the
+    // picker at "All tags" — the filter still works via shared URLs).
+    try {
+      tagVocabulary = await api<Tag[]>('/tags');
+    } catch {
+      tagVocabulary = [];
+    }
     if (getToken()) {
       try {
         const user: AuthUser = await me();
@@ -119,6 +147,22 @@
         authed = false;
       }
     }
+  });
+
+  // The picker options: "All tags" + the vocabulary by name. A shared URL
+  // whose tag is missing from the vocabulary (renamed/removed since the
+  // link was shared) still renders: its slug rides as the option (the
+  // filter keeps working — the API answers the empty page for unknown
+  // slugs, the documented decision).
+  const TAG_OPTIONS: SelectOption[] = $derived.by(() => {
+    const options: SelectOption[] = [
+      { value: '', label: 'All tags' },
+      ...tagVocabulary.map((t) => ({ value: t.slug, label: t.name }))
+    ];
+    if (tag !== '' && !tagVocabulary.some((t) => t.slug === tag)) {
+      options.push({ value: tag, label: tag });
+    }
+    return options;
   });
 
   let pageData = $state<Page<StatementSummary> | null>(null);
@@ -157,7 +201,7 @@
    * already targets it) — see createBrowseUrlSync. */
   function syncUrl(replace: boolean): void {
     urlSync.write(
-      { tab, q: qInput, language, sort, page: pageNum, favourited },
+      { tab, q: qInput, language, sort, page: pageNum, favourited, tag, difficulty },
       page.url.search.replace(/^\?/, ''),
       replace
     );
@@ -197,6 +241,8 @@
     language = '';
     sort = DEFAULT_SORT;
     favourited = false;
+    tag = '';
+    difficulty = '';
     pageNum = 1;
     syncUrl(false);
   }
@@ -266,6 +312,8 @@
     sort = filters.sort;
     pageNum = filters.page;
     favourited = filters.favourited;
+    tag = filters.tag;
+    difficulty = filters.difficulty;
 
     const seq = ++loadSeq;
     void load(filters, seq);
@@ -292,6 +340,18 @@
    * PUSHes a history entry like tab/language/sort (through the guard). */
   function onFavouritedChange(): void {
     favourited = !favourited;
+    pageNum = 1;
+    syncUrl(false);
+  }
+
+  /** Phase 28: the tag + difficulty selects — explicit choices, so they
+   * PUSH a history entry like the other selects (through the guard). */
+  function onTagChange(): void {
+    pageNum = 1;
+    syncUrl(false);
+  }
+
+  function onDifficultyChange(): void {
     pageNum = 1;
     syncUrl(false);
   }
@@ -335,6 +395,26 @@
       bind:value={language}
       label="Language"
       onchange={onLanguageChange}
+    />
+  </div>
+  <!-- Phase 28: the tag filter — a picker fed by GET /api/tags (the
+       documented choice: the vocabulary is the API's, the control writes
+       the slug — the /tags/{slug} route key). The URL is the source of
+       truth; the write rides the self-write guard like every other filter. -->
+  <div class="filter-field filter-select">
+    <Select
+      options={TAG_OPTIONS}
+      bind:value={tag}
+      label="Tag"
+      onchange={onTagChange}
+    />
+  </div>
+  <div class="filter-field filter-select">
+    <Select
+      options={DIFFICULTY_OPTIONS}
+      bind:value={difficulty}
+      label="Difficulty"
+      onchange={onDifficultyChange}
     />
   </div>
   <div class="filter-field filter-select">
@@ -386,7 +466,7 @@
 {:else if error}
   <Alert tone="danger">{error}</Alert>
 {:else if !pageData || pageData.items.length === 0}
-  {#if !isDefaultView({ tab, q: qInput, language, sort, page: pageNum, favourited })}
+  {#if !isDefaultView({ tab, q: qInput, language, sort, page: pageNum, favourited, tag, difficulty })}
     <EmptyState
       title="No statements match"
       message="Try a different search term, language or sort — or clear the filters."
@@ -437,6 +517,30 @@
             >{stmt.author_handle}</a>
             · {formatDate(stmt.created_at)}
           </p>
+          <!-- Phase 28 card badges (the documented split): the difficulty
+               badge + up to 3 tag links + a "+N more" overflow marker —
+               the FULL tag set lives on the statement page. The tag links
+               sit above the stretched-link overlay (the author-link
+               pattern); the card itself still opens the statement. -->
+          {#if stmt.difficulty !== null || stmt.tags.length > 0}
+            <div class="stmt-badges">
+              {#if stmt.difficulty !== null}
+                <Badge tone="info">Difficulty {stmt.difficulty}/5</Badge>
+              {/if}
+              {#each stmt.tags.slice(0, 3) as tagRef (tagRef.slug)}
+                <a
+                  class="tag-link"
+                  href={`/tags/${tagRef.slug}`}
+                  onclick={cancelPendingSearch}
+                >
+                  <Badge tone="accent">{tagRef.name}</Badge>
+                </a>
+              {/each}
+              {#if stmt.tags.length > 3}
+                <span class="muted more-tags">+{stmt.tags.length - 3} more</span>
+              {/if}
+            </div>
+          {/if}
           <p class="muted stmt-subs">
             1 example subtask (visible) · {stmt.hidden_subtask_count} hidden subtask{stmt.hidden_subtask_count === 1 ? '' : 's'}
           </p>
@@ -464,9 +568,10 @@
   .filter-search {
     flex: 1 1 220px;
   }
-  /* 160px basis: both selects still share one row at 375px (160+12+160 =
-     332 ≤ the 335px content width) — they wrap below only on narrower
-     screens; flex-wrap + min-width:0 keep the page scroll-free either way. */
+  /* 160px basis: the filter selects (Phase 28: language + tag + difficulty
+     + sort) wrap freely — at 375px two still share one row (160+12+160 =
+     332 ≤ the 335px content width), the rest wrap below; flex-wrap +
+     min-width:0 keep the page scroll-free at any select count. */
   .filter-select {
     flex: 0 1 160px;
   }
@@ -511,6 +616,18 @@
     margin: 4px 0 0;
     font-size: 0.82rem;
   }
+  /* Phase 28 card badges: a wrapping row between the meta line and the
+     subtask count — difficulty + tag badges (token-driven, both themes). */
+  .stmt-badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+  }
+  .more-tags {
+    font-size: var(--text-2xs);
+  }
   /* Phase 25 stretched-link card: the title anchor's ::after stretches over
      the whole card (clicking anywhere opens the statement — the pre-Phase-25
      whole-card-anchor behavior), while the author link stays a real link
@@ -527,5 +644,13 @@
   .author-link {
     position: relative;
     z-index: 2;
+  }
+  /* Phase 28: the tag badges link to /tags/{slug} — they sit above the
+     stretched-link overlay exactly like the author link (the nested-anchor
+     rule: the overlay would otherwise swallow the clicks). */
+  .tag-link {
+    position: relative;
+    z-index: 2;
+    text-decoration: none;
   }
 </style>

@@ -167,6 +167,23 @@
     {stmt.language.toUpperCase()} · {stmt.io_mode} I/O · by <a href={`/u/${stmt.author_handle}`}>{stmt.author_handle}</a> · published {formatDate(stmt.created_at)}
   </p>
 
+  <!-- Phase 28 statement badges (the documented split — the cards carry
+       the truncated set): the FULL tag set (each linking to its
+       /tags/{slug} page) + the difficulty badge. Kit Badge, token-driven,
+       both themes; the row wraps on mobile. -->
+  {#if stmt.tags.length > 0 || stmt.difficulty !== null}
+    <div class="stmt-badges">
+      {#if stmt.difficulty !== null}
+        <Badge tone="info">Difficulty {stmt.difficulty}/5</Badge>
+      {/if}
+      {#each stmt.tags as tagRef (tagRef.slug)}
+        <a class="tag-link" href={`/tags/${tagRef.slug}`}>
+          <Badge tone="accent">{tagRef.name}</Badge>
+        </a>
+      {/each}
+    </div>
+  {/if}
+
   {#if isClosed}
     <Alert tone="warning" title="This statement is closed">
       A moderator took it down: it no longer appears in browse and does not accept new
@@ -353,6 +370,18 @@
   }
   .stmt-meta {
     margin: var(--space-2) 0 var(--space-4);
+  }
+  /* Phase 28 badges row — wraps on mobile; the tag links carry the accent
+     badges (the difficulty badge leads when set). */
+  .stmt-badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    margin: calc(-1 * var(--space-2)) 0 var(--space-4);
+  }
+  .tag-link {
+    text-decoration: none;
   }
   .stmt-card {
     margin-top: var(--space-3);

@@ -64,6 +64,16 @@ export function filesIdentity(suffix: string): RunIdentity {
   };
 }
 
+export function tagsIdentity(suffix: string): RunIdentity {
+  return {
+    email: `e2e.tags.${suffix}@example.com`,
+    handle: `e2etags_${suffix}`,
+    password: `e2e-password-${suffix}`,
+    slug: `e2e-tags-${suffix}`,
+    title: `E2E Tags ${suffix}`
+  };
+}
+
 // The seeded e2e admin (scripts/e2e.sh seeds it with SEED_ADMIN_EMAIL /
 // SEED_ADMIN_PASSWORD — defaults MUST match the script). A dedicated email
 // keeps the suite off any "real" admin account on a long-lived stack.
@@ -140,6 +150,12 @@ export interface AuthorViaUiOptions {
   withReferenceSolution?: boolean;
   /** Hidden subtasks to author beyond the form's default example+1. */
   extraHiddenSubtasks?: number;
+  /** Phase 28: tag NAMES to assign through the chips input — each goes
+   *  through the suggestion list (an existing tag matches; a new one gets
+   *  the "Create" affordance — the API's assign-or-create rule). */
+  tags?: string[];
+  /** Phase 28: the difficulty select value ('1'–'5'; omitted = unset). */
+  difficulty?: string;
 }
 
 /** Author a statement through the real authoring form and land on the edit
@@ -177,6 +193,22 @@ export async function authorViaUi(page: Page, options: AuthorViaUiOptions): Prom
     await page.getByRole('button', { name: '+ Add subtask' }).click();
     await expect(cards).toHaveCount(i + 1);
     await fillSubtaskUi(cards.nth(i), `extra-e2e-${identity.slug}-${i}`);
+  }
+
+  // Phase 28: the difficulty select + the tag chips input. The tag control
+  // is a suggestion list: typing offers the existing matches (from
+  // GET /api/tags) or a "Create" affordance for a new name — clicking the
+  // first option covers both (the API assigns/creates by name).
+  if (options.difficulty) {
+    await page.getByLabel('Difficulty (optional)', { exact: true }).selectOption(options.difficulty);
+  }
+  for (const name of options.tags ?? []) {
+    const tagInput = page.getByLabel('Tags (optional)', { exact: true });
+    await tagInput.fill(name);
+    const tagInputRoot = page.locator('.tag-input');
+    await tagInputRoot.locator('.suggestion').first().click();
+    // The chip landed (the control clears its draft after each add).
+    await expect(tagInputRoot.locator('.chip', { hasText: name })).toBeVisible();
   }
 
   await page.getByRole('button', { name: 'Create statement (draft)' }).click();

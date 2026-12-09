@@ -17,7 +17,16 @@ import {
   type BrowseFilters
 } from './browse-state';
 
-const BASE: BrowseFilters = { tab: DEFAULT_TAB, q: '', language: '', sort: DEFAULT_SORT, page: 1, favourited: false };
+const BASE: BrowseFilters = {
+  tab: DEFAULT_TAB,
+  q: '',
+  language: '',
+  sort: DEFAULT_SORT,
+  page: 1,
+  favourited: false,
+  tag: '',
+  difficulty: ''
+};
 
 describe('parseBrowseSearch', () => {
   it('defaults every filter when the search is empty', () => {
@@ -27,8 +36,19 @@ describe('parseBrowseSearch', () => {
 
   it('parses the full param set', () => {
     expect(
-      parseBrowseSearch('?tab=user_uploaded&q=two+sums&language=cpp&sort=title&page=3')
-    ).toEqual({ tab: 'user_uploaded', q: 'two sums', language: 'cpp', sort: 'title', page: 3, favourited: false });
+      parseBrowseSearch(
+        '?tab=user_uploaded&q=two+sums&language=cpp&sort=title&page=3&tag=graphs&difficulty=2'
+      )
+    ).toEqual({
+      tab: 'user_uploaded',
+      q: 'two sums',
+      language: 'cpp',
+      sort: 'title',
+      page: 3,
+      favourited: false,
+      tag: 'graphs',
+      difficulty: '2'
+    });
   });
 
   it('accepts a leading question mark or not', () => {
@@ -79,6 +99,33 @@ describe('parseBrowseSearch', () => {
     expect(parseBrowseSearch('?favourited=').favourited).toBe(false);
     expect(parseBrowseSearch('').favourited).toBe(false);
   });
+
+  // Phase 28: the tag filter — a slug-shaped value passes through (an
+  // unknown-but-well-formed slug is a legitimate EMPTY result, the API's
+  // documented decision); a malformed one converges to '' (all).
+  it('parses the tag filter (slug-shaped values pass; malformed converge)', () => {
+    expect(parseBrowseSearch('?tag=graphs').tag).toBe('graphs');
+    expect(parseBrowseSearch('?tag=dynamic-programming').tag).toBe('dynamic-programming');
+    expect(parseBrowseSearch('?tag=a1-b2').tag).toBe('a1-b2');
+    // Malformed shapes converge to '' (all tags) — the same forgiving
+    // convergence as the language/sort whitelists.
+    for (const raw of ['', 'Bad-Case', 'has space', 'has_underscore', '-lead', 'trail-', 'a--b', 'ünicode']) {
+      expect(parseBrowseSearch(`?tag=${encodeURIComponent(raw)}`).tag, `tag=${raw}`).toBe('');
+    }
+  });
+
+  // Phase 28: the difficulty filter — the API's 1..=5 whitelist; anything
+  // else converges to '' (all). The difficulty SORT joins BROWSE_SORTS.
+  it('parses the difficulty filter (1..=5 pass; anything else converges)', () => {
+    for (const d of ['1', '2', '3', '4', '5']) {
+      expect(parseBrowseSearch(`?difficulty=${d}`).difficulty).toBe(d);
+    }
+    for (const raw of ['', '0', '6', '-1', '3.5', 'abc', '03', ' 3']) {
+      expect(parseBrowseSearch(`?difficulty=${encodeURIComponent(raw)}`).difficulty, `difficulty=${raw}`).toBe('');
+    }
+    expect(parseBrowseSearch('?sort=difficulty').sort).toBe('difficulty');
+    expect(parseBrowseSearch('?sort=Difficulty').sort).toBe(DEFAULT_SORT);
+  });
 });
 
 describe('buildBrowseSearch', () => {
@@ -88,13 +135,29 @@ describe('buildBrowseSearch', () => {
 
   it('serializes only the non-defaults', () => {
     expect(
-      buildBrowseSearch({ tab: 'user_uploaded', q: '', language: 'rust', sort: 'newest', page: 1, favourited: false })
+      buildBrowseSearch({
+        tab: 'user_uploaded',
+        q: '',
+        language: 'rust',
+        sort: 'newest',
+        page: 1,
+        favourited: false,
+        tag: '',
+        difficulty: ''
+      })
     ).toBe('tab=user_uploaded&language=rust');
     expect(buildBrowseSearch({ ...BASE, q: 'two sums', page: 2 })).toBe('q=two+sums&page=2');
     // Phase 26: the favourites filter serializes as `favourited=true`
     // (the only value the API's whitelist accepts as "on").
     expect(buildBrowseSearch({ ...BASE, favourited: true })).toBe('favourited=true');
     expect(buildBrowseSearch({ ...BASE, favourited: true, page: 2 })).toBe('favourited=true&page=2');
+    // Phase 28: the tag + difficulty filters serialize at their
+    // non-defaults (defaults omitted — the default view stays `/statements`).
+    expect(buildBrowseSearch({ ...BASE, tag: 'graphs' })).toBe('tag=graphs');
+    expect(buildBrowseSearch({ ...BASE, difficulty: '3' })).toBe('difficulty=3');
+    expect(buildBrowseSearch({ ...BASE, tag: 'graphs', difficulty: '3', sort: 'difficulty' })).toBe(
+      'sort=difficulty&tag=graphs&difficulty=3'
+    );
   });
 
   it('round-trips through parse for every non-default combination', () => {
@@ -105,9 +168,25 @@ describe('buildBrowseSearch', () => {
       { ...BASE, language: 'go' },
       { ...BASE, sort: 'oldest' },
       { ...BASE, sort: 'title' },
+      { ...BASE, sort: 'difficulty' },
       { ...BASE, page: 42 },
-      { tab: 'user_uploaded', q: 'sum', language: 'c', sort: 'title', page: 3, favourited: false },
-      { ...BASE, favourited: true }
+      {
+        tab: 'user_uploaded',
+        q: 'sum',
+        language: 'c',
+        sort: 'title',
+        page: 3,
+        favourited: false,
+        tag: '',
+        difficulty: ''
+      },
+      { ...BASE, favourited: true },
+      // Phase 28: the tag + difficulty filters round-trip (including
+      // combined with the other filters + the difficulty sort).
+      { ...BASE, tag: 'graphs' },
+      { ...BASE, tag: 'dynamic-programming' },
+      { ...BASE, difficulty: '5' },
+      { ...BASE, tag: 'graphs', difficulty: '2', sort: 'difficulty', page: 2 }
     ];
     for (const f of filters) {
       expect(parseBrowseSearch(buildBrowseSearch(f)), JSON.stringify(f)).toEqual(f);
@@ -125,6 +204,17 @@ describe('buildBrowseApiQuery', () => {
     expect(buildBrowseApiQuery({ ...BASE, favourited: true }, 20)).toBe(
       'category=curated&page=1&per_page=20&favourited=true'
     );
+    // Phase 28: the tag (slug) + difficulty filters ride the API query too
+    // (omitted at their defaults — the API's absent = no filter).
+    expect(buildBrowseApiQuery({ ...BASE, tag: 'graphs' }, 20)).toBe(
+      'category=curated&page=1&per_page=20&tag=graphs'
+    );
+    expect(buildBrowseApiQuery({ ...BASE, difficulty: '4' }, 20)).toBe(
+      'category=curated&page=1&per_page=20&difficulty=4'
+    );
+    expect(
+      buildBrowseApiQuery({ ...BASE, tag: 'graphs', difficulty: '2', sort: 'difficulty' }, 20)
+    ).toBe('category=curated&page=1&per_page=20&sort=difficulty&tag=graphs&difficulty=2');
   });
 
   it('the API query round-trips q through URLSearchParams encoding', () => {
@@ -144,6 +234,9 @@ describe('isDefaultView', () => {
     expect(isDefaultView({ ...BASE, sort: 'oldest' })).toBe(false);
     expect(isDefaultView({ ...BASE, page: 2 })).toBe(false);
     expect(isDefaultView({ ...BASE, favourited: true })).toBe(false);
+    // Phase 28: the tag + difficulty filters count as non-default.
+    expect(isDefaultView({ ...BASE, tag: 'graphs' })).toBe(false);
+    expect(isDefaultView({ ...BASE, difficulty: '3' })).toBe(false);
   });
 });
 
@@ -244,6 +337,32 @@ describe('createBrowseUrlSync — self-write guard', () => {
     expect(sync.pending).toBeNull();
     expect(sync.write(BASE, '', false)).toBe(false);
     expect(writes).toHaveLength(2);
+  });
+
+  // Phase 28 inheritance (the Phase 22 rule): the tag + difficulty
+  // filters + the difficulty sort ride the SAME guard — a control write
+  // serializes through buildBrowseSearch exactly like every other filter,
+  // and the race semantics (last selection supersedes an in-flight write)
+  // apply to them unchanged.
+  it('the Phase 28 filters ride the guard: writes serialize + supersede like any filter', () => {
+    const { sync, writes } = makeSync();
+    // A tag selection issues the canonical search (defaults omitted).
+    expect(sync.write({ ...BASE, tag: 'graphs' }, '', false)).toBe(true);
+    expect(writes).toEqual([{ search: 'tag=graphs', replace: false }]);
+    // A difficulty selection made inside the navigation window is a REAL
+    // write (the guard supersedes — the naive page.url comparison would
+    // no-op against the stale url and the landing effect would revert).
+    expect(sync.write({ ...BASE, tag: 'graphs', difficulty: '3' }, '', false)).toBe(true);
+    expect(writes).toEqual([
+      { search: 'tag=graphs', replace: false },
+      { search: 'tag=graphs&difficulty=3', replace: false }
+    ]);
+    // The difficulty sort rides too.
+    sync.landed();
+    expect(sync.write({ ...BASE, sort: 'difficulty', tag: 'graphs' }, 'tag=graphs', false)).toBe(
+      true
+    );
+    expect(writes[2]).toEqual({ search: 'sort=difficulty&tag=graphs', replace: false });
   });
 
   it('converges: coercion forceWrite → landed → identical write no-ops', () => {

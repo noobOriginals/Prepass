@@ -69,6 +69,13 @@ pub struct ValidatedStatement {
     pub generator_source: Option<String>,
     pub generator_args: Option<Value>,
     pub subtasks: Vec<NormalizedSubtask>,
+    /// Phase 28: the author-set difficulty (validated 1..=5; None = unset).
+    pub difficulty: Option<i16>,
+    /// Phase 28: the normalized tag names (trimmed, case-insensitively
+    /// deduped, capped — [`crate::handlers::tags::normalize_tag_names`]).
+    /// The handler resolves them to tag ids (assign-or-create) inside the
+    /// write transaction.
+    pub tag_names: Vec<String>,
 }
 
 fn err(msg: impl Into<String>) -> ApiError {
@@ -143,6 +150,19 @@ pub fn validate_statement(
     let (generator_source, generator_args) =
         validate_generator(req.generator_source.as_deref(), req.generator_args.as_ref())?;
 
+    // Phase 28: the difficulty rating — 1..=5 or unset (null/omitted).
+    // Outside the range is a clear 400 (the spec's scale).
+    if let Some(d) = req.difficulty {
+        if !(1..=5).contains(&d) {
+            return Err(err("difficulty must be between 1 and 5 (or unset)"));
+        }
+    }
+
+    // Phase 28: the tag names — trimmed, case-insensitively deduped,
+    // capped (≤10 distinct, each ≤50 chars). The handler resolves the
+    // names to tag ids (assign-or-create) inside the write transaction.
+    let tag_names = crate::handlers::tags::normalize_tag_names(req.tags.as_deref().unwrap_or(&[]))?;
+
     let mut subtasks = Vec::with_capacity(req.subtasks.len());
     for (i, s) in req.subtasks.iter().enumerate() {
         subtasks.push(validate_subtask(
@@ -163,6 +183,8 @@ pub fn validate_statement(
         generator_source,
         generator_args,
         subtasks,
+        difficulty: req.difficulty,
+        tag_names,
     })
 }
 

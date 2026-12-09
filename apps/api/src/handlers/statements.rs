@@ -31,7 +31,7 @@ use crate::error::ApiError;
 use crate::models::{
     AuthorStatement, ComparisonType, CreateStatementRequest, CurationStatus, FileEntry, IoMode,
     Language, PublicExampleSubtask, ReferenceSolution, StatementCategory, StatementDetail,
-    StatementStatus, StatementSummary, SubtaskAuthor,
+    StatementStatus, StatementSummary, SubtaskAuthor, TagRef,
 };
 use crate::pagination::{Page, Pagination};
 use crate::rate_limit;
@@ -65,6 +65,11 @@ struct StatementRow {
     /// statement keeps its `status` value — see the module docs).
     closed_at: Option<DateTime<Utc>>,
     closed_reason: Option<String>,
+    /// Phase 28: the author-set difficulty (1..=5; null = unset).
+    difficulty: Option<i16>,
+    /// Phase 28: the statement's tags (jsonb array of `{name, slug}`,
+    /// ordered by name — the correlated subquery in DETAIL_SELECT).
+    tags: SqlxJson<Vec<TagRef>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -80,6 +85,11 @@ pub(crate) struct SummaryRow {
     pub created_at: DateTime<Utc>,
     pub hidden_subtask_count: i64,
     pub closed_at: Option<DateTime<Utc>>,
+    /// Phase 28: the author-set difficulty (1..=5; null = unset).
+    pub difficulty: Option<i16>,
+    /// Phase 28: the statement's tags (jsonb array of `{name, slug}`,
+    /// ordered by name — the correlated subquery in SUMMARY_COLUMNS).
+    pub tags: SqlxJson<Vec<TagRef>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -104,14 +114,31 @@ struct SubtaskRow {
 
 // ---------------------------------------------------------------- queries
 
+// Phase 28 TAGS SUBQUERY (inlined in BOTH [`SUMMARY_COLUMNS`] and
+// [`DETAIL_SELECT`] below — `concat!` cannot interpolate a const, and the
+// two must not drift, so each carries a copy with this note):
+//
+//   (SELECT COALESCE(jsonb_agg(jsonb_build_object('name', t.name, 'slug', t.slug)
+//        ORDER BY t.name), '[]'::jsonb)
+//      FROM statement_tags stg JOIN tags t ON t.id = stg.tag_id
+//      WHERE stg.statement_id = s.id) AS tags
+//
+// A jsonb array of `{name, slug}` ordered by name (`[]` when untagged) —
+// decoded as `SqlxJson<Vec<TagRef>>` by the row structs.
+
 /// The public summary column list (the SELECT clause only — no FROM). The
 /// browse, favourites and collection-items surfaces ALL build on this
 /// (Phase 26), so a statement's public card never drifts between them —
-/// one column list, every public surface.
+/// one column list, every public surface. Phase 28: `difficulty` + the
+/// tags subquery (see the note above) ride it too — every card surface
+/// carries the metadata.
 pub(crate) const SUMMARY_COLUMNS: &str = "
     SELECT s.slug, s.title, s.language, s.io_mode, s.category, s.curation_status, s.status,
-           u.handle AS author_handle, s.created_at, s.closed_at,
-           (SELECT COUNT(*)::bigint FROM subtasks st WHERE st.statement_id = s.id AND st.hidden AND st.is_current) AS hidden_subtask_count
+           u.handle AS author_handle, s.created_at, s.closed_at, s.difficulty,
+           (SELECT COUNT(*)::bigint FROM subtasks st WHERE st.statement_id = s.id AND st.hidden AND st.is_current) AS hidden_subtask_count,
+           (SELECT COALESCE(jsonb_agg(jsonb_build_object('name', t.name, 'slug', t.slug) ORDER BY t.name), '[]'::jsonb)
+              FROM statement_tags stg JOIN tags t ON t.id = stg.tag_id
+             WHERE stg.statement_id = s.id) AS tags
 ";
 
 /// The browse summary query: [`SUMMARY_COLUMNS`] + the statements/users
@@ -132,7 +159,10 @@ const DETAIL_SELECT: &str = "
            s.curation_status, s.status, s.author_id, s.reference_solutions,
            s.generator_source, s.generator_args,
            s.created_at, s.updated_at, u.handle AS author_handle,
-           s.closed_at, s.closed_reason
+           s.closed_at, s.closed_reason, s.difficulty,
+           (SELECT COALESCE(jsonb_agg(jsonb_build_object('name', t.name, 'slug', t.slug) ORDER BY t.name), '[]'::jsonb)
+              FROM statement_tags stg JOIN tags t ON t.id = stg.tag_id
+             WHERE stg.statement_id = s.id) AS tags
     FROM statements s
     JOIN users u ON u.id = s.author_id
 ";
@@ -197,6 +227,8 @@ pub(crate) fn summary_dto(row: &SummaryRow) -> StatementSummary {
         created_at: row.created_at,
         hidden_subtask_count: row.hidden_subtask_count,
         closed_at: row.closed_at,
+        tags: row.tags.0.clone(),
+        difficulty: row.difficulty,
     }
 }
 
@@ -242,6 +274,8 @@ fn author_dto(row: &StatementRow, subtasks: Vec<SubtaskRow>) -> Result<AuthorSta
         subtasks,
         closed_at: row.closed_at,
         closed_reason: row.closed_reason.clone(),
+        tags: row.tags.0.clone(),
+        difficulty: row.difficulty,
     })
 }
 
@@ -336,6 +370,19 @@ pub struct BrowseQuery {
     /// (the same strictness as `language`/`sort`).
     #[serde(default)]
     pub favourited: Option<String>,
+    /// Phase 28: tag filter — a tag SLUG (the `/tags/{slug}` route key;
+    /// documented decision: slugs only, names are NOT accepted — the
+    /// route key is the deterministic identifier and every UI control
+    /// writes slugs). Absent/empty = no filter; an UNKNOWN slug yields an
+    /// EMPTY page (the Phase 26 favourites-anonymous precedent — a
+    /// shared URL must never 400-loop the public browse page).
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Phase 28: difficulty filter — a single digit 1..=5 (the spec's
+    /// scale). Absent/empty = no filter; anything else is a clear 400
+    /// (the same strictness as `language`/`sort`/`favourited`).
+    #[serde(default)]
+    pub difficulty: Option<String>,
     #[serde(default)]
     pub page: Option<i64>,
     #[serde(default)]
@@ -349,14 +396,19 @@ pub struct BrowseQuery {
 /// characters, so a pasted long query still matches on its prefix.)
 const MAX_Q_LEN: usize = 200;
 
-/// The browse sort whitelist (Phase 22). `newest` is the default and the
-/// historical order — the Phase 18 e2e + lifecycle specs assume newest-first
-/// page-1 placement, so the default must not drift.
+/// The browse sort whitelist (Phase 22; Phase 28 added `difficulty`).
+/// `newest` is the default and the historical order — the Phase 18 e2e +
+/// lifecycle specs assume newest-first page-1 placement, so the default
+/// must not drift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BrowseSort {
     Newest,
     Oldest,
     Title,
+    /// Phase 28: difficulty ascending (easiest first), UNSET LAST
+    /// (`NULLS LAST` — an unrated statement never jumps the queue), then
+    /// newest-first within a difficulty.
+    Difficulty,
 }
 
 impl BrowseSort {
@@ -367,6 +419,7 @@ impl BrowseSort {
             // Case-insensitive title order; `id` keeps it deterministic for
             // equal titles.
             BrowseSort::Title => "lower(s.title) ASC, s.id ASC",
+            BrowseSort::Difficulty => "s.difficulty ASC NULLS LAST, s.created_at DESC, s.id DESC",
         }
     }
 }
@@ -414,10 +467,74 @@ fn parse_sort(raw: Option<&str>) -> Result<BrowseSort, ApiError> {
         "newest" => Ok(BrowseSort::Newest),
         "oldest" => Ok(BrowseSort::Oldest),
         "title" => Ok(BrowseSort::Title),
+        // Phase 28: the difficulty sort (the spec's "browse filter/sort").
+        "difficulty" => Ok(BrowseSort::Difficulty),
         _ => Err(ApiError::BadRequest(format!(
-            "invalid sort: {raw} (expected newest|oldest|title)"
+            "invalid sort: {raw} (expected newest|oldest|title|difficulty)"
         ))),
     }
+}
+
+/// Validate the `?difficulty=` filter (Phase 28). Absent, empty or
+/// whitespace-only = no filter; a single digit 1..=5 = the filter;
+/// anything else is a clear 400 (the same strictness as language/sort —
+/// the browse page is the forgiving consumer and converges crafted values
+/// before they ever reach the API).
+fn parse_difficulty_filter(raw: Option<&str>) -> Result<Option<i16>, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    // A single ASCII digit only — "01"/"3.0"/garbage are 400s.
+    let mut chars = raw.chars();
+    let Some(c) = chars.next() else {
+        return Err(ApiError::BadRequest(
+            "invalid difficulty filter (expected 1-5)".to_string(),
+        ));
+    };
+    if chars.next().is_some() || !c.is_ascii_digit() {
+        return Err(ApiError::BadRequest(
+            "invalid difficulty filter (expected 1-5)".to_string(),
+        ));
+    }
+    let value = c as i16 - '0' as i16;
+    if !(1..=5).contains(&value) {
+        return Err(ApiError::BadRequest(
+            "invalid difficulty filter (expected 1-5)".to_string(),
+        ));
+    }
+    Ok(Some(value))
+}
+
+/// The resolved state of the `?tag=` filter (Phase 28). The slug is
+/// resolved to its tag id; an unknown slug is a distinct state so the
+/// handler can answer the documented EMPTY page (the Phase 26
+/// favourites-anonymous precedent — a shared URL must never 400-loop the
+/// public browse page) instead of erroring or silently dropping the
+/// filter.
+enum TagFilter {
+    /// Absent/empty — no filter.
+    None,
+    /// A syntactically fine slug that no tag carries — empty page.
+    Unknown,
+    /// A known slug — restrict to its statements.
+    Known(Uuid),
+}
+
+/// Resolve the `?tag=` slug to a tag id (documented decision: SLUGS only —
+/// the `/tags/{slug}` route key; names are not accepted).
+async fn parse_tag_filter(state: &AppState, raw: Option<&str>) -> Result<TagFilter, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(TagFilter::None);
+    };
+    let id = sqlx::query_scalar::<_, Uuid>("SELECT id FROM tags WHERE slug = $1")
+        .bind(raw)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(match id {
+        Some(id) => TagFilter::Known(id),
+        None => TagFilter::Unknown,
+    })
 }
 
 /// Validate the `?favourited=` filter (Phase 26). Absent, empty or
@@ -459,6 +576,13 @@ fn parse_favourited_filter(raw: Option<&str>) -> Result<bool, ApiError> {
 /// must not error the public browse page; the UI shows a sign-in hint
 /// instead), while an authenticated caller's favourites combine with every
 /// other filter. `favourited=false`/absent = no filter; invalid values 400.
+///
+/// Phase 28: `?tag=` (a tag SLUG — the `/tags/{slug}` route key; an unknown
+/// slug answers the documented EMPTY page, the favourites-anonymous
+/// precedent) and `?difficulty=` (1..=5; invalid values 400 — the same
+/// strictness as language/sort) combine with every other filter, and
+/// `?sort=` gains the `difficulty` option (ascending, unset last). Every
+/// summary carries `tags` + `difficulty` (the shared SUMMARY_COLUMNS rule).
 pub async fn list_statements(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -469,6 +593,12 @@ pub async fn list_statements(
     let language = parse_language_filter(query.language.as_deref())?;
     let sort = parse_sort(query.sort.as_deref())?;
     let favourited = parse_favourited_filter(query.favourited.as_deref())?;
+    // Phase 28: the tag + difficulty filters. An UNKNOWN tag slug answers
+    // the documented EMPTY page (the same early-return precedent as the
+    // anonymous-favourites case below — a shared URL must never 400-loop
+    // the public browse page; the UI's empty state offers "clear filters").
+    let tag_filter = parse_tag_filter(&state, query.tag.as_deref()).await?;
+    let difficulty = parse_difficulty_filter(query.difficulty.as_deref())?;
 
     // The favourites filter binds the caller's id (NULL = no filter). An
     // anonymous caller with the filter ON gets the empty page up front —
@@ -491,13 +621,27 @@ pub async fn list_statements(
         None
     };
 
-    // The category/q/language/favourites predicates are ALWAYS present
-    // (nullable binds): an absent q compiles to `ILIKE '%%'`, which matches
-    // every (non-null) title — so the limit/offset placeholders stay fixed
-    // ($5/$6 — the same fixed-placeholder trick the admin list uses). The
-    // favourites bind ($4) comes BEFORE them so both the items query and
-    // the COUNT query bind in placeholder order (sqlx binds positionally —
-    // the count binds $1..$4 only).
+    let tag_id = match tag_filter {
+        TagFilter::None => None,
+        TagFilter::Unknown => {
+            return Ok(Json(Page {
+                items: Vec::new(),
+                page: pagination.page,
+                per_page: pagination.per_page,
+                total: 0,
+            }))
+        }
+        TagFilter::Known(id) => Some(id),
+    };
+
+    // The category/q/language/favourites/tag/difficulty predicates are
+    // ALWAYS present (nullable binds): an absent q compiles to
+    // `ILIKE '%%'`, which matches every (non-null) title — so the
+    // limit/offset placeholders stay fixed ($7/$8 — the same
+    // fixed-placeholder trick the admin list uses). The favourites ($4),
+    // tag ($5) and difficulty ($6) binds come BEFORE them so both the
+    // items query and the COUNT query bind in placeholder order (sqlx
+    // binds positionally — the count binds $1..$6 only).
     let pattern = q
         .as_deref()
         .map(crate::search::escape_ilike_pattern)
@@ -508,10 +652,13 @@ pub async fn list_statements(
                      AND s.title ILIKE '%' || $2 || '%' ESCAPE '\\' \
                      AND ($3::language IS NULL OR s.language = $3) \
                      AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM favorites f \
-                          WHERE f.statement_id = s.id AND f.user_id = $4))";
+                          WHERE f.statement_id = s.id AND f.user_id = $4)) \
+                     AND ($5::uuid IS NULL OR EXISTS (SELECT 1 FROM statement_tags stg \
+                          WHERE stg.statement_id = s.id AND stg.tag_id = $5)) \
+                     AND ($6::smallint IS NULL OR s.difficulty = $6)";
 
     let items = sqlx::query_as::<_, SummaryRow>(&format!(
-        "{}{where_sql} ORDER BY {} LIMIT $5 OFFSET $6",
+        "{}{where_sql} ORDER BY {} LIMIT $7 OFFSET $8",
         summary_select(),
         sort.order_by()
     ))
@@ -519,6 +666,8 @@ pub async fn list_statements(
     .bind(&pattern)
     .bind(language)
     .bind(favourite_user)
+    .bind(tag_id)
+    .bind(difficulty)
     .bind(pagination.limit())
     .bind(pagination.offset())
     .fetch_all(&state.pool)
@@ -531,6 +680,8 @@ pub async fn list_statements(
             .bind(&pattern)
             .bind(language)
             .bind(favourite_user)
+            .bind(tag_id)
+            .bind(difficulty)
             .fetch_one(&state.pool)
             .await
             .map_err(ApiError::internal)?;
@@ -646,6 +797,8 @@ pub async fn get_statement(
         closed_at: row.closed_at,
         closed_reason: row.closed_reason,
         is_favourited,
+        tags: row.tags.0,
+        difficulty: row.difficulty,
     }))
 }
 
@@ -671,8 +824,8 @@ pub async fn create_statement(
 
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
     let id = sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO statements (slug, title, statement_md, language, io_mode, category, curation_status, status, author_id, reference_solutions, generator_source, generator_args)
-         VALUES ($1, $2, $3, $4, $5, 'user_uploaded', 'none', 'draft', $6, $7, $8, $9)
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, category, curation_status, status, author_id, reference_solutions, generator_source, generator_args, difficulty)
+         VALUES ($1, $2, $3, $4, $5, 'user_uploaded', 'none', 'draft', $6, $7, $8, $9, $10)
          RETURNING id",
     )
     .bind(&slug)
@@ -684,6 +837,7 @@ pub async fn create_statement(
     .bind(reference_solutions)
     .bind(&validated.generator_source)
     .bind(validated.generator_args.clone())
+    .bind(validated.difficulty)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -701,10 +855,22 @@ pub async fn create_statement(
         insert_subtask(&mut tx, id, sub).await?;
     }
 
+    // Phase 28: the tag links — the validated names are resolved to ids
+    // (assign-or-create: case-insensitive match, missing tags created) and
+    // linked in the SAME transaction (the statement + its tags commit or
+    // roll back together).
+    if !validated.tag_names.is_empty() {
+        let tag_ids = crate::handlers::tags::resolve_tag_ids(&mut tx, &validated.tag_names).await?;
+        crate::handlers::tags::set_statement_tags(&mut tx, id, &tag_ids).await?;
+    }
+
     // Phase 19: the CREATION BASELINE — revision 1 snapshots the initial
     // state in the same transaction, so the first edit is diffable against
     // it (and curation pinning always has a revision to pin). Lifecycle
-    // fields are not part of the snapshot (Phase 18 handoff).
+    // fields are not part of the snapshot (Phase 18 handoff); tags/
+    // difficulty are Phase 28 metadata OUTSIDE the snapshot's fixed shape
+    // (the revision diff tracks the statement text/subtasks/reference
+    // solutions — documented Phase 28 decision).
     let snapshot = crate::revisions::build_snapshot(&validated);
     crate::revisions::insert_revision(&mut tx, id, caller.id(), &snapshot).await?;
 
@@ -822,6 +988,12 @@ pub async fn get_my_statement(
 ///
 /// The slug is immutable: passing a different slug is a 400.
 ///
+/// Phase 28: `difficulty` + `tags` ride the full-replacement rule — an
+/// omitted/null `difficulty` clears the rating and an omitted/empty `tags`
+/// list clears the tags (the generator_source/reference_solutions stance:
+/// the PUT replaces the whole resource; the authoring form always sends
+/// both fields explicitly).
+///
 /// Phase 17 edit policy:
 ///   * **Supersede, never delete.** The current subtask rows are marked
 ///     `is_current = FALSE` and a fresh set is inserted (`is_current = TRUE`,
@@ -877,7 +1049,7 @@ pub async fn update_my_statement(
 
     if demote {
         sqlx::query(
-            "UPDATE statements SET title = $2, statement_md = $3, language = $4, io_mode = $5, reference_solutions = $6, generator_source = $7, generator_args = $8, category = 'user_uploaded', curation_status = 'none' WHERE id = $1",
+            "UPDATE statements SET title = $2, statement_md = $3, language = $4, io_mode = $5, reference_solutions = $6, generator_source = $7, generator_args = $8, difficulty = $9, category = 'user_uploaded', curation_status = 'none' WHERE id = $1",
         )
         .bind(row.id)
         .bind(&validated.title)
@@ -887,12 +1059,13 @@ pub async fn update_my_statement(
         .bind(reference_solutions)
         .bind(&validated.generator_source)
         .bind(validated.generator_args.clone())
+        .bind(validated.difficulty)
         .execute(&mut *tx)
         .await
         .map_err(ApiError::internal)?;
     } else {
         sqlx::query(
-            "UPDATE statements SET title = $2, statement_md = $3, language = $4, io_mode = $5, reference_solutions = $6, generator_source = $7, generator_args = $8 WHERE id = $1",
+            "UPDATE statements SET title = $2, statement_md = $3, language = $4, io_mode = $5, reference_solutions = $6, generator_source = $7, generator_args = $8, difficulty = $9 WHERE id = $1",
         )
         .bind(row.id)
         .bind(&validated.title)
@@ -902,10 +1075,19 @@ pub async fn update_my_statement(
         .bind(reference_solutions)
         .bind(&validated.generator_source)
         .bind(validated.generator_args.clone())
+        .bind(validated.difficulty)
         .execute(&mut *tx)
         .await
         .map_err(ApiError::internal)?;
     }
+
+    // Phase 28: the tag set is a FULL REPLACEMENT (the PUT replaces the
+    // whole resource — the generator_source stance): the validated names
+    // (trimmed/deduped/capped at authoring validation) are resolved to
+    // ids (assign-or-create) and the links swap in the SAME transaction.
+    // An empty/omitted tag list CLEARS the statement's tags.
+    let tag_ids = crate::handlers::tags::resolve_tag_ids(&mut tx, &validated.tag_names).await?;
+    crate::handlers::tags::set_statement_tags(&mut tx, row.id, &tag_ids).await?;
 
     // Supersede the current set — the rows stay (history), they just stop
     // being current. Must happen BEFORE the inserts: the partial unique
