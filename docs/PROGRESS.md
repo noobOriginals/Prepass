@@ -51,8 +51,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 16 — Operational readiness | ✅ Done | `6ebd70b` |
 | 17 — Statement integrity & edit policy | ✅ Done | `38f4cec` |
 | 18 — Moderation & statement lifecycle | ✅ Done | `e51b6eb` |
+| 19 — Revision history & diffs | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 19 — Revision history & diffs**
+**Next up: Phase 20 — Statement validation, quality lint & reference solutions**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -1742,3 +1743,165 @@ cargo test -p prepass-api --test moderation   # the phase suite alone
   banner); (2) the e2e lifecycle spec's page-1 browse assumption (a run
   creates few statements, so page-1 presence/absence is decisive) — revisit
   if Phase 22 reshapes browse pagination.
+
+### Phase 19 — Revision history & diffs — ✅ Done
+
+**Scope**: every edit recorded and reviewable (roadmap 3) —
+`statement_revisions` table + creation-baseline backfill (migration 0008);
+snapshot written atomically with every edit (inside the Phase 17 supersede
+transaction) and at CREATE (revision 1 = initial state); revision list/detail
+API (author/curator-gated) with server-computed change summaries (structured
+markdown diff + subtask field-level changes + reference-solution diffs);
+curation requests pinned to the reviewed revision with a "changed since last
+review" indicator; author revision-history viewer + curator diff view; e2e
+lifecycle extension.
+
+**Done**
+- **Migration 0008 (additive)** — `statement_revisions` (statement_id FK
+  CASCADE indexed, revision_no per-statement sequence UNIQUE per
+  (statement_id, revision_no), author_id FK RESTRICT, snapshot jsonb NOT
+  NULL, created_at; append-only — no updated_at trigger) + backfill of every
+  pre-existing statement as revision 1 (CURRENT content only — superseded
+  rows excluded; author = statement author, the only available proxy).
+  `curation_requests.revision_no` nullable, **no FK by design** (the pin is
+  a revision number within the request's own statement; revisions die only
+  via statement cascade, which removes the request too). **No lifecycle
+  fields in snapshots** (Phase 18 handoff, stated explicitly per its
+  requirement): revisions record CONTENT only; unpublish/close/reopen create
+  NO revisions; an edit-while-closed persists through a reopen and shows in
+  the diffs. Proven fresh AND on data (staged 0001–0007 → rows → 0008 in
+  `schema.rs`; prod volume upgraded over live data during e2e: 56 revisions
+  / 55 statements, 1 pinned + 12 legacy-NULL requests).
+- **Creation baseline (decision: YES)** — `POST /api/statements` writes
+  revision 1 in the create transaction; every edit appends MAX+1 in the SAME
+  transaction (atomic with the edit — a failed edit rolls the revision back;
+  unique index = race backstop → clear 409). "Every statement has ≥ 1
+  revision" holds uniformly; the first edit is diffable without degradation.
+  "Every edit creates a revision" still holds (edits append 2, 3, …).
+- **Revision API** — `GET /api/author/statements/{slug}/revisions` (plain
+  array, newest-first — revision counts are small, no pagination; per-row
+  server-computed headline, `null` for revision 1; a NO-OP save still
+  records a revision and its empty computed headline degrades to the
+  explicit "No content changes" label — never a blank row) and
+  `GET .../revisions/{n}` (snapshot + change summary vs the previous
+  revision, or vs any earlier one with `?from={m}` — the curation page's
+  "what moved since the reviewed version" across multi-edit drift; invalid
+  from → 400, unknown revision → 404). Authz (existence-hiding): owner;
+  curator/admin AND the statement has ≥ 1 curation request (reviewer scope;
+  moderators deliberately excluded — the exposure class is hidden-subtask
+  data); everyone else 404, anonymous 401.
+- **Change-summary engine (`apps/api/src/revisions.rs`)** — `similar` 3.2.1
+  (dep added; `make audit` clean — similar/bstr carry no advisories) for the
+  line diff; lines compared newline-free (appending a line does not mark
+  the previous last line as changed); STRUCTURED output
+  (`DiffLine {kind: added|removed|unchanged, text}` — never rendered HTML);
+  subtasks matched BY POSITION (Phase 17 restarts positions at 0 on every
+  edit, so position is the stable index; content matching rejected —
+  content is exactly what the diff measures); reference solutions paired BY
+  LANGUAGE (first occurrence per language — they carry no stable id);
+  per-field old → new for kept subtasks; headline ("1 statement field
+  changed, 1 subtask added"). 7 unit tests.
+- **Curation pinning** — submit-for-curation pins `revision_no` = the
+  statement's current revision (in the request-insert transaction); the
+  `CurationRequest` DTO carries `revision_no` (nullable) /
+  `current_revision_no` (always ≥ 1) / `has_newer_revisions` on EVERY request
+  endpoint (submit response, author list, curator inbox, review payload,
+  approve/reject responses). Indicator = `pinned.is_some_and(current >
+  pinned)` → **legacy NULL pins show NO indicator** (documented + tested).
+  Reachable via post-reject edits (pending edits are locked by the Phase 17
+  pending lock — the indicator covers post-decision edits) and post-approval
+  edits (which demote the statement).
+- **Frontend** — `types.ts` in sync (revision DTOs + CurationRequest
+  fields). `RevisionDiffView` (kit + tokens, both themes; RENDERING
+  DECISION: diff-rendered view — added/removed/unchanged lines as escaped
+  text, NO `{@html}`/sanitization surface — chosen over Markdown-rendered
+  old/new: one view shows exactly what moved) + `RevisionHistory` (edit
+  page: list — no/date/author/headline — + lazy per-revision detail expand;
+  refreshes via the new StatementForm `onSaved` callback). Curation review
+  page: "Changed since this review" Alert (reviewed rev N → current rev M) +
+  "View what changed" → cumulative pinned→current diff inline. CurationPanel
+  note on decided requests with newer revisions. No redesigns; Phase
+  13/14/17/18 patterns intact.
+- **Tests** — `tests/revisions.rs` (**13**: baseline revision; sequential
+  numbering + headlines incl. the no-op "No content changes" case; md-diff
+  structure; subtask modified/added/removed + field old→new;
+  reference-solution changed/removed; full authz matrix (owner +
+  curator-of-record OK; stranger / non-reviewer curator / moderator 404;
+  anonymous 401); pin → reject → edit → indicator true → resubmit pins the
+  new revision; legacy NULL pin ⇒ no indicator; snapshot content (hidden
+  data present, lifecycle + `hidden` keys absent); public endpoints never
+  serve snapshots; edit-while-closed creates a revision while
+  close/reopen/unpublish create none; `?from=` cumulative diff + invalid
+  400s) + **2 schema tests** (`migration_0008_backfills_existing_statements`
+  — staged-on-data backfill, superseded rows excluded, snapshot key set,
+  enum labels; **reviewer addition**:
+  `migration_0008_backfilled_snapshot_deserializes_into_the_rust_dto` — the
+  SQL-built snapshot deserializes into the Rust `RevisionSnapshot` on the
+  widest possible content, the true SQL↔Rust contract pin that protects
+  every backfilled statement's revision list/detail from a key rename) +
+  **7 unit tests** (diff structure/edge cases, position matching, language
+  pairing, headline, empty-summary). API suite 180 → **202**, workspace
+  294 → **316** (22 new: 13 + 2 + 7), 0 failed.
+- **E2E** — lifecycle spec extended (cheap + valuable): edit after
+  republish → revision history shows 2 revisions → expand → "1 statement
+  field changed" + title old → new → still submittable to scored.
+  `make e2e` **8/8**.
+
+**Key files**: `migrations/0008_revisions.sql`,
+`apps/api/src/{revisions,models,lib}.rs`,
+`apps/api/src/handlers/{revisions,statements,curation}.rs`,
+`apps/api/tests/{revisions,schema}.rs`,
+`apps/web/src/lib/components/{RevisionDiffView,RevisionHistory,StatementForm,CurationPanel}.svelte`,
+`apps/web/src/routes/author/statements/[slug]/edit/+page.svelte`,
+`apps/web/src/routes/curation/[id]/+page.svelte`, `apps/web/src/lib/types.ts`,
+`apps/e2e/tests/lifecycle.spec.ts`
+
+**Verify by**:
+```sh
+make lint && make test          # 316 cargo tests (revisions 13, schema 10)
+make web-check && make web-test # svelte-check 0/0 + build; 70 vitest
+make e2e                        # 8/8 incl. the lifecycle revision step
+make audit                      # similar 3.2.1 + bstr clean
+cargo test -p prepass-api --test revisions   # the phase suite alone
+```
+
+**Notes / gotchas**
+- **Lifecycle fields are NOT snapshotted** (Phase 18 handoff, stated
+  explicitly per its requirement): no status/category/curation_status/
+  closed_* in `snapshot`; unpublish/close/reopen create NO revisions; an
+  edit made while closed persists through a reopen and shows up in content
+  diffs. A lifecycle transition must never land in a content diff. `hidden`
+  is not snapshotted either (derived: hidden = NOT is_example, a DB
+  constraint).
+- **Hidden-data rule**: snapshots contain hidden-subtask inputs/expected
+  outputs — revision endpoints are author/curator-gated ONLY (same exposure
+  class as the curation review payload); no public endpoint reads the table
+  (pinned by test). Moderators are deliberately NOT in the reviewer set.
+- **`?from=` extension** (beyond the base spec): the detail endpoint diffs
+  against ANY earlier revision — the curation "changed since last review"
+  needs pinned→current across multi-edit drift. Default stays
+  previous-revision. Invalid from → 400.
+- **Position-matching noise** (accepted heuristic): a subtask whose content
+  MOVES between positions shows as cascading "modified" entries (old position
+  vs new content), not a "moved" — position is the only stable index (Phase
+  17 restarts positions per edit). A future content-hash matching pass could
+  refine this; the diff remains correct, just noisier under reordering.
+- **Reference-solution pairing is by language** (first occurrence per
+  language) — solutions carry no stable id; the auto-check contract runs one
+  statement language in practice. Same-language multi-solution lists pair
+  first-to-first.
+- **Snapshot size**: bounded by validation (statement_md ≤ 200 KiB; files ≤
+  256 KiB/subtask ≤ 100 subtasks) — pathological statements could make
+  revisions large; realistic statements are far smaller. Superseded subtask
+  rows already retain the same data (Phase 17), so the worst case ~doubles
+  that table's storage.
+- **Legacy `revision_no IS NULL` requests show NO indicator** (deliberate —
+  no pin to compare against); `current_revision_no` is still exposed (always
+  ≥ 1 under the backfill invariant).
+- **File modes matter**: 0008 + all new sources landed 644 (Phase 17 gotcha).
+- **Phase 20 handoff** — (1) the quality panel (validation + lint +
+  reference timings + revision diff) can reuse `RevisionDiffView` + the
+  `?from=` diff directly; (2) multi-reference-solution authoring (0..5)
+  makes the language pairing worth revisiting (first-to-first may mis-pair
+  same-language edits); (3) the no-op-save "No content changes" headline is
+  the pattern for any future "recorded but unchanged" event.

@@ -41,6 +41,11 @@ redis = { version = "0.32", default-features = false, features = ["tokio-comp", 
 # Phase 16: storage abstraction (trait Storage + LocalDriver) — the uploaded-
 # source key contract and the local-disk driver live here.
 prepass-storage = { path = "../../packages/prepass-storage" }
+# Phase 19: line-level markdown diff for revision change summaries. A
+# well-maintained crate was preferred over hand-rolling a correct diff for
+# arbitrary markdown (up to the 200 KiB validation bound) — see
+# apps/api/src/revisions.rs. `make audit` clean (similar 3.2.1 + bstr).
+similar = "3.2.1"
 
 [dev-dependencies]
 tower = { version = "0.4", features = ["util"] }

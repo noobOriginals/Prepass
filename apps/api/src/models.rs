@@ -663,6 +663,21 @@ pub struct CurationRequest {
     pub reference_solution_passed: Option<bool>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Phase 19: the statement revision this request pinned at submit time —
+    /// the exact version the reviewer sees. NULL for legacy requests created
+    /// before Phase 19 (no pin recorded; the indicator below stays off for
+    /// them — documented behavior).
+    pub revision_no: Option<i32>,
+    /// Phase 19: the statement's CURRENT revision number. Always present —
+    /// every statement carries a revision baseline (migration 0008 backfill
+    /// or the create handler).
+    pub current_revision_no: i32,
+    /// Phase 19 "changed since last review" indicator: true when the
+    /// statement has revisions NEWER than the pinned one. Reachable when
+    /// the author edits after a decision (pending edits are locked by the
+    /// Phase 17 pending lock) and before/without resubmitting. Always false
+    /// for legacy (NULL-pinned) requests.
+    pub has_newer_revisions: bool,
 }
 
 /// The reviewer's full view of a request: the pending statement (text,
@@ -672,6 +687,181 @@ pub struct CurationRequest {
 pub struct CurationRequestDetail {
     pub request: CurationRequest,
     pub statement: AuthorStatement,
+}
+
+// ---------------------------------------------------------------- revisions (Phase 19)
+
+/// One line of the structured markdown diff (Phase 19). The diff is
+/// STRUCTURED, not rendered HTML — the frontend decides how to paint the
+/// lines. `text` carries the line content WITHOUT the trailing newline.
+#[derive(Debug, Clone, Serialize)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffLineKind {
+    Added,
+    Removed,
+    Unchanged,
+}
+
+/// A field-level old → new change (statement-level fields and subtask
+/// fields share this shape). `old`/`new` are JSON values — `null` means the
+/// value was SQL NULL / absent.
+#[derive(Debug, Clone, Serialize)]
+pub struct FieldChange {
+    pub field: String,
+    pub old: Option<serde_json::Value>,
+    pub new: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtaskChangeKind {
+    /// Present only in the new revision.
+    Added,
+    /// Present only in the old revision.
+    Removed,
+    /// Kept subtask (matched by POSITION — see the revisions module docs)
+    /// with at least one changed field.
+    Modified,
+}
+
+/// One subtask's change between two revisions. Subtasks are matched by
+/// POSITION within the statement (Phase 17 restarts positions at 0 on every
+/// edit, so position is the stable index; content matching was rejected —
+/// content is exactly what the diff is measuring).
+#[derive(Debug, Clone, Serialize)]
+pub struct SubtaskChange {
+    pub position: i32,
+    pub kind: SubtaskChangeKind,
+    /// Field-level old → new changes. EMPTY for added/removed subtasks —
+    /// the whole subtask moved, not individual fields.
+    pub fields: Vec<FieldChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReferenceSolutionChangeKind {
+    Added,
+    Removed,
+    Changed,
+}
+
+/// A reference-solution change. Solutions carry no stable id, so they are
+/// paired by LANGUAGE (first occurrence per language — the auto-check
+/// contract runs one language per statement in practice): an unpaired old
+/// solution is removed, an unpaired new one is added, a paired one with a
+/// different source is changed (see the revisions module docs).
+#[derive(Debug, Clone, Serialize)]
+pub struct ReferenceSolutionChange {
+    pub kind: ReferenceSolutionChangeKind,
+    pub language: Language,
+    pub old_source: Option<String>,
+    pub new_source: Option<String>,
+}
+
+/// The server-computed change summary between two revision snapshots —
+/// markdown diff (structured line-level), subtask field-level changes and
+/// reference-solution changes, plus a human headline for the revision list.
+#[derive(Debug, Clone, Serialize)]
+pub struct RevisionChangeSummary {
+    /// Human-readable headline, e.g. "1 statement field changed, 1 subtask
+    /// added" — the revision-list summary.
+    pub headline: String,
+    pub title_changed: bool,
+    pub statement_md_changed: bool,
+    pub language_changed: bool,
+    pub io_mode_changed: bool,
+    /// Old → new for the SMALL statement-level fields (title, language,
+    /// io_mode). `statement_md` is deliberately absent — its old/new would
+    /// double the payload; `md_diff` carries it.
+    pub statement_field_changes: Vec<FieldChange>,
+    /// Structured line-level markdown diff (old → new).
+    pub md_diff: Vec<DiffLine>,
+    pub subtask_changes: Vec<SubtaskChange>,
+    pub subtasks_added: usize,
+    pub subtasks_removed: usize,
+    pub subtasks_modified: usize,
+    /// Total field-level changes across kept (modified) subtasks.
+    pub subtask_field_changes: usize,
+    pub reference_solution_changes: Vec<ReferenceSolutionChange>,
+}
+
+/// One subtask inside a revision snapshot — the full content the review
+/// needs (hidden-subtask inputs/expected outputs included; the snapshot is
+/// only ever served through the author/curator-gated revision endpoints).
+///
+/// `hidden` is deliberately NOT snapshotted — it is derived (`hidden = NOT
+/// is_example`, a DB constraint) and adding it would only invite drift.
+/// Lifecycle fields (status/category/curation/closed_*) are NOT part of a
+/// snapshot either — Phase 18 handoff: revisions record CONTENT only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevisionSubtask {
+    pub position: i32,
+    pub is_example: bool,
+    pub weight: f64,
+    pub io_mode: Option<IoMode>,
+    pub input_text: Option<String>,
+    pub input_files: Option<Vec<FileEntry>>,
+    pub expected_output: Option<String>,
+    pub expected_files: Option<Vec<FileEntry>>,
+    pub time_target_ms: i32,
+    pub time_limit_ms: i32,
+    pub memory_limit_mb: i32,
+    pub comparison: ComparisonType,
+    pub tolerance: Option<f64>,
+    pub evaluator_source: Option<String>,
+    pub evaluator_args: Option<serde_json::Value>,
+}
+
+/// The full content snapshot stored in `statement_revisions.snapshot`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevisionSnapshot {
+    pub title: String,
+    pub statement_md: String,
+    pub language: Language,
+    pub io_mode: IoMode,
+    pub reference_solutions: Vec<ReferenceSolution>,
+    pub subtasks: Vec<RevisionSubtask>,
+}
+
+/// One row of the revision list (GET .../revisions). Revision counts are
+/// small, so the list is a plain array — no pagination.
+#[derive(Debug, Clone, Serialize)]
+pub struct RevisionListItem {
+    pub revision_no: i32,
+    pub author_id: Uuid,
+    pub author_handle: String,
+    pub created_at: DateTime<Utc>,
+    /// Server-computed headline (e.g. "2 statement fields changed, 1 subtask
+    /// added"). `null` for revision 1 — the creation baseline has no
+    /// predecessor to diff against.
+    pub change_headline: Option<String>,
+}
+
+/// One revision with its snapshot and the change summary vs the previous
+/// revision (or vs `?from=` when provided). Author/curator-gated ONLY —
+/// snapshots contain hidden-subtask data.
+#[derive(Debug, Clone, Serialize)]
+pub struct RevisionDetail {
+    pub revision_no: i32,
+    pub author_id: Uuid,
+    pub author_handle: String,
+    pub created_at: DateTime<Utc>,
+    /// The revision immediately before this one (`null` for revision 1).
+    pub previous_revision_no: Option<i32>,
+    /// The full content snapshot — hidden-subtask data included.
+    pub snapshot: RevisionSnapshot,
+    /// Change summary vs `compared_against`. `null` only for revision 1
+    /// without `?from=`.
+    pub change_summary: Option<RevisionChangeSummary>,
+    /// The revision the change summary was computed against (`null` when
+    /// there is none).
+    pub compared_against: Option<i32>,
 }
 
 // ---------------------------------------------------------------- admin (Phase 7)

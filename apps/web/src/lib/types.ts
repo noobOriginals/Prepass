@@ -274,6 +274,16 @@ export interface CurationRequest {
   reference_solution_passed: boolean | null;
   created_at: string;
   updated_at: string;
+  /** Phase 19: the statement revision pinned at submit time (the version the
+   * reviewer saw). NULL for legacy requests created before Phase 19 — the
+   * indicator below stays off for them. */
+  revision_no: number | null;
+  /** Phase 19: the statement's CURRENT revision number (always present). */
+  current_revision_no: number;
+  /** Phase 19 "changed since last review" indicator: true when the statement
+   * has revisions newer than the pinned one (post-decision edits — pending
+   * edits are locked by the Phase 17 pending lock). */
+  has_newer_revisions: boolean;
 }
 
 /** The curator/author review view of a single request: the pending
@@ -281,6 +291,123 @@ export interface CurationRequest {
 export interface CurationRequestDetail {
   request: CurationRequest;
   statement: AuthorStatement;
+}
+
+// ---------------------------------------------------------------- revisions (Phase 19)
+
+export type DiffLineKind = 'added' | 'removed' | 'unchanged';
+
+/** One line of the structured markdown diff. The diff is structured, not
+ * rendered HTML — the frontend paints the lines. `text` carries no trailing
+ * newline. */
+export interface DiffLine {
+  kind: DiffLineKind;
+  text: string;
+}
+
+/** Field-level old → new change (statement-level fields and subtask fields
+ * share this shape). `old`/`new` are JSON values — null means SQL NULL. */
+export interface FieldChange {
+  field: string;
+  old: unknown;
+  new: unknown;
+}
+
+export type SubtaskChangeKind = 'added' | 'removed' | 'modified';
+
+/** One subtask's change between two revisions. Subtasks are matched by
+ * POSITION (Phase 17 restarts positions at 0 on every edit, so position is
+ * the stable index). `fields` is empty for added/removed subtasks. */
+export interface SubtaskChange {
+  position: number;
+  kind: SubtaskChangeKind;
+  fields: FieldChange[];
+}
+
+export type ReferenceSolutionChangeKind = 'added' | 'removed' | 'changed';
+
+/** A reference-solution change — solutions are paired by language (first
+ * occurrence per language; they carry no stable id). */
+export interface ReferenceSolutionChange {
+  kind: ReferenceSolutionChangeKind;
+  language: Language;
+  old_source: string | null;
+  new_source: string | null;
+}
+
+/** The server-computed change summary between two revision snapshots. */
+export interface RevisionChangeSummary {
+  /** Human headline, e.g. "1 statement field changed, 1 subtask added". */
+  headline: string;
+  title_changed: boolean;
+  statement_md_changed: boolean;
+  language_changed: boolean;
+  io_mode_changed: boolean;
+  /** Old → new for the small statement-level fields (title, language,
+   * io_mode). statement_md is absent — md_diff carries it. */
+  statement_field_changes: FieldChange[];
+  md_diff: DiffLine[];
+  subtask_changes: SubtaskChange[];
+  subtasks_added: number;
+  subtasks_removed: number;
+  subtasks_modified: number;
+  subtask_field_changes: number;
+  reference_solution_changes: ReferenceSolutionChange[];
+}
+
+/** One subtask inside a revision snapshot — the full content the review
+ * needs (hidden-subtask data included; served author/curator-gated only). */
+export interface RevisionSubtask {
+  position: number;
+  is_example: boolean;
+  weight: number;
+  io_mode: IoMode | null;
+  input_text: string | null;
+  input_files: FileEntry[] | null;
+  expected_output: string | null;
+  expected_files: FileEntry[] | null;
+  time_target_ms: number;
+  time_limit_ms: number;
+  memory_limit_mb: number;
+  comparison: ComparisonType;
+  tolerance: number | null;
+  evaluator_source: string | null;
+  evaluator_args: unknown;
+}
+
+/** The full content snapshot of a revision. Lifecycle fields are
+ * deliberately absent (Phase 18 handoff: revisions record content only). */
+export interface RevisionSnapshot {
+  title: string;
+  statement_md: string;
+  language: Language;
+  io_mode: IoMode;
+  reference_solutions: ReferenceSolution[];
+  subtasks: RevisionSubtask[];
+}
+
+/** One row of the revision list (newest first). */
+export interface RevisionListItem {
+  revision_no: number;
+  author_id: string;
+  author_handle: string;
+  created_at: string;
+  /** Server-computed headline; null for revision 1 (the creation baseline
+   * has no predecessor to diff against). */
+  change_headline: string | null;
+}
+
+/** One revision with its snapshot + the change summary vs the previous
+ * revision (or vs `?from=` when provided). Author/curator-gated only. */
+export interface RevisionDetail {
+  revision_no: number;
+  author_id: string;
+  author_handle: string;
+  created_at: string;
+  previous_revision_no: number | null;
+  snapshot: RevisionSnapshot;
+  change_summary: RevisionChangeSummary | null;
+  compared_against: number | null;
 }
 
 // ---------------------------------------------------------------- admin (Phase 7)

@@ -173,7 +173,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: `POST /api/author/statements/{slug}/unpublish` (owner; published→draft, curation untouched); admin + moderator `GET /api/admin/statements?q=&status=` (paginated), `POST …/close` (reason; sets close fields; audit event), `POST …/reopen` (clears; audit event); approving a request on an unpublished statement → clear 409 + curator banner; frontend author-list status chips + unpublish, admin "Statements" tab (search/close/reopen), results-page closed banner (owner access retained).
   - Acceptance: authz tests green (moderator close OK, plain user 403); closed statements vanish from browse and reject new submissions while owners keep results access.
 
-- [ ] **Phase 19 — Revision history & diffs**
+- [x] **Phase 19 — Revision history & diffs**
   - Goal: every edit recorded and reviewable (roadmap 3).
   - Deliverables: `statement_revisions` table (statement_id, revision_no, author_id, snapshot jsonb — title/md/language/io_mode/reference_solutions + subtasks array, created_at); snapshot written on every edit; `curation_requests.revision_no` pins a request to the reviewed version; revision list/detail API (author/curator) with server-computed change summary (md diff + subtask field-level changes); UI revision viewers for authors/curators + "changed since last review" indicator on curation requests.
   - Acceptance: every edit creates a revision; authors/curators browse + diff; curation pinned to a revision; tests green.

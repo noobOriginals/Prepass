@@ -19,6 +19,7 @@ pub mod models;
 pub mod pagination;
 pub mod queue;
 pub mod rate_limit;
+pub mod revisions;
 pub mod state;
 pub mod storage;
 pub mod validation;
@@ -144,6 +145,16 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/author/statements/{slug}/unpublish",
             post(handlers::statements::unpublish_my_statement),
+        )
+        // Revision history (Phase 19) — author/curator gated ONLY: the
+        // snapshots contain hidden-subtask data (see handlers/revisions.rs).
+        .route(
+            "/api/author/statements/{slug}/revisions",
+            get(handlers::revisions::list_revisions),
+        )
+        .route(
+            "/api/author/statements/{slug}/revisions/{n}",
+            get(handlers::revisions::get_revision),
         )
         // Every unknown /api path still answers with a JSON error.
         .route("/api/{*rest}", any(api_not_found));

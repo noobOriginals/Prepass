@@ -66,11 +66,15 @@
     // Phase 17: the edit page locks the form while a curation request is
     // pending (the API answers a PUT with 409 then); `locked` surfaces the
     // lock in the UI instead of letting the author hit the 409.
-    locked = false
+    locked = false,
+    // Phase 19: fired after a successful edit-mode save — the edit page
+    // bumps its revision-history refresh counter from it.
+    onSaved = undefined
   }: {
     mode: 'create' | 'edit';
     statement?: AuthorStatement | null;
     locked?: boolean;
+    onSaved?: () => void;
   } = $props();
 
   let title = $state('');
@@ -232,6 +236,7 @@
         });
         saved = true;
         setTimeout(() => (saved = false), 4000);
+        onSaved?.();
       }
     } catch (e) {
       error = e instanceof Error ? e.message : 'Submission failed';

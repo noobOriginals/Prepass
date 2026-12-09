@@ -91,6 +91,11 @@ struct RequestRow {
     reference_solution_passed: Option<bool>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    /// Phase 19: the revision pinned at submit time (NULL for legacy rows).
+    revision_no: Option<i32>,
+    /// Phase 19: the statement's current revision (correlated subquery —
+    /// every statement has a revision baseline, so this is always >= 1).
+    current_revision_no: i32,
 }
 
 // ---------------------------------------------------------------- helpers
@@ -125,6 +130,14 @@ fn request_row_to_dto(row: &RequestRow) -> CurationRequest {
         reference_solution_passed: row.reference_solution_passed,
         created_at: row.created_at,
         updated_at: row.updated_at,
+        revision_no: row.revision_no,
+        current_revision_no: row.current_revision_no,
+        // Phase 19 indicator: the statement moved on since this request's
+        // pinned version. Legacy (NULL-pinned) requests carry no pin → the
+        // indicator stays off (documented behavior).
+        has_newer_revisions: row
+            .revision_no
+            .is_some_and(|pinned| row.current_revision_no > pinned),
     }
 }
 
@@ -133,7 +146,9 @@ const REQUEST_SELECT: &str = "
            cr.submitter_id, u.handle AS submitter_handle,
            cr.reviewer_id, ru.handle AS reviewer_handle,
            cr.decision, cr.note, cr.decided_at, cr.reference_solution_passed,
-           cr.created_at, cr.updated_at
+           cr.created_at, cr.updated_at, cr.revision_no,
+           (SELECT COALESCE(MAX(sr.revision_no), 0)
+              FROM statement_revisions sr WHERE sr.statement_id = s.id) AS current_revision_no
     FROM curation_requests cr
     JOIN statements s ON s.id = cr.statement_id
     JOIN users u ON u.id = cr.submitter_id
@@ -251,12 +266,19 @@ pub async fn submit_curation_request(
     // Capture the prior curation status so a failed enqueue can restore it.
     let previous_status = row.curation_status;
 
-    // The request row and the statement flip are one atomic unit.
+    // The request row and the statement flip are one atomic unit. Phase 19:
+    // the request ALSO pins the statement's current revision — the exact
+    // version the reviewer will see. (The subquery returns NULL only when
+    // the statement has no revisions at all, which the migration-0008
+    // backfill + create-baseline invariant rules out; the nullable column
+    // absorbs it defensively.)
     let request_id = {
         let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
         let request_id = sqlx::query_scalar::<_, Uuid>(
-            "INSERT INTO curation_requests (statement_id, submitter_id, decision) \
-             VALUES ($1, $2, 'pending') RETURNING id",
+            "INSERT INTO curation_requests (statement_id, submitter_id, decision, revision_no) \
+             VALUES ($1, $2, 'pending', \
+                     (SELECT MAX(revision_no) FROM statement_revisions WHERE statement_id = $1)) \
+             RETURNING id",
         )
         .bind(row.id)
         .bind(caller.id())

@@ -5,8 +5,14 @@
   import { api, ApiError, getToken, isSessionRedirectStarted } from '#lib/api';
   import { me } from '#lib/auth';
   import Markdown from '#lib/components/Markdown.svelte';
+  import RevisionDiffView from '#lib/components/RevisionDiffView.svelte';
   import { Alert, Badge, Button, Card, Textarea } from '#lib/components/ui';
-  import type { AuthorStatement, CurationRequestDetail, CurationDecision } from '#lib/types';
+  import type {
+    AuthorStatement,
+    CurationRequestDetail,
+    CurationDecision,
+    RevisionDetail
+  } from '#lib/types';
 
   let id = $derived(page.params.id as string);
 
@@ -24,8 +30,18 @@
   // Reference solutions — explicit, spoiler-guarded (same stance as the public pages).
   let showReference = $state(false);
 
+  // Phase 19 "changed since last review": the statement moved on since this
+  // request's pinned revision (post-decision edits — pending edits are locked
+  // by the Phase 17 pending lock). The reviewer can open the diff of exactly
+  // what moved between the reviewed version and the current one.
+  let sinceDiff = $state<RevisionDetail | null>(null);
+  let sinceDiffLoading = $state(false);
+  let sinceDiffError = $state<string | null>(null);
+  let showSinceDiff = $state(false);
+
   const stmt = $derived(detail?.statement ?? null);
   const request = $derived(detail?.request ?? null);
+  const hasNewerRevisions = $derived(request?.has_newer_revisions === true);
 
   async function load() {
     try {
@@ -87,6 +103,33 @@
 
   function confirmRevealReference() {
     showReference = confirm('Reveal the reference solutions? These reveal the expected approach.');
+  }
+
+  // Phase 19: fetch the cumulative diff between the pinned (reviewed)
+  // revision and the statement's current revision — `?from=` makes the
+  // comparison base explicit, so multi-edit drift shows as ONE diff.
+  async function loadSinceDiff() {
+    if (!request || !stmt || sinceDiffLoading) return;
+    sinceDiffError = null;
+    sinceDiffLoading = true;
+    try {
+      sinceDiff = await api<RevisionDetail>(
+        `/author/statements/${stmt.slug}/revisions/${request.current_revision_no}?from=${request.revision_no}`
+      );
+    } catch (e) {
+      sinceDiffError = e instanceof Error ? e.message : 'Failed to load the revision diff';
+    } finally {
+      sinceDiffLoading = false;
+    }
+    showSinceDiff = true;
+  }
+
+  function toggleSinceDiff() {
+    if (showSinceDiff) {
+      showSinceDiff = false;
+      return;
+    }
+    void loadSinceDiff();
   }
 
   function formatDate(iso: string): string {
@@ -163,6 +206,34 @@
     <Alert tone="warning" title="Statement unpublished since review">
       The author unpublished this statement while the request was pending — republish
       required to approve. Rejecting with feedback still works.
+    </Alert>
+  {/if}
+
+  {#if hasNewerRevisions && request}
+    <Alert tone="warning" title="Changed since this review">
+      The statement has newer revisions than the version pinned to this request —
+      reviewed revision {request.revision_no}, current revision {request.current_revision_no}.
+      (The statement is locked while this request is pending; this indicator covers
+      edits made after a decision.)
+      <div class="since-diff-actions">
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={sinceDiffLoading}
+          onclick={toggleSinceDiff}
+        >
+          {sinceDiffLoading ? 'Loading…' : showSinceDiff ? 'Hide changes' : 'View what changed'}
+        </Button>
+      </div>
+      {#if showSinceDiff}
+        <div class="since-diff-body">
+          {#if sinceDiffError}
+            <Alert tone="danger">{sinceDiffError}</Alert>
+          {:else if sinceDiff}
+            <RevisionDiffView summary={sinceDiff.change_summary} />
+          {/if}
+        </div>
+      {/if}
     </Alert>
   {/if}
 
@@ -402,5 +473,16 @@
     display: flex;
     gap: var(--space-2);
     flex-wrap: wrap;
+  }
+  .since-diff-actions {
+    margin-top: var(--space-2);
+  }
+  .since-diff-body {
+    margin-top: var(--space-3);
+    background: var(--color-surface);
+    border: 1px solid var(--color-warning-border);
+    border-radius: var(--radius-lg);
+    padding: var(--space-3);
+    color: var(--color-text);
   }
 </style>

@@ -6,6 +6,7 @@
   import { getToken } from '#lib/auth';
   import StatementForm from '#lib/components/StatementForm.svelte';
   import CurationPanel from '#lib/components/CurationPanel.svelte';
+  import RevisionHistory from '#lib/components/RevisionHistory.svelte';
   import { Alert, Badge, Button } from '#lib/components/ui';
   import type { AuthorStatement } from '#lib/types';
 
@@ -14,6 +15,9 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let busy = $state(false);
+  // Phase 19: bumped after every successful save so the revision history
+  // re-loads (the edit records a revision with every save).
+  let revisionTick = $state(0);
 
   // Phase 17 edit policy (mirrors the API rules):
   //   * pending curation locks the statement — the form is disabled and the
@@ -151,7 +155,13 @@
 
   <div class="edit-stack">
     <CurationPanel statement={stmt} />
-    <StatementForm mode="edit" statement={stmt} locked={curationPending} />
+    <StatementForm
+      mode="edit"
+      statement={stmt}
+      locked={curationPending}
+      onSaved={() => revisionTick++}
+    />
+    <RevisionHistory slug={slug} refresh={revisionTick} />
   </div>
 {/if}
 

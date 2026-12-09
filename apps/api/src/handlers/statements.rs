@@ -453,6 +453,13 @@ pub async fn create_statement(
         insert_subtask(&mut tx, id, sub).await?;
     }
 
+    // Phase 19: the CREATION BASELINE — revision 1 snapshots the initial
+    // state in the same transaction, so the first edit is diffable against
+    // it (and curation pinning always has a revision to pin). Lifecycle
+    // fields are not part of the snapshot (Phase 18 handoff).
+    let snapshot = crate::revisions::build_snapshot(&validated);
+    crate::revisions::insert_revision(&mut tx, id, caller.id(), &snapshot).await?;
+
     tx.commit().await.map_err(ApiError::internal)?;
 
     let row = load_own_statement(&state, &caller, &slug).await?;
@@ -669,6 +676,17 @@ pub async fn update_my_statement(
     for sub in &validated.subtasks {
         insert_subtask(&mut tx, row.id, sub).await?;
     }
+
+    // Phase 19: the revision snapshot joins the SAME transaction — the
+    // revision write is atomic with the edit it records (a failed edit rolls
+    // the revision back with everything else). Revision numbering is
+    // per-statement: MAX(revision_no) + 1, unique-index-guarded.
+    //
+    // LOCKSTEP NOTE (Phase 17): the supersede/insert sequence above is
+    // mirrored by apps/worker/tests/edit_preservation.rs; the revision
+    // insert is additive (it touches neither table) and needs no mirror.
+    let snapshot = crate::revisions::build_snapshot(&validated);
+    crate::revisions::insert_revision(&mut tx, row.id, caller.id(), &snapshot).await?;
 
     tx.commit().await.map_err(ApiError::internal)?;
 

@@ -68,7 +68,31 @@ test('statement lifecycle: publish → unpublish → vanishes → republish → 
   await rowAgain.getByRole('button', { name: 'Publish', exact: true }).click();
   await expect(rowAgain.locator('.stmt-badges')).toContainText('published');
 
+  // ---- 5b. Phase 19: an edit records a revision — the author's revision
+  // history (edit page) shows the creation baseline + this edit, and the
+  // expanded detail diffs them (title change: old → new).
+  await page.goto(`/author/statements/${identity.slug}/edit`);
+  const editedTitle = `${identity.title} edited`;
+  await page.getByLabel('Title').fill(editedTitle);
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.getByText('Saved — changes are live.')).toBeVisible();
+
+  await expect(
+    page.getByRole('heading', { name: 'Revision history' })
+  ).toBeVisible();
+  await expect(page.getByRole('button', { name: /Revision 2/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Revision 1/ })).toBeVisible();
+
+  await page.getByRole('button', { name: /Revision 2/ }).click();
+  const revisionDetail = page.locator('.revision-detail');
+  await expect(revisionDetail).toBeVisible();
+  await expect(revisionDetail).toContainText('1 statement field changed');
+  await expect(revisionDetail).toContainText('Statement fields');
+  await expect(revisionDetail).toContainText(editedTitle);
+
   // ---- 6. back in browse + still submittable -------------------------------
+  // (The title now carries the " edited" suffix — the browse filter matches
+  // on the unique identity.title prefix, which the edited title contains.)
   await page.goto('/statements');
   await page.getByRole('tab', { name: 'User-created' }).click();
   const card = page.locator('a.card-link').filter({ hasText: identity.title }).first();

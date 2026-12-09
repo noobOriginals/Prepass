@@ -102,6 +102,12 @@
           <strong>Approved ✓</strong> The curator approved this statement.
         </Alert>
       {/if}
+      {#if latest.has_newer_revisions && latest.decision !== 'pending'}
+        <p class="muted panel-meta">
+          Note: the statement has newer revisions than this request (Phase 19 revision
+          history) — resubmit so the reviewer sees the current version.
+        </p>
+      {/if}
     {:else}
       <p class="muted panel-note">
         Submit this statement for curation: the reference solution is run against all subtasks in a
