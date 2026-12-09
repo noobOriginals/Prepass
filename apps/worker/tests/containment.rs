@@ -9,7 +9,10 @@
 //! `SANDBOX_RUNTIME=runsc` after installing gVisor.
 //!
 //! Probes:
-//!   1. fork bomb → killed/contained by the pids cap (`--pids-limit`)
+//!   1. fork bomb → runc: contained by the pids cap (`--pids-limit`);
+//!      runsc: crash isolation (sentry-level crash per gvisor#2490 — the
+//!      pids cap is not enforced end-to-end) + worker resilience (a trivial
+//!      submission judged immediately afterwards still scores 100)
 //!   2. memory hog → OOM → verdict `memory_limit_exceeded` under both
 //!      runtimes (under runsc this also exercises the peak-memory fallback —
 //!      see docs/SECURITY.md §memory)
@@ -119,40 +122,21 @@ fn stdin_spec(weight: f64) -> SubtaskSpec {
 }
 
 // ------------------------------------------------------------------
-// 1. Fork bomb → pids cap
+// 1. Fork bomb → runc: pids cap · runsc: crash isolation + resilience
 // ------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fork_bomb_is_contained_by_pids_cap() {
-    if !containment_available() {
-        eprintln!("skipping fork_bomb_is_contained_by_pids_cap");
-        return;
-    }
-    let Some(db) = TestDb::new().await else {
-        eprintln!("skipping fork_bomb_is_contained_by_pids_cap (no DATABASE_URL)");
-        return;
-    };
-    let storage = storage_tmpdir();
-    // The fixture forks until fork(2) fails (EAGAIN/ENOSPC once the cgroup
-    // pids cap is hit), with each child sleeping so pids accumulate — then
-    // SIGKILLs and reaps EVERY child before printing, so no task lingers on
-    // any runtime (under runc the pid-namespace teardown would kill them on
-    // init exit anyway; under gVisor the sandbox may outlive the parent —
-    // deterministic teardown keeps the probe honest on both). If the cap
-    // holds, the program observes the fork failure within a small budget and
-    // prints "contained"; a sandbox without an effective pids cap would keep
-    // forking past the budget and print "runaway".
-    //
-    // Runtime note (research 2026-12-09, CI run 48189283499): gVisor does
-    // not document end-to-end enforcement of Docker's --pids-limit, and a
-    // gVisor maintainer states sentry does not enforce the process count
-    // (gvisor/gvisor#2490 — fork-bomb workloads under runsc + pids-limit are
-    // reported to panic host-side rather than return clean EAGAIN; still
-    // reproducible on late-2026 releases, i.e. our CI pin 20261207.0). The
-    // strict expectation below is therefore expected to hold under runc; the
-    // runsc verdict (diagnostics in the failure path) decides how that
-    // branch is calibrated — see docs/SECURITY.md §3/§9.
-    let bomb = "\
+/// The fork-bomb fixture (shared by both runtime branches): forks until
+/// fork(2) fails (EAGAIN/ENOSPC once the cgroup pids cap is hit), with each
+/// child sleeping so pids accumulate — then SIGKILLs and reaps EVERY child
+/// before printing, so no task lingers on any runtime (under runc the
+/// pid-namespace teardown would kill them on init exit anyway; under gVisor
+/// the sandbox may outlive the parent — deterministic teardown keeps the
+/// probe honest on both). If the cap holds, the program observes the fork
+/// failure within a small budget and prints "contained"; a sandbox without
+/// an effective pids cap would keep forking past the budget and print
+/// "runaway".
+fn fork_bomb_fixture() -> &'static str {
+    "\
 import os, signal, time
 children = []
 count = 0
@@ -179,23 +163,60 @@ for pid in children:
     except OSError:
         pass
 print('contained' if capped else 'runaway')
-";
-    let spec = SubtaskSpec {
+"
+}
+
+fn bomb_spec() -> SubtaskSpec {
+    SubtaskSpec {
         input_text: Some("".to_string()),
         expected_output: Some("contained".to_string()),
         time_target_ms: 1_000,
         time_limit_ms: 20_000,
         memory_limit_mb: 512,
         ..stdin_spec(1.0)
+    }
+}
+
+/// runc branch — STRICT: the host cgroup pids cap must make fork(2) fail
+/// within the budget, so the fixture prints "contained" → verdict `correct`,
+/// aggregate 100. This is the pids-cap containment guarantee
+/// (docs/SECURITY.md §3); the assertion is deliberately unchanged from the
+/// first round and must never be weakened for runc.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_bomb_is_contained_by_pids_cap() {
+    if !containment_available() {
+        eprintln!("skipping fork_bomb_is_contained_by_pids_cap");
+        return;
+    }
+    if runtime_for_tests() != "runc" {
+        eprintln!(
+            "skipping fork_bomb_is_contained_by_pids_cap (the strict pids-cap assertion \
+             is the runc branch; runsc is covered by \
+             fork_bomb_runsc_crash_isolation_and_worker_resilience)"
+        );
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping fork_bomb_is_contained_by_pids_cap (no DATABASE_URL)");
+        return;
     };
-    let seeded = seed_submission(&db.pool, &storage, "python", "stdin", bomb, &[spec]).await;
+    let storage = storage_tmpdir();
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        fork_bomb_fixture(),
+        &[bomb_spec()],
+    )
+    .await;
 
     let outcome =
         match process_submission(&db.pool, &test_config(storage), seeded.submission_id).await {
             Ok(o) => o,
             Err(e) => panic!(
                 "the bomb run must complete (a pipeline error would mean a containment \
-             failure): runtime={} error={}",
+                 failure): runtime={} error={}",
                 runtime_for_tests(),
                 e
             ),
@@ -250,6 +271,201 @@ print('contained' if capped else 'runaway')
          fork failed before the budget): runtime={} diff_summary={:?}",
         runtime_for_tests(),
         r.diff_summary
+    );
+
+    db.cleanup().await;
+}
+
+/// runsc branch — CONTAINMENT-BY-TERMINATION + WORKER RESILIENCE.
+///
+/// CI data (run 48191084063, gVisor pin 20261207.0): under runsc the bomb
+/// does NOT produce a clean pids-cap EAGAIN — fork pressure terminates the
+/// sandbox via a sentry-level crash (verdict `runtime_error`, "exit code 2",
+/// ~1.6 s, no output), consistent with gvisor/gvisor#2490 (open, unfixed;
+/// gVisor does not document end-to-end enforcement of --pids-limit, and a
+/// maintainer states sentry does not enforce the process count). The
+/// containment property under runsc is therefore CRASH ISOLATION: the
+/// container dies, and the host, the worker pipeline and every subsequent
+/// run are unaffected. Asserted here:
+///   a. the crashed run finalizes normally (process_submission Ok + scored);
+///   b. the verdict is a terminal containment outcome — and `correct` can
+///      only mean the fixture printed "contained" (exact-match comparison);
+///      a "runaway" would be `wrong_answer`, deliberately NOT in the set;
+///   c. no lingering artifacts (staging run dir removed; no containers left);
+///   d. RESILIENCE (the real property): a trivial submission judged
+///      immediately afterwards scores 100 — the sandbox crash left the
+///      worker/Docker in a working state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_bomb_runsc_crash_isolation_and_worker_resilience() {
+    if !containment_available() {
+        eprintln!("skipping fork_bomb_runsc_crash_isolation_and_worker_resilience");
+        return;
+    }
+    if runtime_for_tests() != "runsc" {
+        eprintln!(
+            "skipping fork_bomb_runsc_crash_isolation_and_worker_resilience (runtime is \
+             '{}', not runsc)",
+            runtime_for_tests()
+        );
+        return;
+    }
+    let Some(db) = TestDb::new().await else {
+        eprintln!(
+            "skipping fork_bomb_runsc_crash_isolation_and_worker_resilience (no DATABASE_URL)"
+        );
+        return;
+    };
+    let storage = storage_tmpdir();
+    let config = test_config(storage.clone());
+    let seeded = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        fork_bomb_fixture(),
+        &[bomb_spec()],
+    )
+    .await;
+
+    // (a) the worker pipeline survives the sandbox crash and finalizes the
+    //     run with a verdict.
+    let outcome = match process_submission(&db.pool, &config, seeded.submission_id).await {
+        Ok(o) => o,
+        Err(e) => panic!(
+            "the worker pipeline must survive a sandbox crash (run finalization failed): \
+             runtime={} error={}",
+            runtime_for_tests(),
+            e
+        ),
+    };
+    assert!(
+        outcome.scored,
+        "the crashed run must still be finalized with a verdict: runtime={}",
+        runtime_for_tests()
+    );
+
+    let results = fetch_results(&db.pool, seeded.submission_id).await;
+    assert_eq!(
+        results.len(),
+        1,
+        "expected one subtask result: runtime={}",
+        runtime_for_tests()
+    );
+    let r = &results[0];
+    eprintln!(
+        "fork-bomb probe (runsc crash isolation): runtime={} verdict={} score={} aggregate={} time_ms={:?} memory_kb={:?} memory_ok={} diff_summary={:?}",
+        runtime_for_tests(),
+        r.verdict,
+        r.score,
+        outcome.aggregate_pct,
+        r.time_ms,
+        r.memory_kb,
+        r.memory_ok,
+        r.diff_summary
+    );
+
+    // (b) terminal containment outcome. `correct` would require the fixture's
+    //     "contained" output (exact-match comparison against expected);
+    //     "runaway" output would be `wrong_answer` — not in the set.
+    assert!(
+        [
+            "runtime_error",
+            "time_limit_exceeded",
+            "memory_limit_exceeded",
+            "correct"
+        ]
+        .contains(&r.verdict.as_str()),
+        "verdict must be a terminal containment outcome — diagnostics: \
+         runtime={} verdict={} score={} time_ms={:?} memory_kb={:?} memory_ok={} \
+         diff_summary={:?}",
+        runtime_for_tests(),
+        r.verdict,
+        r.score,
+        r.time_ms,
+        r.memory_kb,
+        r.memory_ok,
+        r.diff_summary
+    );
+    if r.verdict == "correct" {
+        assert!(
+            r.diff_summary.is_none(),
+            "a 'correct' verdict means the fixture printed 'contained' (exact match) — \
+             diff_summary must be empty, got {:?}",
+            r.diff_summary
+        );
+        assert!(
+            (outcome.aggregate_pct - 100.0).abs() < 0.5,
+            "aggregate was {} with verdict 'correct': runtime={}",
+            outcome.aggregate_pct,
+            runtime_for_tests()
+        );
+    } else {
+        assert!(
+            outcome.aggregate_pct == 0.0,
+            "a terminal-kill verdict must score 0, aggregate was {}: runtime={}",
+            outcome.aggregate_pct,
+            runtime_for_tests()
+        );
+    }
+
+    // (c) no lingering artifacts: the staging run dir is removed (StagingGuard
+    //     drop) and run_sandbox removed the container (best-effort rm -f —
+    //     assert it actually happened for this run's containers).
+    let run_dir = std::path::Path::new(&config.staging_dir)
+        .join(format!("prepass-judging-{}", seeded.submission_id));
+    assert!(
+        !run_dir.exists(),
+        "the crashed run's staging dir must be cleaned up: {}",
+        run_dir.display()
+    );
+    let prefix = format!("prepass-{}-", &seeded.submission_id.to_string()[..8]);
+    if let Ok(out) = std::process::Command::new("docker")
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            &format!("name={prefix}"),
+            "--format",
+            "{{.Names}}",
+        ])
+        .output()
+    {
+        let lingering = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(
+            lingering.is_empty(),
+            "lingering containers after the crashed run: {lingering}"
+        );
+    }
+
+    // (d) RESILIENCE — the real containment property under runsc: the crash
+    //     must leave the worker/Docker in a working state. Judge a trivial
+    //     submission immediately afterwards through the same pipeline.
+    let trivial_spec = SubtaskSpec {
+        input_text: Some("".to_string()),
+        expected_output: Some("ok".to_string()),
+        time_target_ms: 500,
+        time_limit_ms: 10_000,
+        memory_limit_mb: 256,
+        ..stdin_spec(1.0)
+    };
+    let trivial = seed_submission(
+        &db.pool,
+        &storage,
+        "python",
+        "stdin",
+        "print('ok')",
+        &[trivial_spec],
+    )
+    .await;
+    let trivial_outcome = process_submission(&db.pool, &config, trivial.submission_id)
+        .await
+        .expect("the worker pipeline must survive the previous sandbox crash");
+    assert!(
+        (trivial_outcome.aggregate_pct - 100.0).abs() < 0.5,
+        "post-crash run scored {} — a sandbox crash must leave the worker/Docker in a \
+         working state: runtime={}",
+        trivial_outcome.aggregate_pct,
+        runtime_for_tests()
     );
 
     db.cleanup().await;

@@ -92,20 +92,29 @@ containment suites under `SANDBOX_RUNTIME=runsc` on every push.
   leave headroom (same caveat as runc's docker-spawn overhead). Tracked for
   Phase 11's timing work.
 - **pids cap** — under runc the pids cap is the host cgroup's `pids.max`,
-  enforced by the kernel. Under gVisor there is **no official documentation
-  confirming end-to-end enforcement of Docker's `--pids-limit`**: a gVisor
-  maintainer has stated that sentry does not enforce the process count
-  (gvisor/gvisor#2490), and fork-bomb-style workloads under runsc +
-  pids-limit are reported to panic host-side rather than return a clean
-  `EAGAIN` on `fork(2)` — the issue is still open and reproducible on
-  late-2026 releases (verified 2026-12-09 against the CI pin
-  `20261207.0`; note gVisor PR #17501, merged 2026-11-13, fixed bugs in
-  gVisor's own cgroup `pids.max` *emulation*, which is a separate mechanism
-  from the OCI `linux.resources.pids` mapping). The containment suite's
-  fork-bomb probe therefore carries rich diagnostics (runtime + verdict +
-  diff_summary) so the runsc behaviour is calibrated by CI data, not
-  assumed; the strict "fork fails within budget → `correct`" expectation is
-  the runc guarantee.
+  enforced by the kernel: a fork bomb gets a clean `EAGAIN`/`ENOSPC` from
+  `fork(2)` and the containment suite asserts this strictly (verdict
+  `correct`, fixture prints `contained`). Under gVisor (CI pin
+  `20261207.0`) the pids cap is **not enforced end-to-end**, and the
+  observed containment mechanism is **crash isolation**: CI run
+  48191084063 shows fork pressure terminating the sandbox via a
+  sentry-level crash (verdict `runtime_error`, "exit code 2", ~1.6 s, no
+  output) — consistent with gvisor/gvisor#2490 (open, unfixed:
+  fork-bomb-style workloads under runsc + pids-limit crash host-side rather
+  than returning a clean `EAGAIN`; a gVisor maintainer has stated sentry
+  does not enforce the process count; still reproducible on late-2026
+  releases; note gVisor PR #17501, merged 2026-11-13, fixed bugs in
+  gVisor's own cgroup `pids.max` *emulation* — a separate mechanism from
+  the OCI `linux.resources.pids` mapping). The runsc containment property
+  is therefore: **the container dies, and the host, the worker pipeline and
+  every subsequent run are unaffected** — verified by the resilience run in
+  `fork_bomb_runsc_crash_isolation_and_worker_resilience` (a trivial
+  submission judged immediately after the crashed run still scores 100).
+  Pids-cap containment remains a runc property. **Recommendation:** runsc
+  remains the recommended runtime for public deployments (syscall filtering
+  + sentry isolation); fork-bomb DoS behaviour under runsc is a known
+  upstream gap (gvisor#2490) — it is contained (crash isolation), but not
+  gracefully limited.
 
 ## 4. Seccomp
 
@@ -199,7 +208,12 @@ The memory gate (`peak > limit` or OOM-killed → verdict
 Consequences (documented, not bugs):
 
 - Under runtimes without peak files, the `memory_kb` column is NULL for
-  killed runs; the *verdict* is still correct via the fallback.
+  killed runs; the *verdict* is still correct via the fallback. **Observed
+  under runsc** (pin `20261207.0`, CI run 48191084063): the peak probe
+  finds no cgroup files at all, so *reported* memory is degraded
+  (`memory_kb=None` on every runsc run) — the OOM *gate* still enforces
+  correctly via the exit-137/OOMKilled fallback (proven: the memory-hog
+  probe passes under runsc in CI).
 - The lower-bound files (current usage) can under-report peak; they can never
   let a truly over-limit run pass unkillled, because the cgroup enforces the
   limit (the program is OOM-killed → verdict from step 2/3).
@@ -295,7 +309,8 @@ runtime via `SANDBOX_RUNTIME`:
 
 | Probe | Mechanism asserted | Expected |
 |---|---|---|
-| Fork bomb (forks until `fork(2)` fails; children sleep; parent SIGKILLs + reaps every child before printing — deterministic teardown on any runtime) | `--pids-limit 256` | contained within a small fork budget → verdict `correct` (strict guarantee under runc; the runsc branch is calibrated by CI diagnostics — §3) |
+| Fork bomb — runc (strict) | `--pids-limit 256` (host cgroup `pids.max`) | fork(2) fails within the budget → fixture prints `contained` → verdict `correct`, aggregate 100 |
+| Fork bomb — runsc (crash isolation + resilience) | sentry-level sandbox termination under fork pressure (gvisor#2490 — the pids cap is not enforced end-to-end; §3) | run finalized (verdict ∈ {`runtime_error`, `time_limit_exceeded`, `memory_limit_exceeded`, `correct`} — `correct` only with `contained` output, never `runaway`), staging dir + containers cleaned up, **and** a trivial submission judged immediately afterwards scores 100 (worker/Docker unaffected) |
 | Memory hog (400 MB vs 96 MB limit) | memory limit + OOM verdict (both runtimes; §5 fallback) | `memory_limit_exceeded`, score 0 |
 | Disk filler (writes 1 MiB files in a loop; test cap 16 MB) | staging disk watchdog | run **failed** with a disk-limit detail |
 | Network probe (TCP connect 1.1.1.53:53 + DNS) | `--network none` | both channels fail → `correct` |
