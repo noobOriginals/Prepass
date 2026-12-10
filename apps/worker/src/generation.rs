@@ -888,8 +888,30 @@ async fn run_generator_seed(
 /// Read a text file, returning None when it exceeds `cap` bytes (a bounded
 /// read — cap+1 bytes max). Missing file ⇒ Some("") (the wrapper always
 /// creates stdout.txt on a completed run).
+///
+/// Phase 34 (review finding 2): never follow symlinks. The run dir is a HOST
+/// path, and a malicious generator (author-provided, runs sandboxed on
+/// "Generate tests") can symlink its own stdout.txt capture the same way a
+/// submission can — the raw `File::open` this guards FOLLOWED the symlink, and
+/// by read-back the container is gone, so the target resolved against the
+/// WORKER's filesystem view; the content would flow into the candidate subtask
+/// inputs (which surface in the authoring form). A symlinked capture is
+/// tampering: fail the seed with a clear reason. (The generator's *stderr*
+/// read was already guarded — `read_text_file` → `read_capped`.) Pinned by
+/// `read_bounded_text_refuses_symlinks`.
 fn read_bounded_text(path: &std::path::Path, cap: u64) -> Result<Option<String>, JudgeError> {
     use std::io::Read;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(JudgeError::Staging(format!(
+                "refusing to read generator output {}: it is a symlink (tampering?)",
+                path.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(String::new())),
+        Err(e) => return Err(JudgeError::Io(e)),
+        Ok(_) => {}
+    }
     let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(String::new())),
@@ -1102,5 +1124,49 @@ mod tests {
         assert!(record.time_limit_ms >= 10_000);
         assert!(record.memory_limit_mb >= 2048);
         assert_eq!(record.comparison, crate::models::ComparisonType::Exact);
+    }
+
+    /// Phase 34 (review finding 2): `read_bounded_text` must REFUSE symlinks —
+    /// a symlinked generator capture (stdout.txt) fails the seed cleanly
+    /// instead of following the link to the worker's filesystem view (the
+    /// content would flow into the candidate subtask inputs). A regular file
+    /// reads; a missing file is Some("") (the wrapper always creates it).
+    #[test]
+    fn read_bounded_text_refuses_symlinks() {
+        let dir = std::env::temp_dir().join(format!("prepass-gen-read-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A regular file reads.
+        let real = dir.join("stdout.txt");
+        std::fs::write(&real, b"42\n").unwrap();
+        assert_eq!(
+            read_bounded_text(&real, 1000).unwrap(),
+            Some("42\n".to_string()),
+            "a regular capture must read"
+        );
+        // A missing file ⇒ Some("") (the documented absent-file shape).
+        let missing = dir.join("missing.txt");
+        assert_eq!(
+            read_bounded_text(&missing, 1000).unwrap(),
+            Some(String::new()),
+            "a missing capture is Some(\"\")"
+        );
+
+        #[cfg(unix)]
+        {
+            let host_root =
+                std::env::temp_dir().join(format!("prepass-host-gen-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&host_root).unwrap();
+            let decoy = host_root.join("secret.txt");
+            std::fs::write(&decoy, b"SECRET\n").unwrap();
+            let link = dir.join("linked.txt");
+            std::os::unix::fs::symlink(&decoy, &link).unwrap();
+            let err = read_bounded_text(&link, 1000).unwrap_err();
+            assert!(
+                matches!(err, JudgeError::Staging(_)),
+                "a symlinked capture must fail the seed as Staging: {err:?}"
+            );
+            std::fs::remove_dir_all(&host_root).ok();
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

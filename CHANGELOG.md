@@ -13,14 +13,11 @@ established the app; **0.2.0 = the v2 roadmap (phases 9–34**, recorded in
 `docs/PLAN.md` §9**)** — reliable judging infrastructure, problem-setting,
 better curation, community, competitive programming, and the security track.
 
-## [Unreleased]
-
-## [0.2.0] — Unreleased
+## [0.2.0] — 2026-12-10
 
 The v2 roadmap (phases 9–34), organised by the six roadmap categories of
-`docs/PLAN.md` §9.2. Phases 9–33 have shipped (phase 33 — first-run &
-release hygiene — is this entry); phase 34 (the final security review) is
-the last step completing the release.
+`docs/PLAN.md` §9.2. All phases have shipped (phase 34 — the security review
+& final verification — closes the release).
 
 ### Added — reliable judging infrastructure (phases 9–12)
 
@@ -140,10 +137,16 @@ the last step completing the release.
 - **`docs/SECURITY.md`** — threat model, isolation tiers (runc vs runsc),
   residual risks, disclosure policy, operator checklist; `make audit`
   (cargo audit + pnpm audit) as a CI gate; Dependabot.
-- Phase 34 (the release's closing step — in progress at this writing): the
-  authz matrix across every endpoint × role, hidden-data leak scans for all
-  DTOs, CSP hash verification in the production build, and the final gate
-  run.
+- **Security review & final verification** (phase 34 — the release's closing
+  step) — the authz matrix across every endpoint × role (table-driven, with a
+  route-coverage pin against the router), hidden-data leak scans for all v2
+  DTOs + the seeded surfaces (the response-body scan pattern reused), CSP hash
+  verification in the production build (`make smoke`), the dependency-audit +
+  gVisor CI verification, the `SECURITY.md` threat-model update (the v2
+  application surfaces) + the finalized disclosure policy, **every worker-side
+  output read-back path made symlink-safe and capped** (closing the Phase 9
+  deferred finding — output collection, the capture readers, the evaluator
+  prep, the generator + compiler captures), and the full gate run.
 
 ### Also in this release (platform & operations)
 
@@ -220,5 +223,5 @@ The original roadmap (phases 0–8) — the MVP that established the app.
   guide (`docs/DEPLOY.md`), the end-to-end smoke test, the security review
   pass.
 
-<!-- Version-comparison links: add them when the release tags exist
-     (e.g. [0.2.0]: https://github.com/noobOriginals/Prepass/releases/tag/v0.2.0). -->
+[0.2.0]: https://github.com/noobOriginals/Prepass/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/noobOriginals/Prepass/releases/tag/v0.1.0

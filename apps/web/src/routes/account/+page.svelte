@@ -41,6 +41,11 @@
   // server owns validity — this mirror only saves a round-trip.
   const HANDLE_PATTERN = /^[a-zA-Z0-9_]{3,32}$/;
   const PASSWORD_MIN_LEN = 8; // the seed/registration policy
+  // The server's CAP (handlers/auth.rs PASSWORD_MAX_LEN — the argon2 crate's
+  // hard limit; the server 400s above it). Phase 34: mirror it client-side so
+  // the form never sends a payload the server is guaranteed to reject (the
+  // ≥8 floor was already mirrored; the cap was the gap).
+  const PASSWORD_MAX_LEN = 72;
 
   onMount(() => {
     if (!getToken()) {
@@ -94,6 +99,10 @@
     passwordError = null;
     if (newPassword.length < PASSWORD_MIN_LEN) {
       passwordError = `Password must be at least ${PASSWORD_MIN_LEN} characters`;
+      return;
+    }
+    if (newPassword.length > PASSWORD_MAX_LEN) {
+      passwordError = `Password must be at most ${PASSWORD_MAX_LEN} characters`;
       return;
     }
     passwordBusy = true;
@@ -232,6 +241,7 @@
             type="password"
             required
             minlength={PASSWORD_MIN_LEN}
+            maxlength={PASSWORD_MAX_LEN}
             autocomplete="new-password"
             disabled={passwordBusy}
           />

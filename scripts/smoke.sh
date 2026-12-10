@@ -41,6 +41,48 @@ case "$SPA_BODY" in
 esac
 echo "  served the built SPA ✓"
 
+# Phase 34: the CSP hash verification IN THE PRODUCTION BUILD — the stack's
+# API serves the container-built SPA with STATIC_DIR set, so the hashed
+# inline boot script (Phase 10) must be active: script-src carries the
+# 'sha256-…' source expressions and 'unsafe-inline' is gone. The deep check
+# recomputes every inline script's hash independently (the same algorithm
+# the API uses — sha256 + base64 over the entity-decoded bytes the browser
+# hashes) and asserts the header covers each one. (The local-build unit pin
+# lives in apps/api/tests/csp.rs; this is the production-stack verification.)
+step "verifying the CSP hash in the production build"
+CSP_HEADER="$(curl -fsS -D - -o /dev/null "$BASE_URL/" | tr -d '\r' \
+  | grep -i '^content-security-policy:' | head -1 | sed 's/^[^:]*: *//')"
+[ -n "$CSP_HEADER" ] || fail "no Content-Security-Policy header on /"
+case "$CSP_HEADER" in
+  *"script-src 'self' 'sha256-"*) ;;
+  *) fail "script-src must carry the hashed boot script (Phase 10): $CSP_HEADER" ;;
+esac
+# Scope the 'unsafe-inline' check to the script-src DIRECTIVE — style-src
+# legitimately keeps 'unsafe-inline' (SvelteKit's inline styles; the csp.rs
+# module never drops it). Only script-src must shed it once the boot scripts
+# are hashed.
+SCRIPT_SRC="$(printf '%s' "$CSP_HEADER" | tr ';' '\n' | grep -i '^[[:space:]]*script-src' | head -1)"
+case "$SCRIPT_SRC" in
+  *"'unsafe-inline'"*) fail "script-src must drop 'unsafe-inline' for the built SPA: $SCRIPT_SRC" ;;
+esac
+curl -fsS "$BASE_URL/" | python3 -c '
+import sys, hashlib, base64, re, html
+html_text = sys.stdin.read()
+csp = sys.argv[1]
+# Only the BARE <script> tags are inline (the external module script carries
+# attributes and rides script-src '"'"'self'"'"' — never hashed).
+scripts = re.findall(r"<script>(.*?)</script>", html_text, re.S)
+if not scripts:
+    sys.exit("no inline <script> found in the served index.html")
+for src in scripts:
+    decoded = html.unescape(src)  # the browser hashes the decoded text
+    h = base64.b64encode(hashlib.sha256(decoded.encode()).digest()).decode()
+    if f"sha256-{h}" not in csp:
+        sys.exit(f"inline boot script not covered by the CSP hash: sha256-{h}")
+print(f"  {len(scripts)} inline script(s) — all covered by the CSP hash")
+' "$CSP_HEADER" || fail "CSP hash verification failed"
+echo "  CSP hash verified in the production build ✓"
+
 step "registering a fresh user ($EMAIL)"
 REGISTER="$(curl -fsS -X POST "$BASE_URL/api/auth/register" \
   -H 'Content-Type: application/json' \

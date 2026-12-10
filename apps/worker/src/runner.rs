@@ -295,9 +295,26 @@ fn visit(root: &Path, dir: &Path, collection: &mut Collection) -> Result<(), Jud
         let entry = entry.map_err(|e| JudgeError::Staging(e.to_string()))?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
+        // Phase 34 (the Phase 9 deferred finding): the staging dir is a HOST
+        // path, and a sandbox program can leave a symlink whose ABSOLUTE
+        // target resolves against the HOST filesystem once the worker reads
+        // it back (the container is gone — nothing can write between the
+        // check and the read, so there is no TOCTOU window). The entry's own
+        // file type (from the directory entry — it does NOT follow symlinks,
+        // unlike `path.is_dir()`/`path.is_file()`) decides: a symlink is
+        // SKIPPED — never recursed into, never read. Symlinked outputs are
+        // anomalous (the wrapper's artifacts and legitimate outputs are
+        // regular files); skipping them makes the comparison see them as
+        // missing (a sane wrong_answer) instead of reading host files.
+        let file_type = entry
+            .file_type()
+            .map_err(|e| JudgeError::Staging(e.to_string()))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
             visit(root, &path, collection)?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             let rel = path.strip_prefix(root).unwrap_or(&path);
             let rel_str = rel
                 .to_string_lossy()
@@ -357,6 +374,22 @@ pub(crate) fn read_text_file_checked(path: &Path, cap_bytes: usize) -> Result<St
 
 fn read_capped(path: &Path, cap: usize) -> Result<Vec<u8>, JudgeError> {
     use std::io::Read;
+    // Phase 34 (the Phase 9 deferred finding): never follow symlinks — the
+    // staging dir is a HOST path, and a sandbox program can pre-create a
+    // capture file (stdout.txt/stderr.txt) as a symlink whose ABSOLUTE target
+    // resolves against the HOST filesystem at read-back time. A symlinked
+    // capture is tampering: fail the run (Staging is PERMANENT — retrying
+    // cannot fix it) instead of reading host files. The container is gone by
+    // read-back, so nothing can write between this check and the open (no
+    // TOCTOU window).
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| JudgeError::Staging(format!("stat {}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(JudgeError::Staging(format!(
+            "refusing to read {}: it is a symlink (sandbox tampering?)",
+            path.display()
+        )));
+    }
     let file = std::fs::File::open(path)
         .map_err(|e| JudgeError::Staging(format!("read {}: {e}", path.display())))?;
     let mut buf = Vec::new();
@@ -1033,6 +1066,34 @@ fn expected_files_map(st: &SubtaskRecord) -> Result<BTreeMap<String, Vec<u8>>, J
     Ok(out)
 }
 
+/// Copy the run's stdout/stderr captures into the evaluator's submission dir
+/// (the stdin-mode eval prep).
+///
+/// Phase 34 (review finding 1): both reads go through [`read_capped`] — the
+/// run dir is a HOST path, and the program can `unlink` + `symlink` its own
+/// capture mid-run (the seccomp profile allows unlink/symlink/unlinkat/
+/// symlinkat); the raw `std::fs::read` this replaces FOLLOWED the symlink, and
+/// by read-back the container is gone, so the target resolved against the
+/// WORKER's filesystem view — including other users' submission sources in the
+/// storage volume. The copied bytes then sat in the evaluator's staging, where
+/// an author-controlled evaluator could exfiltrate them via `reason` →
+/// `diff_summary` → the results DTO. The guarded reader NEVER FOLLOWS a
+/// symlink (refusing it) and ALWAYS CAPS the read (the raw read was uncapped).
+/// The lenient skip-on-error semantics are preserved: a symlinked / oversized
+/// / missing capture is simply not copied (the evaluator grades what is
+/// there). Pinned by `evaluator_prep_does_not_follow_symlinked_captures`.
+fn copy_captures_for_evaluator(sub_dir: &Path, submission_out: &Path) -> Result<(), JudgeError> {
+    if let Ok(bytes) = read_capped(&sub_dir.join("stdout.txt"), MAX_OUTPUT_FILE_BYTES as usize) {
+        std::fs::write(submission_out.join("output.txt"), bytes)
+            .map_err(|e| JudgeError::Resource(e.to_string()))?;
+    }
+    if let Ok(bytes) = read_capped(&sub_dir.join("stderr.txt"), MAX_OUTPUT_FILE_BYTES as usize) {
+        std::fs::write(submission_out.join("stderr.txt"), bytes)
+            .map_err(|e| JudgeError::Resource(e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// Stage the expected outputs + evaluator script and run the evaluator in a
 /// fresh sandbox (same limits). Returns a graded [`ComparisonResult`] —
 /// Phase 23: evaluator INFRASTRUCTURE failures (timeout, non-zero exit,
@@ -1060,15 +1121,9 @@ async fn run_custom_evaluator(
     create_writable_dir(&submission_out)?;
     match io {
         IoMode::Stdin => {
-            let src = sub_dir.join("stdout.txt");
-            if let Ok(bytes) = std::fs::read(&src) {
-                std::fs::write(submission_out.join("output.txt"), bytes)
-                    .map_err(|e| JudgeError::Resource(e.to_string()))?;
-            }
-            if let Ok(bytes) = std::fs::read(sub_dir.join("stderr.txt")) {
-                std::fs::write(submission_out.join("stderr.txt"), bytes)
-                    .map_err(|e| JudgeError::Resource(e.to_string()))?;
-            }
+            // Phase 34 (review finding 1): route the capture copy through the
+            // guarded reader — see `copy_captures_for_evaluator`.
+            copy_captures_for_evaluator(sub_dir, &submission_out)?;
         }
         IoMode::Files => {
             let produced = collect_files(&sub_dir.join("output"))?;
@@ -1344,5 +1399,194 @@ mod tests {
         // behaviour — a change to the constant must be a deliberate edit.
         const { assert!(TLE_TOLERANCE_MS > 0) };
         const { assert!(TLE_TOLERANCE_MS < 1000) }; // default JUDGE_KILL_GRACE_MS
+    }
+
+    // ---- Phase 34: the symlink-safe output read-back (the Phase 9 deferred
+    // ---- finding — a sandbox program can leave a symlink in the staging
+    // ---- dir whose ABSOLUTE target resolves against the HOST filesystem at
+    // ---- read-back time).
+
+    /// `collect_files` SKIPS symlinks — a symlinked file is never read and a
+    /// symlinked directory is never recursed into (the host target stays
+    /// unread). Regular files collect as before.
+    #[test]
+    fn collect_files_skips_symlinks() {
+        let dir =
+            std::env::temp_dir().join(format!("prepass-symlink-test-{}", uuid::Uuid::new_v4()));
+        let sub = dir.join("out");
+        std::fs::create_dir_all(&sub).unwrap();
+        // A regular file (collects).
+        std::fs::write(sub.join("real.txt"), b"real output\n").unwrap();
+        // A symlink to a file OUTSIDE the staging dir (the "host" target —
+        // a SEPARATE temp dir standing in for the host filesystem; the point
+        // is it must NEVER be read).
+        let host_root = std::env::temp_dir().join(format!("prepass-host-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&host_root).unwrap();
+        let host_target = host_root.join("host-secret.txt");
+        std::fs::write(&host_target, b"HOST SECRET\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&host_target, sub.join("evil.txt")).unwrap();
+        // A symlink to a DIRECTORY outside the staging dir (must not recurse).
+        let host_dir = host_root.join("host-dir");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::write(host_dir.join("nested.txt"), b"NESTED HOST SECRET\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&host_dir, sub.join("evil-dir")).unwrap();
+
+        let collected = collect_files(&dir).unwrap();
+        let keys: Vec<&String> = collected.keys().collect();
+        assert!(
+            collected.contains_key("out/real.txt"),
+            "the regular file must collect: {keys:?}"
+        );
+        assert!(
+            !collected.contains_key("out/evil.txt"),
+            "a symlinked file must never be collected: {keys:?}"
+        );
+        assert!(
+            !collected.values().any(|v| v.starts_with(b"HOST SECRET")),
+            "the symlink target's content must never be read"
+        );
+        assert!(
+            !collected
+                .values()
+                .any(|v| v.starts_with(b"NESTED HOST SECRET")),
+            "a symlinked directory must never be recursed into"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&host_root).ok();
+    }
+
+    /// `read_capped` REFUSES symlinks (a Staging error — permanent, never
+    /// retried) and reads regular files normally.
+    #[test]
+    fn read_capped_refuses_symlinks() {
+        let dir =
+            std::env::temp_dir().join(format!("prepass-symlink-read-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("stdout.txt");
+        std::fs::write(&real, b"hello\n").unwrap();
+        assert_eq!(read_capped(&real, 100).unwrap(), b"hello\n");
+
+        #[cfg(unix)]
+        {
+            let host_root =
+                std::env::temp_dir().join(format!("prepass-host2-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&host_root).unwrap();
+            let host_target = host_root.join("host-secret.txt");
+            std::fs::write(&host_target, b"HOST SECRET\n").unwrap();
+            let link = dir.join("linked.txt");
+            std::os::unix::fs::symlink(&host_target, &link).unwrap();
+            let err = read_capped(&link, 100).unwrap_err();
+            assert!(
+                matches!(err, JudgeError::Staging(_)),
+                "a symlinked capture must fail as Staging: {err:?}"
+            );
+            // A MISSING file still answers the absent-file Staging error (the
+            // lenient reader's empty-string path is unchanged).
+            let missing = dir.join("missing.txt");
+            assert!(matches!(
+                read_capped(&missing, 100),
+                Err(JudgeError::Staging(_))
+            ));
+            std::fs::remove_dir_all(&host_root).ok();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The capture readers (`.peakmem` / `.etime`) treat a symlinked capture
+    /// as ABSENT (None — the documented OOM/timing fallbacks still apply)
+    /// instead of following it to the host filesystem.
+    #[test]
+    fn peak_and_etime_readers_ignore_symlinked_captures() {
+        let dir =
+            std::env::temp_dir().join(format!("prepass-symlink-capture-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A regular .peakmem reads.
+        std::fs::write(dir.join(".peakmem"), b"4096\n").unwrap();
+        assert_eq!(crate::docker::read_peak_memory_bytes(&dir), Some(4096));
+
+        #[cfg(unix)]
+        {
+            let host_root =
+                std::env::temp_dir().join(format!("prepass-host3-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&host_root).unwrap();
+            let host_target = host_root.join("host-value.txt");
+            std::fs::write(&host_target, b"999999\n").unwrap();
+            // Replace .peakmem with a symlink → the reader must answer None
+            // (never read the host target).
+            std::fs::remove_file(dir.join(".peakmem")).unwrap();
+            std::os::unix::fs::symlink(&host_target, dir.join(".peakmem")).unwrap();
+            assert_eq!(
+                crate::docker::read_peak_memory_bytes(&dir),
+                None,
+                "a symlinked .peakmem must be treated as absent"
+            );
+            // Same for .etime.
+            std::os::unix::fs::symlink(&host_target, dir.join(".etime")).unwrap();
+            assert_eq!(
+                crate::docker::read_program_time_ms(&dir),
+                None,
+                "a symlinked .etime must be treated as absent"
+            );
+            std::fs::remove_dir_all(&host_root).ok();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Phase 34 (review finding 1): the evaluator-prep stdin copy must NEVER
+    /// follow a symlinked capture. The program can `unlink` + `symlink` its
+    /// own stdout.txt mid-run; by read-back the container is gone, so a raw
+    /// read would resolve the target against the WORKER's filesystem view
+    /// (including other users' submission sources) and copy it into the
+    /// evaluator's staging — where an author-controlled evaluator could
+    /// exfiltrate it. The guarded reader refuses the symlink: the decoy's
+    /// content is NEVER copied (the lenient skip leaves output.txt absent),
+    /// while a regular capture still copies.
+    #[test]
+    fn evaluator_prep_does_not_follow_symlinked_captures() {
+        let dir = std::env::temp_dir().join(format!("prepass-eval-prep-{}", uuid::Uuid::new_v4()));
+        let sub_dir = dir.join("sub");
+        let submission_out = dir.join("submission");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&submission_out).unwrap();
+        // The decoy "host" file — stands in for another user's submission
+        // source in the storage volume (the exfiltration target).
+        let host_root =
+            std::env::temp_dir().join(format!("prepass-host-eval-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&host_root).unwrap();
+        let decoy = host_root.join("secret.txt");
+        std::fs::write(&decoy, b"OTHER USER'S SECRET\n").unwrap();
+        // The symlinked capture (the program's tampering) + a regular capture.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&decoy, sub_dir.join("stdout.txt")).unwrap();
+        std::fs::write(sub_dir.join("stderr.txt"), b"some stderr\n").unwrap();
+
+        copy_captures_for_evaluator(&sub_dir, &submission_out).unwrap();
+
+        // The symlinked stdout.txt was refused — output.txt was never written.
+        assert!(
+            !submission_out.join("output.txt").exists(),
+            "a symlinked stdout.txt must not be copied (output.txt must stay absent)"
+        );
+        // The regular stderr.txt still copies.
+        assert_eq!(
+            std::fs::read(submission_out.join("stderr.txt")).unwrap(),
+            b"some stderr\n",
+            "a regular capture must still copy"
+        );
+        // Belt-and-braces: NO file in the submission dir carries the decoy.
+        for entry in std::fs::read_dir(&submission_out).unwrap() {
+            let path = entry.unwrap().path();
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                !bytes.starts_with(b"OTHER USER'S SECRET"),
+                "the decoy content leaked into {}",
+                path.display()
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&host_root).ok();
     }
 }

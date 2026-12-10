@@ -1,8 +1,10 @@
 # Prepass — Security & Sandbox Isolation
 
-This document is the security record for Phase 9 (sandbox hardening, gVisor
-support, containment). It covers the threat model, the isolation tiers
-(`runc` vs `runsc`/gVisor), the defense-in-depth layers every sandbox run
+This document is the security record for the project: Phase 9 (sandbox
+hardening, gVisor support, containment) and the Phase 34 security review (the
+v2 application-surface threat model below, the disclosure policy finalization,
+and the final gate verification). It covers the threat model, the isolation
+tiers (`runc` vs `runsc`), the defense-in-depth layers every sandbox run
 gets, the known fallbacks and why they exist, residual risks, the containment
 test suite, the dependency-audit gate, the disclosure policy, and an operator
 checklist.
@@ -26,10 +28,10 @@ API host, never in the worker process itself.
 | Asset | Protected by |
 |---|---|
 | The Docker host (kernel, other containers, other users' data) | Container isolation (namespace/cap/seccomp tier, §3–§4) |
-| Host filesystem outside the run's staging dir | Read-only rootfs + single bind mount + non-root uid |
+| Host filesystem outside the run's staging dir | Read-only rootfs + single bind mount + non-root uid; the worker-side output read-back is **symlink-safe** (§1.2, Phase 34) |
 | Host network / internal services (Postgres, Redis, queue) | `--network none` per container |
 | Other submissions in flight | Per-run staging dirs, per-run containers, unique names |
-| Hidden subtask data / expected outputs | Never staged into the sandbox beyond the inputs the run needs; never served to the frontend (API-level guarantees, out of scope here) |
+| Hidden subtask data / expected outputs | Never staged into the sandbox beyond the inputs the run needs; never served to the frontend (API-level guarantees — the Phase 34 leak scans §1.1 prove them across every v2 surface) |
 | Worker availability (queue liveness, disk, memory) | Time limit kill, pids cap, memory limit + swap off, staging disk watchdog (§6), compile/evaluator time budgets |
 | Supply chain (dependencies, base images) | Digest-pinned sandbox images, `make audit` gate, Dependabot (§8) |
 
@@ -42,6 +44,58 @@ escape from the container. The attacker does **not** assume root on the host.
 worker process holds the Docker socket and is therefore host-root-equivalent —
 this is irreducible for a socket-driven judge and is listed under residual
 risks (§7).
+
+### 1.1 The v2 application surfaces (API level)
+
+The v2 roadmap (phases 9–34) added community + competitive surfaces on top of
+the MVP. Their threat model is API-level (no new untrusted-code execution —
+the judge is unchanged):
+
+| Surface | Threat | Control |
+|---|---|---|
+| Discussions, curation comments (phases 24/27) | Stored XSS via markdown bodies | The Phase 13 sanitized renderer is the only `{@html}` sink (grep-pinned); bodies are stored verbatim, never HTML. Rate-limited (cooldown + daily cap). Report/flag flow into the moderator/admin queue; soft-delete retracts the body. |
+| Reports (phase 27) | Queue abuse / DoS | One report per (user, comment) (the UNIQUE constraint); moderator/admin-only queue. |
+| Profiles (phase 25) | Private-data exposure | Public fields only, built explicitly (the id never reaches the DTO); the leak scans (§1.1 below) pin it. |
+| Collections, contests, practice sessions (phases 26/30/31) | Visibility bypass / IDOR | Private resources 404 for non-owners (existence hidden — the repo-wide convention); owner/creator/admin mutations role-gated; the authz matrix (§1.1) pins every endpoint × role. |
+| Leaderboards (phase 29) | Privacy (ranking exposure) / timing | Per-user `leaderboard_opt_out` honored (self/admin views excepted); per-run timing is the submitter's own (no cross-user exposure, §7.5). |
+| Tags, difficulty (phase 28) | Vocabulary abuse | Assign-or-create with bounded names/caps; public read-only vocabulary. |
+| All public DTOs | Hidden-subtask / reference-data leak | The Phase 34 leak scans (§1.1) reuse the response-body scan pattern (recursive key-set + value-level fragment) across every v2 surface + the seeded content. |
+
+**The Phase 34 verification artifacts** (this phase's deliverables):
+- the **authz matrix** — every endpoint × every role
+  (`apps/api/tests/phase34_authz.rs`, with the route-coverage pin);
+- the **hidden-data leak scans** — all v2 DTO surfaces + the seeded surfaces
+  (`apps/api/tests/phase34_leaks.rs`);
+- the **CSP hash verification in the production build** (the `make smoke`
+  step + `apps/api/tests/csp.rs`).
+
+### 1.2 Worker-side output read-back is symlink-safe (Phase 34)
+
+The staging dir is a **host** path, and a sandbox program (or an author-supplied
+generator) can leave a symlink in it whose *absolute* target resolves against
+the **host** filesystem once the worker reads the run's outputs back (the
+container is gone by then — `run_sandbox` removes it before every capture
+read). The Phase 9 deferred finding described exactly this attack class; Phase
+34 owns the fix and **closes the class** — every host-side read-back path is
+now guarded. The complete inventory:
+
+| Path | Guard | Behaviour on a symlink |
+|---|---|---|
+| `collect_files` / `visit` (files-mode output collection) | decides on the **directory entry's own file type** (which does not follow symlinks, unlike `path.is_dir()`/`path.is_file()`) | a symlinked file is skipped, a symlinked directory is never recursed into — the comparison sees them as missing (a sane `wrong_answer`) |
+| `read_capped` (the stdout/stderr capture reader — scoring, diff summaries, the evaluator's stdout/stderr tails) | `symlink_metadata` check before opening | **refused** with a permanent `Staging` error (tampering — retrying cannot fix it); the read is also **capped** |
+| `copy_captures_for_evaluator` (the stdin-mode evaluator prep — copies the run's captures into the evaluator's staging) | routes both reads through `read_capped` (Phase 34 review finding 1 — the raw read this replaced followed symlinks **and was uncapped**) | the symlinked capture is **not copied** (lenient skip) — the evaluator grades what is there; the host target is never read |
+| `.peakmem` / `.etime` capture readers (`docker.rs`) | `symlink_metadata` check | treated as **absent** (the documented OOM / wall-time fallbacks still apply) |
+| `read_bounded_text` (the generator's stdout capture — `generation.rs`) | `symlink_metadata` check (Phase 34 review finding 2 — the raw `File::open` this replaced followed symlinks) | **fails the seed** with a clear `Staging` reason (the content would otherwise flow into the candidate subtask inputs) |
+| the generator's *stderr* capture | already routed through `read_text_file` → `read_capped` | refused (as above) |
+| `.compiler_stderr` (`compile.rs`) | `symlink_metadata` check (Phase 34 review finding 3 — defense-in-depth; not exploitable today, no code execution in the compile phase) | treated as **absent** (the empty tail), matching the read's lenient semantics |
+| `dir_size_bytes` (the staging disk-watchdog walk — `docker.rs`) | lstat-based since Phase 9 (`symlink_metadata` per entry — it never follows a link, so a symlink loop cannot hang the walk) | a symlinked entry contributes **nothing** (its target is never stat'd or followed); a size monitor, not a content read-back — listed so the inventory is literally complete. Pinned by `dir_size_counts_files_and_ignores_symlink_loops` + `dir_size_missing_dir_is_zero` |
+
+The container is gone by read-back, so nothing can write between the check and
+the read — there is no TOCTOU window. Pinned by the worker unit tests
+(`runner::tests::collect_files_skips_symlinks`, `read_capped_refuses_symlinks`,
+`peak_and_etime_readers_ignore_symlinked_captures`,
+`evaluator_prep_does_not_follow_symlinked_captures`,
+`generation::tests::read_bounded_text_refuses_symlinks`).
 
 ## 2. Defense in depth (every sandbox container)
 
@@ -275,8 +329,9 @@ Honest list — what this design does **not** protect against:
    CI to catch regressions.
 8. **Supply chain.** Digest-pinned images + `make audit` + Dependabot reduce
    but do not eliminate risk (a pinned image can still carry a 0-day; an
-   unadvisored dependency can still be malicious). Phase 34 re-runs the full
-   security review.
+   unadvisored dependency can still be malicious). The Phase 34 security
+   review ran the full gate suite (audit green — only the tracked
+   chrono-unmaintained warning, §8) and the authz/leak-scan artifacts above.
 
 ## 8. Dependency audits & supply chain
 
@@ -329,20 +384,42 @@ make test-judging                              # runc (default)
 SANDBOX_RUNTIME=runsc make test-judging        # gVisor (CI: judging-runsc job)
 ```
 
-## 10. Disclosure policy
+## 10. Disclosure policy (final — 0.2.0)
 
-Prepass is early-stage software; there is no bug-bounty programme yet. If you
-find a security vulnerability:
+This is Prepass's disclosure policy as of the **0.2.0** release (finalized in
+the Phase 34 security review). Prepass is early-stage software; there is no
+bug-bounty programme yet — reporting is a good-faith, coordinated-disclosure
+arrangement, not a paid bounty.
 
-1. **Do not** open a public issue.
-2. Email the maintainers (see the repository host account / contact in
-   `README.md`) with: a description, reproduction steps or a proof of
-   concept contained to a sandbox test statement, and potential impact.
-3. We aim to acknowledge within 7 days and to ship a fix or mitigation (with
-   credit, unless you prefer anonymity) before public disclosure.
-4. Reports concerning *untrusted code escaping the sandbox* are top priority:
-   they flip the affected deployment to `SANDBOX_RUNTIME=runsc` immediately
-   while the fix lands.
+**In scope:** anything that compromises the assets in §1 — sandbox escape,
+hidden-subtask / reference-data exposure, authn/authz bypass, session
+lifecycle failures, rate-limit bypass, stored XSS, supply-chain compromise of
+a build or deploy artifact. **Out of scope:** findings that require a
+compromised host or a malicious operator, social engineering, and denials of
+service against a single-user self-hosted instance (the rate limits + sandbox
+caps are the documented controls).
+
+If you find a security vulnerability:
+
+1. **Do not** open a public issue (or a public PR, or a Dependabot-style
+   public comment) — private report first.
+2. Email the maintainers (the contact in `README.md` / the repository host
+   account) with: a description, the affected version/commit, reproduction
+   steps or a proof of concept **contained to a sandbox test statement** (never
+   run an exploit against a third party), and the potential impact.
+3. We aim to **acknowledge within 7 days** and to ship a fix or mitigation
+   **before public disclosure** (with credit in the changelog/advisory, unless
+   you prefer anonymity). We will keep you updated on the timeline.
+4. Reports concerning *untrusted code escaping the sandbox* are **top
+   priority**: they flip the affected deployment to `SANDBOX_RUNTIME=runsc`
+   immediately while the fix lands.
+5. Please give us a reasonable embargo window to ship the fix before any
+   public write-up; we will coordinate timing with you.
+
+**Good-faith request:** reports are handled as good-faith security research —
+do not exfiltrate, modify, or destroy data beyond the minimum proof of concept,
+and do not degrade service for other users. We will not pursue good-faith
+researchers who follow this policy.
 
 ## 11. Operator checklist
 
@@ -359,6 +436,9 @@ find a security vulnerability:
       best-effort, §6).
 - [ ] `make audit` green in CI (and locally before releases); Dependabot PRs
       reviewed, not blind-merged.
+- [ ] CSP hash active in the production build: the API log shows "CSP script
+      hashing active" and `make smoke`'s CSP step passes (the hashed boot
+      script is served, `'unsafe-inline'` dropped — Phase 10/34).
 - [ ] Docker host kept patched (especially under the runc tier, §7.2).
 - [ ] Containment suite green in CI under **both** runtimes
       (`judging` + `judging-runsc` jobs) before any release.

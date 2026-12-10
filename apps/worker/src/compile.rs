@@ -58,9 +58,20 @@ pub(crate) async fn compile_source(
     apply_hardening(&mut params, &hardening);
     let outcome = run_sandbox(&config.docker_bin, &params).await?;
     check_disk_watchdog(&outcome, config, "compile")?;
-    let compiler_stderr_tail =
-        std::fs::read_to_string(staging.root().join("compiled").join(".compiler_stderr"))
-            .unwrap_or_default();
+    // Phase 34 (review finding 3, defense-in-depth): never follow symlinks —
+    // the capture dir is a HOST path, and a symlinked capture would resolve
+    // against the worker's filesystem view. NOT exploitable in the current
+    // pipeline (no code execution in the compile phase — Python compile:None,
+    // Rust rustc -O has no build.rs, C is single-file gcc, Java is
+    // single-file javac with no annotation processor, Go go build runs
+    // GOPROXY=off so cgo/gcc is unreachable), but guarded for consistency +
+    // in case a future phase adds a compiling-eval step. A symlink is treated
+    // as absent (the empty tail), matching the read's lenient semantics.
+    let compiler_stderr_path = staging.root().join("compiled").join(".compiler_stderr");
+    let compiler_stderr_tail = match std::fs::symlink_metadata(&compiler_stderr_path) {
+        Ok(meta) if meta.file_type().is_symlink() => String::new(),
+        _ => std::fs::read_to_string(&compiler_stderr_path).unwrap_or_default(),
+    };
     let ok = !outcome.timed_out && !outcome.oom_killed && outcome.exit_code == 0;
     Ok(CompileOutcome {
         ok,

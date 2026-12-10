@@ -493,6 +493,15 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
 /// `.peakmem`; bytes, plain decimal).
 pub fn read_peak_memory_bytes(capture_dir: &Path) -> Option<u64> {
     let path = capture_dir.join(".peakmem");
+    // Phase 34 (the Phase 9 deferred finding): never follow symlinks — the
+    // capture dir is a HOST path and a sandbox program can pre-create
+    // `.peakmem` as a symlink whose absolute target resolves against the HOST
+    // filesystem at read-back time. A symlinked capture is tampering: treat
+    // it as ABSENT (the documented OOM fallback — OOMKilled/exit-137 — still
+    // enforces the gate) instead of reading host files.
+    if is_symlink(&path) {
+        return None;
+    }
     let content = std::fs::read_to_string(path).ok()?;
     content.trim().parse().ok()
 }
@@ -503,8 +512,23 @@ pub fn read_peak_memory_bytes(capture_dir: &Path) -> Option<u64> {
 /// runtime exposes no usable clock (see `runner::uptime_ms_fn`).
 pub fn read_program_time_ms(capture_dir: &Path) -> Option<u64> {
     let path = capture_dir.join(".etime");
+    // Phase 34: the symlink guard, as in `read_peak_memory_bytes` — a
+    // symlinked capture is tampering: treat it as ABSENT (the wall-time
+    // fallback applies) instead of reading host files.
+    if is_symlink(&path) {
+        return None;
+    }
     let content = std::fs::read_to_string(path).ok()?;
     content.trim().parse().ok()
+}
+
+/// True when `path` exists AND is a symlink (a stat error — including
+/// "does not exist" — is simply "not a symlink"; the caller's own read then
+/// answers the absent-file case).
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 async fn inspect_state(

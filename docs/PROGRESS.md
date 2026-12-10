@@ -66,8 +66,22 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 31 — Contests: model, management & participation | ✅ Done | `30a441a` |
 | 32 — Contests: standings & rules | ✅ Done | `f908811` |
 | 33 — First-run & release hygiene | ✅ Done | `de8568c` |
+| 34 — Security review & final verification | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 34 — Security review & final verification**
+**The v2 roadmap (phases 9–34) is COMPLETE — the app is releasable as 0.2.0.**
+Phase 34 (the security review & final verification) closed the roadmap: the
+authz matrix + hidden-data leak scans prove the security posture, the CSP hash
+is verified in the production build, the audits + gVisor containment CI are
+green, the `SECURITY.md` threat model + disclosure policy are final, and the
+full gate suite ran green. **Release steps**: the `v0.1.0` (the phase-8 commit,
+2026-12-06) + `v0.2.0` (the phase-34 commit) tags are pushed — the CHANGELOG
+compare links resolve. **Follow-up candidates for the next iteration**:
+(1) the `PATCH /api/me` current-password throttling (the Phase 22 carry-over —
+needs the design decision: failure-only counting, a dedicated rate-limit key,
+the lockout-DoS consideration); (2) the sqlx 0.9.x upgrade (clears the two
+documented audit ignores — libsqlite3-sys / rsa, optional backends never
+enabled); (3) the Phase 33 polish items (the non-atomic seed exists-check →
+insert, the apps/e2e package version).
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -4286,3 +4300,177 @@ cargo test -p prepass-api --test seed_content   # the 6-test suite
   (177), e2e ✓ (23/23), smoke ✓ (100% with the seeded content live on the
   prod stack), audit ✓ (only the tracked chrono-unmaintained warning —
   RUSTSEC-2026-0543, no fixed version; the stance is unchanged).
+
+### Phase 34 — Security review & final verification — ✅ Done
+
+**Scope**: prove the security posture before release — the authz matrix across
+every endpoint × role (incl. admin statements, comments, reports, collections,
+contests, leaderboards); hidden-data leak scans for all new DTOs (the
+response-body scan pattern reused); CSP hash verification in the production
+build; dependency audits + gVisor CI verification green; the `SECURITY.md`
+threat-model update + disclosure policy final; the full gate run (`make check
+&& make test-judging && make web-test && make e2e && make smoke && make audit`);
+the 0.2.0 CHANGELOG finalized. **This phase closed the v2 roadmap (phases
+9–34) — the app is releasable as 0.2.0.**
+
+**Done**
+- **Authz matrix** — `apps/api/tests/phase34_authz.rs` (table-driven): **107
+  endpoint rows × 6 role columns = 642 cells** over 12 per-surface fixtures
+  (each a fresh throwaway DB + six role users + the surface's resources), plus
+  the **route-coverage pin** (`route_coverage_is_complete` — parses
+  `src/lib.rs`, asserts every `.route()` registration has a matrix row and no
+  row is phantom; the anti-drift guarantee). Pins the documented semantics:
+  401 (no creds), 403 (wrong role), 404 (existence-hiding on owner-only /
+  private / closed surfaces), 2xx. **No authz holes** — every cell matched the
+  handler code + the phase suites that pinned them. (The reviewer verified the
+  pin is real — demonstrated drift detection.)
+- **Hidden-data leak scans** — `apps/api/tests/phase34_leaks.rs`: the
+  response-body scan pattern (recursive key-set + value-level fragment) with
+  per-run **nonce markers**, over **50 surfaces** — 32 v2 DTO surfaces (browse,
+  stdin+files detail, both leaderboards, discussions, contests + standings,
+  collections + private, tags, profile, favourites, submissions list/detail/
+  source, practice, lint, curation thread, the admin/moderator surfaces) + 18
+  seeded surfaces (the Phase 33 handoff: the seed engine's surfaces + v2
+  surfaces built on seeded content). **No leaks.** By-design exclusions
+  documented (author view, revisions, the curation review payload,
+  generations/latest, the public reference-solution endpoint — the Phase 5
+  spoiler-prompt design).
+- **CSP hash in the production build** — a `make smoke` step: against the REAL
+  production container (the stack builds the SPA + serves it with `STATIC_DIR`
+  set) it asserts `script-src` carries the `'sha256-…'` expressions, then
+  **independently recomputes** every inline `<script>`'s sha256+base64 (over
+  the entity-decoded bytes the browser hashes) and checks the header covers
+  each; `'unsafe-inline'` dropped from `script-src` (scoped to the directive —
+  `style-src` legitimately keeps it). The local-build unit pin stays
+  `apps/api/tests/csp.rs`. (Negative-controlled: a tampered boot script fails.)
+- **Symlink-safe output read-back (the Phase 9 deferred finding — FIXED, the
+  round-2 focus)** — a sandbox program (or an author-supplied generator) can
+  leave a symlink in the host-side staging dir whose absolute target resolves
+  against the WORKER's filesystem at read-back (the container is gone by then).
+  Round 1 guarded `collect_files`/`visit`, `read_capped`, and the `.peakmem` /
+  `.etime` readers. **Round 2 (the reviewer's BLOCKERs) closed the remaining
+  two host-side read paths + the compile guard**:
+  - **Finding 1 (BLOCKER)** — the custom-evaluator **stdin-mode prep** copied
+    the run's captures with a raw `std::fs::read` (followed symlinks, **uncapped**);
+    the content sat in the evaluator's staging where an author-controlled
+    evaluator could exfiltrate it via `reason` → `diff_summary` → the results
+    DTO. Fixed: extracted `copy_captures_for_evaluator`, routing both reads
+    through the guarded `read_capped` (never follows + always caps; the lenient
+    skip-on-error preserved).
+  - **Finding 2 (BLOCKER)** — the **generator's stdout** capture
+    (`generation.rs::read_bounded_text`) read with a raw `File::open` (followed
+    symlinks; the content would flow into the candidate subtask inputs). Fixed:
+    a `symlink_metadata` guard — a symlinked capture **fails the seed** with a
+    clear `Staging` reason. (The generator's *stderr* was already guarded.)
+  - **Finding 3 (LOW, defense-in-depth)** — `compile.rs`'s `.compiler_stderr`
+    read: the same `symlink_metadata` guard (treated as absent). Not exploitable
+    today (no code execution in the compile phase) but guarded for consistency.
+  - **2 new pin tests** (both RED against the pre-fix code, green now):
+    `runner::tests::evaluator_prep_does_not_follow_symlinked_captures` +
+    `generation::tests::read_bounded_text_refuses_symlinks`. The worker lib is
+    now **60 tests**. `SECURITY.md` §1.2 carries the complete inventory table
+    (every guarded path + its guard + symlink behaviour); the `dir_size_bytes`
+    disk-watchdog walk (lstat-based since Phase 9, 2 dedicated tests) is listed
+    too — the inventory is literally complete.
+- **Audits + gVisor CI** — `make audit` green (272 crates, **0 vulns**; only
+  the tracked chrono-unmaintained warning RUSTSEC-2026-0543) + `pnpm audit`
+  clean; the `judging-runsc` job (pinned gVisor `20261207.0`, sha512-checked
+  tarball, runtime hard-verified via `docker info`) green in CI run
+  `48467769921` on main.
+- **SECURITY.md** — §1.1 the v2 application-surface threat model (a
+  threat/control table for the community + competitive surfaces + the Phase 34
+  artifacts), §1.2 the symlink-safe read-back inventory table, the asset-table +
+  residual-risk updates, the **finalized §10 disclosure policy** (scope in/out,
+  good-faith request, embargo window, 7-day ack, sandbox-escape priority —
+  marked "final — 0.2.0"), a CSP item on the operator checklist.
+- **CHANGELOG 0.2.0 finalized** — dated 2026-12-10, the version-compare links
+  added (`[0.2.0]` compare + `[0.1.0]` tag), the phase-34 bullet flipped to
+  shipped (incl. the read-back closure), the empty `## [Unreleased]` header
+  dropped (the Phase 33 tagging-time nit), the trailing newline added.
+- **The 72-char password cap mirror** (a parked validation item — folded in):
+  the account page now mirrors the server's 72-char cap (client check +
+  `maxlength`); the register flow already surfaces the server's 400.
+- **Tests** — workspace **575** (555 + 20: 13 authz + 2 leak + 5 symlink pin
+  tests).
+- **Review** — round 1 APPROVED with changes requested (the 2 BLOCKERs + the
+  LOW + 2 observations above); **round 2 APPROVED + SECURITY SIGN-OFF granted**
+  (all five findings fixed correctly, both pin tests verified real, every gate
+  green on the reviewer's own runs, the §1.2 claim verified per-path). The
+  reviewer confirmed **the v2 roadmap is RELEASABLE**.
+
+**Security review checklist (sign-off — the reviewer granted the sign-off)**
+- [x] Authz matrix comprehensive (every endpoint × role) + green — no holes.
+- [x] Hidden-data leak scans over all v2 DTOs + the seeded surfaces — no leaks.
+- [x] CSP hash verified in the production build (`make smoke`).
+- [x] Dependency audits green (`make audit`; the chrono warning tracked).
+- [x] gVisor containment CI green (`judging-runsc`, run `48467769921`).
+- [x] Containment suite green under runc (`make test-judging`).
+- [x] The Phase 9 deferred symlink read-back FIXED + pinned (every host-side
+      read-back path guarded — SECURITY.md §1.2 inventory).
+- [x] SECURITY.md threat model covers the v2 surfaces; disclosure policy final.
+- [x] Full gate run green (check / test-judging / web-test / e2e / smoke / audit).
+- [x] CHANGELOG 0.2.0 finalized.
+
+**Follow-up candidates (review findings — NOT fixed here)**
+- **`PATCH /api/me` current-password throttling** (the Phase 22 carry-over):
+  brute-force throttling on the password-change proof. NOT folded in — the
+  Phase 22 review scoped it out ("a stolen-token attacker is already
+  privileged"), and it needs a design decision (failure-only counting, a
+  dedicated rate-limit key, the lockout-DoS consideration) + an auth-endpoint
+  behavior change — out of scope for a final phase per AGENTS.md §6. The
+  `auth_version` invalidation + admin reset cover the recovery path.
+- **The sqlx 0.9.x upgrade** (the Phase 9 note) — clears the two documented
+  audit ignores (libsqlite3-sys / rsa, optional backends never enabled); do it
+  with a full test run, then drop the ignores.
+- **The Phase 33 polish items** — the non-atomic seed exists-check → insert
+  (a `WHERE NOT EXISTS`-style hardening), the apps/e2e package version (0.0.0 —
+  out of the bump scope, a product call).
+
+**Residual notes**
+- **The seeded content's judge-correctness is pinned at seed time** — the
+  Phase 34 leak scans keep covering the seeded surfaces (the seeded-surface
+  scan test is the pattern), per the Phase 33 handoff.
+- **The reference-solution endpoint is PUBLIC by the documented Phase 5
+  design** (the UI gates it behind the spoiler prompt) — noted, not a gap; its
+  existence + published-only rule are pinned by the authz matrix.
+- **The CHANGELOG compare links** resolve at tag time — the `v0.1.0` (the
+  phase-8 commit, 2026-12-06) + `v0.2.0` (the phase-34 commit) tags are pushed
+  with this release.
+- **The prod volume** holds the e2e/smoke run data (the e2e admin + the smoke
+  statement); the next deploy can `down -v` to reset.
+
+**Key files**: `apps/api/tests/phase34_authz.rs`,
+`apps/api/tests/phase34_leaks.rs`, `apps/worker/src/runner.rs`,
+`apps/worker/src/generation.rs`, `apps/worker/src/compile.rs`,
+`apps/worker/src/docker.rs`, `scripts/smoke.sh`, `docs/SECURITY.md`,
+`CHANGELOG.md`, `apps/web/src/routes/account/+page.svelte`
+
+**Verify by**:
+```sh
+make check && make test-judging && make web-test
+make e2e && make smoke && make audit
+cargo test -p prepass-api --test phase34_authz   # the 13-test matrix + pin
+cargo test -p prepass-api --test phase34_leaks   # the 2 leak scans
+cargo test -p prepass-worker --lib               # the 60 worker lib tests
+```
+
+**Notes / gotchas**
+- **The authz matrix's per-role `Six` targets** exist so a mutating row whose
+  two succeeding role columns share a resource can't produce a leftover-state
+  artifact (a duplicate 409 / a missing 404) in place of the authz outcome —
+  each mutating column gets its own target; the failing columns' targets just
+  need to EXIST (the gate fires first).
+- **The leak scans' nonce markers** make a leak impossible to mistake for an
+  accidental substring; the file fragments are checked raw AND base64 (the
+  files-mode wire shape).
+- **The CSP smoke check scopes `'unsafe-inline'` to the `script-src`
+  directive** — `style-src` legitimately keeps it (SvelteKit inline styles).
+- **The symlink read-back fix** has no TOCTOU window (the container is gone by
+  read-back — nothing can write between the check and the open); the seccomp
+  profile allows unlink/symlink (the attack vector the guard closes).
+- **New source files chmod 644** (the Phase 17/20 umask gotcha) — applied (the
+  two new test files landed 600; caught + fixed).
+- **Gates run on this tree** (the reviewer re-ran them): lint ✓, test ✓ (575),
+  web-check ✓, web-test ✓ (177), test-judging ✓ (140), e2e ✓ (23/23),
+  smoke ✓ (100% + the CSP prod-build verification), audit ✓ (0 vulns; only the
+  tracked chrono-unmaintained warning).
