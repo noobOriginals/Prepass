@@ -62,7 +62,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 27 — Discussions & community moderation | ✅ Done | `a0e008d` |
 | 28 — Tags & difficulty ratings | ✅ Done | `747bce1` |
 | 29 — Leaderboards | ✅ Done | `431ba2a` |
-| 30 — Timed practice sessions | ✅ Done | _(this commit)_ |
+| 30 — Timed practice sessions | ✅ Done | `8a88ca5` |
 
 **Next up: Phase 31 — Contests: model, management & participation**
 
