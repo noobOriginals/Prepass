@@ -22,10 +22,11 @@ use uuid::Uuid;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
-    ComparisonType, CurationStatus, FileEntry, IoMode, Language, PracticeSessionStatus,
-    PublicExampleSubtask, ReferenceSolution, ReferenceSolutionResponse, StatementCategory,
-    StatementStatus, SubmissionCreated, SubmissionDetail, SubmissionSource, SubmissionStatementRef,
-    SubmissionStatus, SubmissionSummary, SubtaskResultDto, SubtaskVerdict,
+    ComparisonType, ContestStatus, ContestVisibility, CurationStatus, FileEntry, IoMode, Language,
+    PracticeSessionStatus, PublicExampleSubtask, ReferenceSolution, ReferenceSolutionResponse,
+    Role, StatementCategory, StatementStatus, SubmissionCreated, SubmissionDetail,
+    SubmissionSource, SubmissionStatementRef, SubmissionStatus, SubmissionSummary,
+    SubtaskResultDto, SubtaskVerdict,
 };
 use crate::pagination::{Page, Pagination};
 use crate::queue;
@@ -306,17 +307,137 @@ async fn validate_session_tag(
     Ok(Some(session_id))
 }
 
+/// Phase 31: validate the OPTIONAL contest tag (the multipart's
+/// `contest_id` form field — the "submit to this contest" flow) and return
+/// the contest id to tag the submission with (`None` = untagged). The
+/// Phase 30 [`validate_session_tag`] template, adapted to the contest
+/// lifecycle (migration 0018; the rules are documented in
+/// handlers/contests.rs):
+///   * a malformed id → 400;
+///   * a contest that does not exist → 404; a PRIVATE contest the caller
+///     cannot see (not the creator, not an admin) → the SAME 404 (the
+///     documented split: missing and invisible-to-caller are
+///     indistinguishable — a 400/403 would confirm the id space);
+///   * a contest that is not PUBLISHED (draft / finished / cancelled) →
+///     409 (the lifecycle state rejects the tag — the same shape as the
+///     not-active session 409 above);
+///   * a contest whose window does not contain now (starts_at > now or
+///     ends_at < now) → 409 (the window IS the contest's participation
+///     state — same 409 shape);
+///   * a contest that does not include the submitted statement → 400 (the
+///     request references an invalid combination).
+///
+/// RACE NOTE (documented + accepted — the Phase 30 stance): the check is
+/// point-in-time — a contest finished/cancelled between validation and the
+/// INSERT stays tagged on the submission. Harmless: Phase 32's standings
+/// aggregate only in-window SCORED submissions, so a late tag never
+/// pollutes a board; the submission remains tagged and visible.
+///
+/// A submission may carry BOTH tags (session AND contest) — the columns
+/// are independent and the consumers are independent (the session summary
+/// reads the session tag; Phase 32's standings read the contest tag).
+async fn validate_contest_tag(
+    state: &AppState,
+    caller: &AuthUser,
+    statement_id: Uuid,
+    raw: &str,
+) -> Result<Option<Uuid>, ApiError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let contest_id = Uuid::parse_str(raw)
+        .map_err(|_| ApiError::BadRequest("`contest_id` is not a valid UUID".to_string()))?;
+
+    // The contest must exist AND be visible to the caller — a missing (or
+    // private-to-the-caller) contest id is the same 404 (existence hidden;
+    // the documented split — the Phase 30 owner-404 shape, adapted: a
+    // contest is not owner-only, it is visibility-gated).
+    #[derive(sqlx::FromRow)]
+    struct ContestTagRow {
+        status: ContestStatus,
+        visibility: ContestVisibility,
+        creator_id: Uuid,
+        starts_at: DateTime<Utc>,
+        ends_at: DateTime<Utc>,
+    }
+    let row: Option<ContestTagRow> = sqlx::query_as(
+        "SELECT status, visibility, creator_id, starts_at, ends_at \
+         FROM contests WHERE id = $1",
+    )
+    .bind(contest_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let Some(tag_row) = row else {
+        return Err(ApiError::NotFound("contest not found".to_string()));
+    };
+    let ContestTagRow {
+        status,
+        visibility,
+        creator_id,
+        starts_at,
+        ends_at,
+    } = tag_row;
+    let is_admin = matches!(caller.0.role, Role::Admin);
+    if visibility == ContestVisibility::Private && creator_id != caller.id() && !is_admin {
+        return Err(ApiError::NotFound("contest not found".to_string()));
+    }
+
+    // Only a PUBLISHED contest accepts tags (draft: not live yet;
+    // finished/cancelled: terminal — the record is frozen).
+    if status != ContestStatus::Published {
+        return Err(ApiError::Conflict(
+            "the contest is not published — it can no longer be tagged".to_string(),
+        ));
+    }
+
+    // The window must contain now (starts_at <= now <= ends_at) — the
+    // contest's participation state (the lifecycle analog of the session's
+    // active check).
+    let now = Utc::now();
+    if now < starts_at || now > ends_at {
+        return Err(ApiError::Conflict(
+            "the contest window is not open — submissions are only tagged inside the window"
+                .to_string(),
+        ));
+    }
+
+    // The contest must include the statement being submitted (its problem
+    // set — locked at publish; migration 0018).
+    let included: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT statement_id FROM contest_problems \
+         WHERE contest_id = $1 AND statement_id = $2",
+    )
+    .bind(contest_id)
+    .bind(statement_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+    if included.is_none() {
+        return Err(ApiError::BadRequest(
+            "the contest does not include this statement".to_string(),
+        ));
+    }
+
+    Ok(Some(contest_id))
+}
+
 // ---------------------------------------------------------------- handlers
 
 /// POST /api/statements/{slug}/submissions — multipart upload.
 ///
 /// The body carries a single form field `file` (the source file) plus the
-/// OPTIONAL text field `practice_session_id` (Phase 30 — the "solve in this
-/// session" flow; see [`validate_session_tag`] for the validation rules).
-/// The source is stored locally and the submission is queued for judging;
-/// the API never compiles or runs it. Untagged submissions are unaffected
-/// (the tag rides the nullable `submissions.practice_session_id` column —
-/// migration 0017; sessions tag SUBMISSIONS, never `scores`).
+/// OPTIONAL text fields `practice_session_id` (Phase 30 — the "solve in
+/// this session" flow; see [`validate_session_tag`]) and `contest_id`
+/// (Phase 31 — the "submit to this contest" flow; see
+/// [`validate_contest_tag`]). The source is stored locally and the
+/// submission is queued for judging; the API never compiles or runs it.
+/// Untagged submissions are unaffected (the tags ride the nullable
+/// `submissions.practice_session_id` / `submissions.contest_id` columns —
+/// migrations 0017/0018; sessions AND contests tag SUBMISSIONS, never
+/// `scores` — the all-time best/latest cache is untouched; a submission
+/// may carry BOTH tags: the columns and their consumers are independent).
 pub async fn submit_submission(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -342,6 +463,9 @@ pub async fn submit_submission(
     // Phase 30: the OPTIONAL practice-session tag (the "solve in this
     // session" flow passes the session id as a text form field).
     let mut practice_session_field: Option<String> = None;
+    // Phase 31: the OPTIONAL contest tag (the "submit to this contest"
+    // flow passes the contest id as a text form field).
+    let mut contest_field: Option<String> = None;
     while let Some(field) = multipart
         .next_field()
         .await
@@ -360,6 +484,12 @@ pub async fn submit_submission(
             }
             Some("practice_session_id") => {
                 practice_session_field =
+                    Some(field.text().await.map_err(|e| {
+                        ApiError::BadRequest(format!("could not read upload: {e}"))
+                    })?);
+            }
+            Some("contest_id") => {
+                contest_field =
                     Some(field.text().await.map_err(|e| {
                         ApiError::BadRequest(format!("could not read upload: {e}"))
                     })?);
@@ -398,11 +528,16 @@ pub async fn submit_submission(
         )));
     }
 
-    // ---- Phase 30: validate the OPTIONAL practice-session tag (before the
-    // rate limit — an invalid tag never consumes budget, the Phase 10
-    // anti-lockout ordering) ----
+    // ---- Phase 30/31: validate the OPTIONAL tags (before the rate limit —
+    // an invalid tag never consumes budget, the Phase 10 anti-lockout
+    // ordering). Both tags are independent: a submission may carry BOTH a
+    // practice session and a contest (documented decision). ----
     let practice_session_id = match &practice_session_field {
         Some(raw) => validate_session_tag(&state, caller.id(), statement.id, raw).await?,
+        None => None,
+    };
+    let contest_id = match &contest_field {
+        Some(raw) => validate_contest_tag(&state, &caller, statement.id, raw).await?,
         None => None,
     };
 
@@ -414,8 +549,8 @@ pub async fn submit_submission(
     let key = storage::storage_key(id, statement.language);
     let created_at: DateTime<Utc> = sqlx::query_scalar(
         "INSERT INTO submissions (id, statement_id, user_id, language, source_file, status, \
-                                  practice_session_id)
-         VALUES ($1, $2, $3, $4, $5, 'queued', $6)
+                                  practice_session_id, contest_id)
+         VALUES ($1, $2, $3, $4, $5, 'queued', $6, $7)
          RETURNING created_at",
     )
     .bind(id)
@@ -424,6 +559,7 @@ pub async fn submit_submission(
     .bind(statement.language)
     .bind(&key)
     .bind(practice_session_id)
+    .bind(contest_id)
     .fetch_one(&state.pool)
     .await
     .map_err(ApiError::internal)?;

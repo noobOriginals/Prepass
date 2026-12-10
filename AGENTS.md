@@ -233,7 +233,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: `practice_sessions` (user, time budget, status) + `practice_session_items`; flow: pick problems (browse/collection) → start session → statement pages offer "solve in this session" → submissions tagged `practice_session_id` → session summary (per-problem best during session, elapsed time, scores); lifecycle start/active/summary/abandon; self-paced (no synchronized start).
   - Acceptance: session lifecycle works; submissions tagged; summary accurate; tests green.
 
-- [ ] **Phase 31 — Contests: model, management & participation**
+- [x] **Phase 31 — Contests: model, management & participation**
   - Goal: scheduled contests (roadmap 5, final category).
   - Deliverables: `contests` (slug, title, description_md, starts_at/ends_at UTC, status draft→published→finished/cancelled, creator, visibility) + `contest_problems` (ordered); submissions tagged `contest_id` when inside the window; management UI (creator/admin: create, schedule, add/remove problems, publish, finish/cancel); contest pages (problem list, window status, submit-during-window flow); public contest listing.
   - Acceptance: contest lifecycle + participation tagging work; visibility enforced; tests + E2E green.

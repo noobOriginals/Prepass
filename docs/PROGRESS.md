@@ -63,8 +63,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 28 — Tags & difficulty ratings | ✅ Done | `747bce1` |
 | 29 — Leaderboards | ✅ Done | `431ba2a` |
 | 30 — Timed practice sessions | ✅ Done | `8a88ca5` |
+| 31 — Contests: model, management & participation | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 31 — Contests: model, management & participation**
+**Next up: Phase 32 — Contests: standings & rules**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -3704,6 +3705,204 @@ cargo test -p prepass-api --test schema migration_0017 # migration contract
   just sources); every file verified 644 before the gates. The production
   image's `migrate` runs as the non-root app user (the Phase 29 gotcha) —
   0017 is 644.
+- **`make audit` not run** — no dependency changes (the chrono advisory
+  stays tracked). `make smoke` WAS run (green) since the e2e stack left
+  the sandbox images warm.
+
+### Phase 31 — Contests: model, management & participation — ✅ Done
+
+**Scope**: scheduled contests (roadmap 5, final category) — `contests`
+(slug, title, description_md, starts_at/ends_at UTC, status
+draft→published→finished/cancelled, creator, visibility) +
+`contest_problems` (ordered); submissions tagged `contest_id` when inside
+the window; management UI (creator/admin: create, schedule, add/remove
+problems, publish, finish/cancel); contest pages (problem list, window
+status, submit-during-window flow); public contest listing. Standings are
+Phase 32 (NOT this phase).
+
+**Done**
+- **Migration 0018 (additive)** — `contests`: slug UNIQUE (3..=64 API-
+  validated); the window CHECK (`ends_at > starts_at`; DECISION: a past
+  window is ALLOWED at creation — a draft is just a record, the lifecycle
+  gates participation); `status` Postgres enum `contest_status`
+  (draft/published/finished/cancelled — the spec's lifecycle; finished +
+  cancelled are TERMINAL); `creator_id` FK **RESTRICT** (DECISION: a
+  contest is a RECORD — the community may have participated, tagged
+  submissions reference it; CASCADE considered + rejected; no user-delete
+  path exists today); `visibility` enum `contest_visibility` (DECISION:
+  the repo's visibility-enum convention — collection_visibility — not a
+  boolean; default public); the updated_at trigger.
+  `contest_problems`: both FKs CASCADE; `position >= 0` (append = max+1
+  or explicit — gaps allowed, the collection_items ordering shape); UNIQUE
+  (contest_id, statement_id); (contest_id, position) index. DECISION: the
+  problem set is MUTABLE while draft (the management surface adds/removes)
+  and LOCKED at publish (the contest is live). `submissions.contest_id`
+  nullable FK **SET NULL** + index (DECISION: a deleted contest's
+  submissions SURVIVE untagged — the Phase 30 stance; moot — no delete
+  path — but the safe one). **No contest-delete endpoint** (DECISION: the
+  lifecycle IS the record; cancelled is terminal). Staged-on-data proof +
+  contract pins (`schema.rs` `migration_0018_...`: additive on a
+  pre-existing submission, column shapes, the exact FK rules — RESTRICT/
+  CASCADE×2/SET NULL **exercised behaviorally**, both window CHECKs, slug
+  + problem uniques, the position CHECK via a DISTINCT statement (so the
+  pin is the CHECK, not the unique), indexes, trigger, enum labels); the
+  enum-label lock + the fresh-DB table list extended.
+- **Contest API** (`handlers/contests.rs`) — `POST /api/contests` (auth;
+  DECISION: creator = CALLER — no admin "create for someone else" path;
+  draft by default; slug explicit-or-generated (the collections' shape);
+  window 400; duplicate slug 409; `deny_unknown_fields`); `GET
+  /api/contests` (visibility-filtered PUBLIC listing — public for
+  everyone, own + admin see all; published-first ordering; the card data
+  only — status/window/problem-count, never hidden data; plain array, the
+  collections convention); `GET …/{slug}` (visibility-enforced: private →
+  creator/admin, 404 for others — existence hidden; the detail carries the
+  ordered problems (public DTOs, published+open only — the collections
+  item rule: a takedown must not resurrect) + the server-computed
+  `window_state` (not_started/open/ended) + the caller's `you`
+  participation); `PATCH …/{slug}` (creator/admin; 403 public / 404
+  private for non-managers; EDIT RULES: draft fully editable, published →
+  window+problems LOCKED (409) but title/description/visibility editable,
+  finished/cancelled immutable (409); the slug never editable); `POST/
+  DELETE …/problems` (draft-only; statement published+open → 404;
+  duplicate → 409); `POST …/publish` (DECISION: the window must NOT have
+  ended — `ends_at > now()` — "future or present"; the strict
+  `starts_at >= now()` alternative REJECTED: it would strand a contest
+  whose window opened moments before the click, and tagging already
+  requires inside-window; mid-window publish allowed + documented);
+  `POST …/finish` (DECISION: MANUAL — the auto-finish at `ends_at` is
+  Phase 32's scope); `POST …/cancel` (terminal; finished/cancelled → 409).
+  `GET /api/statements/{slug}/contests` — the statement-scoped LIVE-contest
+  surface (published + inside window + includes the statement,
+  visibility-filtered): the Phase 30 "solve in this session" parallel,
+  statement-scoped instead of caller-scoped (participation isn't
+  caller-bound). All transitions race-safe (status-guarded UPDATEs; the
+  loser 409s).
+- **Submission tagging** — the submit endpoint's OPTIONAL `contest_id`
+  multipart field; `validate_contest_tag` follows the Phase 30
+  `validate_session_tag` template: validated BEFORE the rate limit +
+  INSERT (the Phase 10 anti-lockout ordering); malformed → 400; missing OR
+  private-invisible-to-caller → 404 (the documented split — existence
+  hidden); not published / outside the window → 409 (the lifecycle/window
+  state); statement not included → 400; empty → untagged. **Contests TAG
+  SUBMISSIONS, NOT `scores`** (the Phase 29/30 handoff — the all-time
+  best/latest cache is untouched). DECISION: a submission may carry BOTH
+  tags (session AND contest — the columns + consumers are independent;
+  mutual exclusion rejected: cross-validation would 4xx legitimate
+  submissions unresolvably). The point-in-time race (contest finished/
+  cancelled between validation and INSERT) is documented + accepted (the
+  Phase 30 stance; harmless — Phase 32 aggregates only in-window SCORED
+  submissions).
+- **UI** — `/contests` (kit cards: status badge Draft/Scheduled/Live/
+  Ended/Finished/Cancelled + window text + problem-count + creator;
+  EmptyState; the "Create contest" modal for authenticated users —
+  datetime-local window with +1h/+4h defaults, client-side window
+  validation) + `/contests/{slug}` (the window-status card — server
+  `window_state` + a local countdown tick with a clock-skew guard (a
+  baseline already ≤ 0 never arms the tick — no re-fetch loop; crossing
+  zero re-fetches once); the ordered problem list (Solve when live+open,
+  View otherwise); the management surface for `is_manager` — draft:
+  edit/add/remove/publish/cancel, published: card-edit + finish/cancel
+  (window+problems locked), terminal: frozen). Statement page: the
+  "submit to this contest" offer (live + includes the statement — info
+  Alert + secondary button → `/submit?contest={slug}`; "+N more" note;
+  coexists with the Phase 30 session offer). Submit page: the contest
+  tagging checkbox (checked by default, `?contest=`-pre-selected; both
+  tags can ride one submission). Nav **"Contests"** OUTSIDE the isAuthed
+  block (public surface — like Browse/Collections/Leaderboards). Kit +
+  tokens, both themes, 375px-safe. `types.ts` in sync (11 interfaces);
+  `Input.svelte` gained `datetime-local` (additive union extension).
+- **Tests** — `phase31.rs` (**8**): create defaults + validation (incl.
+  the typed-contract 422s — the repo's `deny_unknown_fields` convention);
+  the transitions + the edit rules (publish window rule incl. mid-window
+  allowed / fully-past rejected; finish/cancel terminality); visibility +
+  the 403/404 authz split + the admin tier; problem management (draft-only,
+  404/409 splits, ordering, lock); the tagging validation split — 409/
+  400/404, NO submission row on any reject (the before-rate-limit
+  ordering); the REAL-submit round-trip (the row carries contest_id;
+  **`scores` NEVER touched — pinned**; untagged unaffected; BOTH tags;
+  participation counts); the statement-scoped surface (live/inclusion/
+  visibility filters, draft-statement 404, cancel drops it); the leak pins
+  (recursive key-set scan + pinned detail/summary key sets). The 0018
+  schema contract (above). E2E `contests.spec.ts` (**2** — the lean spec):
+  the full lifecycle through the REAL UI (create modal → add problem →
+  publish → statement offer → tagged REAL judged 100% → participation →
+  cancel → terminal badge) + the /contests routes at 375px.
+- **Review + the one in-phase test addition** — the review (all nine
+  scrutiny points verified; SQL-injection + privacy audits clean) added
+  ONE test: `contest_partial_window_patch_merges_and_validates` — the
+  DRAFT partial-window merge (one side of the pair untouched) had no pin:
+  the merged window is validated as a PAIR (a partial touch whose merged
+  pair is inverted → 400 + NOTHING written; a valid partial touch → 200,
+  the untouched side keeps its value). Workspace **542**.
+
+**Carry-overs for Phase 32 (review findings — recorded, NOT fixed here)**
+- **F1 — unguarded contest-mutation writes**: `update_contest` /
+  `add_contest_problem` / `remove_contest_problem` lack status guards —
+  they can race a concurrent lifecycle transition (a mutation landing
+  between the load and the write of a publish/cancel). The reviewer's fix:
+  add `AND status = $N` to the mutations' WHERE + map
+  `rows_affected() == 0` to the existing 409 (the transitions' race-safe
+  shape). Phase 32 carry-over (the contest handlers; the reviewer scoped
+  it there — deliberately NOT touched in Phase 31).
+- **F4 — the leaderboard e2e fragility (pre-existing, NOT a Phase 31
+  regression)**: the global board renders the top 10 (`DEFAULT_LIMIT =
+  10`, earliest-achieved tie-break) and `leaderboards.spec.ts`'s fixture
+  scores LAST among 100.0-ties — on a PERSISTENT local volume (16+
+  accumulated scored users) the fixture lands at #17, outside the rendered
+  rows (the first Phase 31 e2e run proved it: `Your rank: #17 — total
+  100.0%` in the error context; CI wipes the volume — `down -v` — so CI
+  was green; local `make e2e` deterministically failed). FIXED right after
+  this close (standalone `test:` commit): the rank-agnostic "Your rank:
+  #N" strip assertion stays; the row/formula checks moved to the API
+  layer (`GET /api/leaderboards?limit=50` — `MAX_LIMIT=50` includes the
+  fixture regardless of accumulated ties) — the spec is now
+  volume-independent (fresh AND persistent volumes).
+
+**Key files**: `migrations/0018_contests.sql`,
+`apps/api/src/handlers/contests.rs`,
+`apps/api/src/handlers/submissions.rs`, `apps/api/src/models.rs`,
+`apps/api/tests/phase31.rs`, `apps/api/tests/schema.rs`,
+`apps/web/src/routes/contests/+page.svelte`,
+`apps/web/src/routes/contests/[slug]/+page.svelte`,
+`apps/web/src/routes/statements/[slug]/+page.svelte`,
+`apps/web/src/routes/statements/[slug]/submit/+page.svelte`,
+`apps/e2e/tests/contests.spec.ts`, `apps/web/src/lib/types.ts`
+
+**Verify by**:
+```sh
+make lint && make test && make web-check && make web-test
+make e2e    # contests.spec.ts included (production stack, real judging)
+cargo test -p prepass-api --test phase31                 # lifecycle + tagging
+cargo test -p prepass-api --test schema migration_0018   # migration contract
+```
+
+**Notes / gotchas**
+- **Phase 32 handoff** — the standings compute LIVE over the window (NOT
+  a stored snapshot): per-problem best over `submissions.contest_id` +
+  the CLOSED window interval (`starts_at <= submitted_at <= ends_at` —
+  the tagging validation uses the same closed interval), reusing the
+  phase-30 summary's aggregation shape (latest-run-per-submission,
+  MAX-per-problem, earliest-tie — `SUMMARY_PROBLEMS_SELECT` in
+  `practice.rs` is the template). The inputs are ready:
+  `submissions_contest_id_idx` serves the aggregation. The AUTO-FINISH
+  transition at `ends_at` (worker or lazy compute) is Phase 32's — a
+  published contest past its window stays `published` until someone
+  finishes it (the detail's window card says so). The tagging race stance
+  (point-in-time validation; the late tag stays) carries over — harmless
+  for the standings (in-window scored submissions only).
+- **The E2E leaderboard fragility** — see carry-over F4 above (fixed
+  right after this close; local e2e runs on a dirty volume could
+  reproduce the one failure BEFORE the fix — wipe first or expect it).
+- **The 600 gotcha struck twice** (the write tool's umask): the migration
+  + `phase31.rs` landed 600 — caught + fixed; every file verified 644
+  before the gates (the Phase 17/20/29/30 notes stand).
+- **The `deny_unknown_fields` convention is 422** (axum maps unknown-field
+  serde errors to UNPROCESSABLE_ENTITY) — the phase-31 tests pin it (the
+  phase-30 precedent); a body-carried `status` / a slug edit are 422s.
+- **The auto-slug degenerate case** (the collision-suffix truncation edge
+  — titles whose generated base reaches the 64-char cap) is pre-existing
+  (collections/statements share the identical generation shape) and
+  out-of-scope for this phase per review.
 - **`make audit` not run** — no dependency changes (the chrono advisory
   stays tracked). `make smoke` WAS run (green) since the e2e stack left
   the sandbox images warm.

@@ -5,6 +5,10 @@ pub mod auth;
 /// Phase 26: collections — user-owned ordered statement lists (CRUD +
 /// items + the official-collection role gate).
 pub mod collections;
+/// Phase 31: contests — the scheduled-window model + management
+/// (create/schedule/problems/publish/finish/cancel) + the statement-scoped
+/// live-contest surface that powers the submit-during-window flow.
+pub mod contests;
 pub mod curation;
 /// Phase 27: discussions — the per-statement comment thread (two-level
 /// threading, soft-delete, reports) + the moderator/admin report queue.

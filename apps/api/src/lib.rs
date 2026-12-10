@@ -340,6 +340,48 @@ pub fn router(state: AppState) -> Router {
             "/api/collections/{slug}/items/{statement_id}",
             delete(handlers::collections::remove_collection_item),
         )
+        // Contests (Phase 31): the scheduled-window model + management —
+        // create/list/detail/patch, the draft-only problem set, and the
+        // lifecycle transitions (publish/finish/cancel — race-safe status-
+        // guarded updates). The rules + the edit policy live in
+        // handlers/contests.rs.
+        .route(
+            "/api/contests",
+            get(handlers::contests::list_contests).post(handlers::contests::create_contest),
+        )
+        .route(
+            "/api/contests/{slug}",
+            get(handlers::contests::get_contest).patch(handlers::contests::update_contest),
+        )
+        .route(
+            "/api/contests/{slug}/problems",
+            post(handlers::contests::add_contest_problem),
+        )
+        .route(
+            "/api/contests/{slug}/problems/{statement_id}",
+            delete(handlers::contests::remove_contest_problem),
+        )
+        .route(
+            "/api/contests/{slug}/publish",
+            post(handlers::contests::publish_contest),
+        )
+        .route(
+            "/api/contests/{slug}/finish",
+            post(handlers::contests::finish_contest),
+        )
+        .route(
+            "/api/contests/{slug}/cancel",
+            post(handlers::contests::cancel_contest),
+        )
+        // The statement-scoped participation surface (Phase 31): the LIVE
+        // contests (published + inside their window) that include the
+        // statement, visibility-filtered — powers the statement page's
+        // "submit to this contest" offer + the submit page's tagging
+        // checkbox.
+        .route(
+            "/api/statements/{slug}/contests",
+            get(handlers::contests::list_statement_contests),
+        )
         // Every unknown /api path still answers with a JSON error.
         .route("/api/{*rest}", any(api_not_found));
 

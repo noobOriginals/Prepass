@@ -22,7 +22,9 @@
   }: {
     value?: string;
     label?: string;
-    type?: 'text' | 'email' | 'password' | 'number' | 'search' | 'url';
+    // Phase 31: `datetime-local` joins the union (the contest schedule form
+    // — additive, the styling is type-agnostic).
+    type?: 'text' | 'email' | 'password' | 'number' | 'search' | 'url' | 'datetime-local';
     placeholder?: string;
     disabled?: boolean;
     required?: boolean;

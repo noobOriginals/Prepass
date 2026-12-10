@@ -10,7 +10,7 @@
   import DiscussionThread from '#lib/components/DiscussionThread.svelte';
   import StatementLeaderboard from '#lib/components/StatementLeaderboard.svelte';
   import { Alert, Badge, Button, Card } from '#lib/components/ui';
-  import type { AuthUser, FavouriteToggleResponse, Page, PracticeSessionDetail, ReferenceSolutionResponse, StatementDetail, SubmissionSummary } from '#lib/types';
+  import type { AuthUser, FavouriteToggleResponse, Page, PracticeSessionDetail, ReferenceSolutionResponse, StatementContestRef, StatementDetail, SubmissionSummary } from '#lib/types';
 
   let slug = $derived(page.params.slug as string);
   let stmt = $state<StatementDetail | null>(null);
@@ -32,6 +32,15 @@
   // statement, the page offers "solve in this session" (the submit flow
   // then tags the submission; the server validates the tag regardless).
   let practiceSession = $state<PracticeSessionDetail | null>(null);
+
+  // Phase 31: the LIVE contests (published + inside their window) that
+  // include this statement — the API's statement-scoped surface
+  // (GET /api/statements/{slug}/contests; visibility-filtered). When one
+  // exists, the page offers "submit to this contest" (the submit page then
+  // tags the submission; the server validates the tag regardless). Lean
+  // display: the FIRST live contest gets the offer; "+N more" links to the
+  // listing (usually there is exactly one).
+  let liveContests = $state<StatementContestRef[]>([]);
 
   // Phase 26: the favourite state — seeded from the detail DTO (the
   // documented fold-in: `is_favourited` rides the statement detail for
@@ -63,16 +72,25 @@
     if (getToken()) {
       try {
         currentUser = await me();
-        const [subs, session] = await Promise.all([
+        const [subs, session, contests] = await Promise.all([
           api<Page<SubmissionSummary>>(`/submissions?statement_slug=${slug}&per_page=1`),
-          api<PracticeSessionDetail | null>('/practice/sessions/current')
+          api<PracticeSessionDetail | null>('/practice/sessions/current'),
+          // Phase 31: the live contests that include this statement (the
+          // statement-scoped participation surface — public endpoint, but
+          // the offer only matters for authenticated users; a failure never
+          // blocks the page).
+          api<StatementContestRef[]>(`/statements/${encodeURIComponent(slug)}/contests`).catch(
+            () => [] as StatementContestRef[]
+          )
         ]);
         mySubmissionCount = subs.total;
         practiceSession = session;
+        liveContests = contests;
       } catch {
         currentUser = null;
         mySubmissionCount = null;
         practiceSession = null;
+        liveContests = [];
       }
     }
     loading = false;
@@ -139,6 +157,11 @@
     !!practiceSession &&
       practiceSession.items.some((item) => item.statement.slug === stmt?.slug)
   );
+
+  // Phase 31: the live-contest offer — the FIRST live contest that includes
+  // this statement (the API already filtered to live + included +
+  // visibility; the lean display shows one offer + a "+N more" note).
+  const liveContest = $derived(liveContests.length > 0 ? liveContests[0] : null);
 
   function formatDate(iso: string): string {
     return new Date(iso).toLocaleDateString();
@@ -293,6 +316,21 @@
         submissions you make now count toward its summary.
       </Alert>
     {/if}
+    {#if liveContest}
+      <!-- Phase 31: the contest context — a LIVE contest (published +
+           inside its window) includes this statement; the button below
+           leads into the tagging submit flow (the contest page lives at
+           /contests/{liveContest.slug}). -->
+      <Alert tone="info">
+        <strong><a href={`/contests/${liveContest.slug}`}>{liveContest.title}</a></strong>
+        is live and includes this problem — submissions you make now count
+        toward the contest.
+        {#if liveContests.length > 1}
+          (+{liveContests.length - 1} more live contest{liveContests.length - 1 === 1 ? '' : 's'} —
+          <a href="/contests">see all</a>)
+        {/if}
+      </Alert>
+    {/if}
     <div class="stmt-actions">
       <!-- Phase 30: when the caller's active session includes this
            statement, the session flow leads (the submit page then offers
@@ -302,6 +340,18 @@
         <Button href={`/statements/${stmt.slug}/submit`}>Solve in this session</Button>
       {:else}
         <Button href={`/statements/${stmt.slug}/submit`}>Submit code</Button>
+      {/if}
+      <!-- Phase 31: the contest flow — a live contest includes this
+           statement; the submit page offers the contest tagging checkbox
+           (pre-selected via ?contest=). Both tags may ride one submission
+           (the documented decision — the columns are independent). -->
+      {#if liveContest}
+        <Button
+          variant="secondary"
+          href={`/statements/${stmt.slug}/submit?contest=${encodeURIComponent(liveContest.slug)}`}
+        >
+          Submit to {liveContest.title}
+        </Button>
       {/if}
       <!-- Phase 26: the heart (server-authoritative toggle; the state rides
            the detail DTO) + "Add to collection" (owner-only items — the

@@ -1251,3 +1251,129 @@ export interface PracticeSessionHistoryItem {
   item_count: number;
   summary: PracticeSessionSummary | null;
 }
+
+// ------------------------------------------------------- Phase 31: contests
+
+/** Contest status. Keep in sync with apps/api/src/models.rs
+ *  `ContestStatus` (migration 0018). The lifecycle: `draft` → `published`
+ *  → `finished`/`cancelled`; `finished` and `cancelled` are TERMINAL.
+ *  Phase 32 adds the auto-finish transition at `ends_at`; Phase 31 finishes
+ *  manually. */
+export type ContestStatus = 'draft' | 'published' | 'finished' | 'cancelled';
+
+/** Contest visibility. Keep in sync with apps/api/src/models.rs
+ *  `ContestVisibility` (migration 0018). Public contests list for everyone;
+ *  private ones only for their creator and admins (the detail 404s for
+ *  everyone else — existence hidden). */
+export type ContestVisibility = 'public' | 'private';
+
+/** The contest's WINDOW STATE — computed server-side (now vs the window)
+ *  and carried by the detail DTO. Independent of `status`: a draft's window
+ *  may be "open" time-wise (participation is still blocked — the tagging
+ *  validation requires `published` AND inside the window). Keep in sync with
+ *  apps/api/src/models.rs `ContestWindowState`. */
+export type ContestWindowState = 'not_started' | 'open' | 'ended';
+
+/** One row of GET /api/contests — the visibility-filtered listing (the
+ *  public card: status/window/problem-count — never hidden data; no
+ *  description_md on the listing). `problem_count` counts only the VISIBLE
+ *  problems (published + open — the collections' count rule). `is_manager`
+ *  is true for the creator and admins. Keep in sync with
+ *  apps/api/src/models.rs `ContestSummary`. */
+export interface ContestSummary {
+  id: string;
+  slug: string;
+  title: string;
+  status: ContestStatus;
+  visibility: ContestVisibility;
+  starts_at: string;
+  ends_at: string;
+  problem_count: number;
+  creator_handle: string;
+  is_manager: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** One problem of a contest — the statement's PUBLIC summary (the
+ *  hidden-subtask rule: contest problems never extend statements) + the
+ *  position (the problem order). Keep in sync with
+ *  apps/api/src/models.rs `ContestProblem`. */
+export interface ContestProblem {
+  statement_id: string;
+  position: number;
+  statement: StatementSummary;
+}
+
+/** The caller's participation state in a contest (rides the detail DTO for
+ *  authenticated callers; `null` for anonymous). Lean this phase: the
+ *  tagged-submission COUNT (standings are Phase 32). Keep in sync with
+ *  apps/api/src/models.rs `ContestYourParticipation`. */
+export interface ContestYourParticipation {
+  submission_count: number;
+}
+
+/** GET /api/contests/{slug} — the contest detail: the summary fields + the
+ *  description + the ORDERED problem list + the server-computed
+ *  `window_state` + the caller's participation state (when authed). Keep in
+ *  sync with apps/api/src/models.rs `ContestDetail` (the summary fields are
+ *  flattened into the top level). */
+export interface ContestDetail extends ContestSummary {
+  description_md: string;
+  problems: ContestProblem[];
+  window_state: ContestWindowState;
+  /** The caller's participation — `null` for anonymous callers. */
+  you: ContestYourParticipation | null;
+}
+
+/** POST /api/contests body. `slug` is user-chosen or auto-generated from
+ *  the title; `visibility` defaults to public; the contest is DRAFT by
+ *  default (status is not settable — the lifecycle endpoints own it). The
+ *  window MAY be in the past at creation (documented — the lifecycle gates
+ *  participation). Keep in sync with
+ *  apps/api/src/models.rs `CreateContestRequest`. */
+export interface CreateContestRequest {
+  slug?: string;
+  title: string;
+  description_md?: string;
+  starts_at: string;
+  ends_at: string;
+  visibility?: ContestVisibility;
+}
+
+/** PATCH /api/contests/{slug} body — the editable card/schedule fields.
+ *  Edit rules: draft → all editable; published → the WINDOW is locked (the
+ *  contest is live) but title/description/visibility stay editable;
+ *  finished/cancelled → immutable (409). The slug is never editable. Keep
+ *  in sync with apps/api/src/models.rs `UpdateContestRequest`. */
+export interface UpdateContestRequest {
+  title?: string;
+  description_md?: string;
+  starts_at?: string;
+  ends_at?: string;
+  visibility?: ContestVisibility;
+}
+
+/** POST /api/contests/{slug}/problems body — add a problem. `position` is
+ *  optional (absent appends at max + 1). The statement must be published +
+ *  open (404 otherwise). Draft-only (a published contest's problem set is
+ *  locked — 409). Keep in sync with
+ *  apps/api/src/models.rs `AddContestProblemRequest`. */
+export interface AddContestProblemRequest {
+  statement_id: string;
+  position?: number;
+}
+
+/** One row of GET /api/statements/{slug}/contests — a contest that is LIVE
+ *  (published + inside its window) AND includes the statement, with the
+ *  visibility filter applied. Powers the statement page's "submit to this
+ *  contest" offer + the submit page's tagging checkbox. The `id` is the tag
+ *  the submit endpoint validates. Keep in sync with
+ *  apps/api/src/models.rs `StatementContestRef`. */
+export interface StatementContestRef {
+  id: string;
+  slug: string;
+  title: string;
+  starts_at: string;
+  ends_at: string;
+}

@@ -134,6 +134,19 @@
           href="/leaderboards"
           onclick={closeMenu}
         >Leaderboards</a>
+        <!-- Phase 31: contests — a PUBLIC surface (the public contest
+             listing is visibility-filtered: public contests for everyone,
+             the caller's own + admins see more when authenticated), so the
+             link sits outside the isAuthed block like Browse/Collections/
+             Leaderboards. The same nav-links block feeds the desktop bar
+             AND the collapsed mobile menu. -->
+        <a
+          class="nav-link"
+          class:active={active('/contests')}
+          aria-current={active('/contests') ? 'page' : undefined}
+          href="/contests"
+          onclick={closeMenu}
+        >Contests</a>
         {#if isAuthed}
           <a
             class="nav-link"

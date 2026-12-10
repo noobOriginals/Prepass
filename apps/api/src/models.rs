@@ -2187,3 +2187,183 @@ pub struct PracticeSessionHistoryItem {
     pub item_count: i64,
     pub summary: Option<PracticeSessionSummary>,
 }
+
+// ------------------------------------------------------- Phase 31: contests
+
+/// Contest status (migration 0018). The lifecycle: `draft` → `published` →
+/// `finished`/`cancelled`. `finished` and `cancelled` are TERMINAL (the API
+/// 409s any transition out of one). Phase 32 adds the auto-finish
+/// transition at `ends_at`; Phase 31 finishes manually.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "contest_status", rename_all = "lowercase")]
+pub enum ContestStatus {
+    Draft,
+    Published,
+    Finished,
+    Cancelled,
+}
+
+impl ContestStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ContestStatus::Draft => "draft",
+            ContestStatus::Published => "published",
+            ContestStatus::Finished => "finished",
+            ContestStatus::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Contest visibility (migration 0018 — the repo's visibility-enum
+/// convention, like `collection_visibility`). Public contests list for
+/// everyone; private ones only for their creator and admins (the detail
+/// 404s for everyone else — existence hidden).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "contest_visibility", rename_all = "lowercase")]
+pub enum ContestVisibility {
+    Public,
+    Private,
+}
+
+impl ContestVisibility {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ContestVisibility::Public => "public",
+            ContestVisibility::Private => "private",
+        }
+    }
+}
+
+/// The contest's WINDOW STATE — computed server-side (now vs the window)
+/// and carried by the detail DTO. Independent of `status`: a draft's
+/// window may be "open" time-wise (participation is still blocked — the
+/// tagging validation requires `published` AND inside the window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContestWindowState {
+    /// now < starts_at — the window has not opened yet.
+    NotStarted,
+    /// starts_at <= now <= ends_at — the window is open.
+    Open,
+    /// now > ends_at — the window has closed.
+    Ended,
+}
+
+/// Request body of `POST /api/contests` — the contest's schedule + card.
+/// `slug` is user-chosen or auto-generated from the title (the collections'
+/// shape); `visibility` defaults to public; the contest is DRAFT by
+/// default (status is not settable here — the lifecycle endpoints own it).
+/// The window MAY be in the past at creation (documented decision — the
+/// lifecycle gates participation; `publish` requires `ends_at > now()`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateContestRequest {
+    pub slug: Option<String>,
+    pub title: String,
+    pub description_md: Option<String>,
+    pub starts_at: DateTime<Utc>,
+    pub ends_at: DateTime<Utc>,
+    pub visibility: Option<ContestVisibility>,
+}
+
+/// Request body of `PATCH /api/contests/{slug}` — the editable card/schedule
+/// fields. Edit rules (documented in handlers/contests.rs): draft → all of
+/// these editable; published → the WINDOW is locked (the contest is live)
+/// but title/description/visibility stay editable; finished/cancelled →
+/// immutable (409). The slug is never editable (URL stability).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateContestRequest {
+    pub title: Option<String>,
+    pub description_md: Option<String>,
+    pub starts_at: Option<DateTime<Utc>>,
+    pub ends_at: Option<DateTime<Utc>>,
+    pub visibility: Option<ContestVisibility>,
+}
+
+/// Request body of `POST /api/contests/{slug}/problems` — add a problem.
+/// `position` is optional: absent appends (max + 1), present inserts at
+/// that position (gaps allowed — the collection_items ordering shape). The
+/// statement must be published + open (404 otherwise — the collections'
+/// rule). Draft-only (a published contest's problem set is locked — 409).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddContestProblemRequest {
+    pub statement_id: Uuid,
+    pub position: Option<i32>,
+}
+
+/// One row of `GET /api/contests` — the visibility-filtered listing. The
+/// listing carries the public card data only (status/window/problem-count —
+/// never hidden data). `problem_count` counts only the contest's VISIBLE
+/// problems (published + open — the collections' count rule, so the count
+/// never disagrees with the detail page's list). `is_manager` is true for
+/// the creator and admins (the management affordance's data source).
+#[derive(Debug, Clone, Serialize)]
+pub struct ContestSummary {
+    pub id: Uuid,
+    pub slug: String,
+    pub title: String,
+    pub status: ContestStatus,
+    pub visibility: ContestVisibility,
+    pub starts_at: DateTime<Utc>,
+    pub ends_at: DateTime<Utc>,
+    pub problem_count: i64,
+    pub creator_handle: String,
+    pub is_manager: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One problem of a contest — the statement's PUBLIC summary (the
+/// hidden-subtask rule: contest problems never extend statements) + the
+/// position (the problem order).
+#[derive(Debug, Clone, Serialize)]
+pub struct ContestProblem {
+    pub statement_id: Uuid,
+    pub position: i32,
+    pub statement: StatementSummary,
+}
+
+/// The caller's participation state in a contest (rides the detail DTO for
+/// authenticated callers; `null` for anonymous). Lean this phase: the
+/// tagged-submission COUNT (standings are Phase 32 — computed live over
+/// the window, never from this counter).
+#[derive(Debug, Clone, Serialize)]
+pub struct ContestYourParticipation {
+    /// The caller's submissions tagged with this contest.
+    pub submission_count: i64,
+}
+
+/// `GET /api/contests/{slug}` — the contest detail: the summary fields +
+/// the description + the ORDERED problem list + the server-computed
+/// `window_state` + the caller's participation state (when authed).
+/// Visibility-enforced (private → creator/admin only; 404 otherwise).
+#[derive(Debug, Clone, Serialize)]
+pub struct ContestDetail {
+    #[serde(flatten)]
+    pub summary: ContestSummary,
+    pub description_md: String,
+    pub problems: Vec<ContestProblem>,
+    pub window_state: ContestWindowState,
+    /// The caller's participation — `null` for anonymous callers.
+    pub you: Option<ContestYourParticipation>,
+}
+
+/// One row of `GET /api/statements/{slug}/contests` — a contest that is
+/// LIVE (published + inside its window) AND includes the statement, with
+/// the visibility filter applied (public contests for everyone; private
+/// only for their creator/admins). Powers the statement page's "submit to
+/// this contest" offer + the submit page's tagging checkbox (the Phase 30
+/// "solve in this session" parallel). The `id` is the tag the submit
+/// endpoint validates.
+#[derive(Debug, Clone, Serialize)]
+pub struct StatementContestRef {
+    pub id: Uuid,
+    pub slug: String,
+    pub title: String,
+    pub starts_at: DateTime<Utc>,
+    pub ends_at: DateTime<Utc>,
+}

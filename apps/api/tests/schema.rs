@@ -142,6 +142,8 @@ async fn migrations_apply_cleanly_and_are_idempotent() {
         "audit_events",
         "practice_sessions",
         "practice_session_items",
+        "contests",
+        "contest_problems",
     ] {
         assert!(tables.contains(&table.to_string()), "missing table {table}");
     }
@@ -221,6 +223,12 @@ async fn enum_labels_are_locked() {
         "practice_session_status.active",
         "practice_session_status.summary",
         "practice_session_status.abandoned",
+        "contest_status.draft",
+        "contest_status.published",
+        "contest_status.finished",
+        "contest_status.cancelled",
+        "contest_visibility.public",
+        "contest_visibility.private",
     ];
     for label in expected {
         assert!(
@@ -4284,6 +4292,446 @@ async fn migration_0017_applies_on_a_database_with_data_and_enforces_its_rules()
         assert_eq!(summary.problems_scored, 1);
         assert_eq!(summary.attempts, 2);
     }
+
+    let _ = std::fs::remove_dir_all(&staged_dir);
+    if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {
+        let _ = sqlx::query(&format!(
+            r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
+        ))
+        .execute(&admin)
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn migration_0018_applies_on_a_database_with_data_and_enforces_its_rules() {
+    dotenvy::dotenv().ok();
+    let Some(base_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    let database = format!(
+        "prepass_schema_0018_test_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before UNIX epoch")
+            .as_nanos()
+    );
+    let admin = sqlx::PgPool::connect(&with_database(&base_url, "postgres"))
+        .await
+        .expect("connect to maintenance db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{database}""#))
+        .execute(&admin)
+        .await
+        .expect("create throwaway db");
+    drop(admin);
+
+    let url = with_database(&base_url, &database);
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to throwaway db");
+
+    // --- stage 1: apply migrations 0001–0017 only (the pre-Phase-31 schema
+    // — no contest tables, submissions has no contest_id).
+    let staged_dir = std::env::temp_dir().join(format!(
+        "prepass-schema-staged-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&staged_dir).expect("create staged migrations dir");
+    for name in [
+        "0001_init.sql",
+        "0002_judging.sql",
+        "0003_curation.sql",
+        "0004_submissions_failure_reason.sql",
+        "0005_sessions_audit_rate_limits.sql",
+        "0006_languages_rust_c_go.sql",
+        "0007_statement_integrity.sql",
+        "0008_revisions.sql",
+        "0009_statement_validations.sql",
+        "0010_test_generators.sql",
+        "0011_curation_v2.sql",
+        "0012_profiles_reputation.sql",
+        "0013_favourites_collections.sql",
+        "0014_discussions.sql",
+        "0015_tags_difficulty.sql",
+        "0016_leaderboards.sql",
+        "0017_practice_sessions.sql",
+    ] {
+        std::fs::copy(migrations_dir().join(name), staged_dir.join(name))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    sqlx::migrate::Migrator::new(staged_dir.clone())
+        .await
+        .expect("load staged migrations")
+        .run(&pool)
+        .await
+        .expect("apply migrations 0001-0017");
+
+    // --- stage 2: pre-Phase-31 data — a user, a statement and a SUBMISSION
+    // (the tag column 0018 adds must leave it untouched: NULL = untagged).
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v31@example.com', 'hash', 'v31', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert user");
+    let statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v31-target', 't31', '# t31', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v31@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert statement");
+    let pre_existing_submission: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO submissions (statement_id, user_id, language, source_file, status)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v31@example.com'), 'python',
+                 'x.py', 'scored')
+         RETURNING id",
+    )
+    .bind(statement_id)
+    .fetch_one(&pool)
+    .await
+    .expect("insert pre-Phase-31 submission");
+
+    // --- stage 3: apply the full migration set — 0018 runs on the data.
+    sqlx::migrate::Migrator::new(migrations_dir())
+        .await
+        .expect("load migrations")
+        .run(&pool)
+        .await
+        .expect("apply migration 0018 on a database with data");
+
+    // ---- ADDITIVE: the pre-Phase-31 submission survives, UNtagged.
+    let tag: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT contest_id FROM submissions WHERE id = $1")
+            .bind(pre_existing_submission)
+            .fetch_one(&pool)
+            .await
+            .expect("read the pre-existing submission");
+    assert!(tag.is_none(), "existing submissions stay untagged (NULL)");
+    let users_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&pool)
+        .await
+        .expect("count users");
+    assert_eq!(users_left, 1, "0018 must not disturb users");
+
+    // ---- column shapes (contract pins).
+    for (table, column, expected_type, nullable) in [
+        ("contests", "id", "uuid", "NO"),
+        ("contests", "slug", "text", "NO"),
+        ("contests", "title", "text", "NO"),
+        ("contests", "description_md", "text", "NO"),
+        ("contests", "starts_at", "timestamp with time zone", "NO"),
+        ("contests", "ends_at", "timestamp with time zone", "NO"),
+        ("contests", "status", "USER-DEFINED", "NO"),
+        ("contests", "creator_id", "uuid", "NO"),
+        ("contests", "visibility", "USER-DEFINED", "NO"),
+        ("contests", "created_at", "timestamp with time zone", "NO"),
+        ("contests", "updated_at", "timestamp with time zone", "NO"),
+        ("contest_problems", "contest_id", "uuid", "NO"),
+        ("contest_problems", "statement_id", "uuid", "NO"),
+        ("contest_problems", "position", "integer", "NO"),
+        ("submissions", "contest_id", "uuid", "YES"),
+    ] {
+        let (data_type, is_nullable): (String, String) = sqlx::query_as(
+            "SELECT data_type, is_nullable FROM information_schema.columns
+             WHERE table_name = $1 AND column_name = $2",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_else(|_| panic!("{table}.{column} must exist"));
+        assert_eq!(
+            data_type, expected_type,
+            "{table}.{column} must be {expected_type}"
+        );
+        assert_eq!(
+            is_nullable, nullable,
+            "{table}.{column} nullability must be {nullable}"
+        );
+    }
+    // The status + visibility columns' UNDERLYING types are the Phase 31
+    // enums (information_schema reports enum columns as USER-DEFINED).
+    for (column, expected_udt) in [
+        ("status", "contest_status"),
+        ("visibility", "contest_visibility"),
+    ] {
+        let udt: String = sqlx::query_scalar(
+            "SELECT udt_name FROM information_schema.columns
+             WHERE table_name = 'contests' AND column_name = $1",
+        )
+        .bind(column)
+        .fetch_one(&pool)
+        .await
+        .expect("read udt");
+        assert_eq!(
+            udt, expected_udt,
+            "contests.{column} must be the {expected_udt} enum"
+        );
+    }
+
+    // ---- FK delete rules (the documented stances), pinned EXACTLY per
+    // (table, column): contests go RESTRICT with their creator (a contest
+    // is a RECORD — the community may have participated; deleting the user
+    // must not silently destroy the history); problems CASCADE with their
+    // contest AND their statement; submissions go SET NULL with their
+    // contest (a deleted contest's submissions survive, untagged).
+    for (table, column, delete_rule) in [
+        ("contests", "creator_id", "RESTRICT"),
+        ("contest_problems", "contest_id", "CASCADE"),
+        ("contest_problems", "statement_id", "CASCADE"),
+        ("submissions", "contest_id", "SET NULL"),
+    ] {
+        let rule: Option<String> = sqlx::query_scalar(
+            "SELECT rc.delete_rule
+               FROM information_schema.referential_constraints rc
+               JOIN information_schema.key_column_usage kcu
+                 ON kcu.constraint_name = rc.constraint_name
+              WHERE kcu.table_name = $1
+                AND kcu.column_name = $2
+                AND rc.unique_constraint_schema = 'public'",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_optional(&pool)
+        .await
+        .expect("read FK rule");
+        assert_eq!(
+            rule.as_deref(),
+            Some(delete_rule),
+            "{table}.{column} must carry the {delete_rule} FK rule"
+        );
+    }
+
+    // ---- the window CHECK: ends_at > starts_at (inverted + equal both
+    // rejected; the API's 400 is the normal path — the CHECK is the
+    // corruption/race backstop).
+    sqlx::query(
+        "INSERT INTO contests (slug, title, starts_at, ends_at, creator_id)
+         VALUES ('v31-good', 'good', now() + interval '1 hour', now() + interval '2 hours',
+                 (SELECT id FROM users WHERE email = 'v31@example.com'))",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert well-formed contest");
+    // An INVERTED window (ends before starts) violates the CHECK.
+    let inverted = sqlx::query(
+        "INSERT INTO contests (slug, title, starts_at, ends_at, creator_id)
+         VALUES ('v31-bad-inverted', 'bad', now() + interval '2 hours', now() + interval '1 hour',
+                 (SELECT id FROM users WHERE email = 'v31@example.com'))",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        inverted.is_err(),
+        "the window CHECK must reject an inverted window (ends_at > starts_at)"
+    );
+    // An EQUAL window violates it too (ends_at must be strictly after).
+    let equal = sqlx::query(
+        "INSERT INTO contests (slug, title, starts_at, ends_at, creator_id)
+         VALUES ('v31-bad-equal', 'bad', now() + interval '1 hour', now() + interval '1 hour',
+                 (SELECT id FROM users WHERE email = 'v31@example.com'))",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        equal.is_err(),
+        "the window CHECK must reject an equal window (ends_at must be AFTER starts_at)"
+    );
+
+    // ---- the contest slug is UNIQUE.
+    let duplicate_slug = sqlx::query(
+        "INSERT INTO contests (slug, title, starts_at, ends_at, creator_id)
+         VALUES ('v31-good', 'dup', now(), now() + interval '1 hour',
+                 (SELECT id FROM users WHERE email = 'v31@example.com'))",
+    )
+    .execute(&pool)
+    .await;
+    assert!(duplicate_slug.is_err(), "the contest slug unique must hold");
+
+    // ---- the status defaults to draft; the visibility defaults to public.
+    let (status, visibility): (String, String) = sqlx::query_as(
+        "SELECT status::text, visibility::text FROM contests WHERE slug = 'v31-good'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the seeded contest");
+    assert_eq!(status, "draft", "a new contest is a draft");
+    assert_eq!(visibility, "public", "visibility defaults to public");
+
+    // ---- the problems: position CHECK + the (contest_id, statement_id)
+    // unique + the ordered index.
+    let contest_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM contests WHERE slug = 'v31-good'")
+            .fetch_one(&pool)
+            .await
+            .expect("the v31-good contest");
+    sqlx::query(
+        "INSERT INTO contest_problems (contest_id, statement_id, position)
+         VALUES ($1, $2, 0)",
+    )
+    .bind(contest_id)
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert first problem");
+    let duplicate_problem = sqlx::query(
+        "INSERT INTO contest_problems (contest_id, statement_id, position)
+         VALUES ($1, $2, 1)",
+    )
+    .bind(contest_id)
+    .bind(statement_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        duplicate_problem.is_err(),
+        "the (contest_id, statement_id) unique must hold"
+    );
+    // The position CHECK: a DISTINCT statement (so the unique above cannot
+    // be the failure) with position -1 must be rejected by the CHECK.
+    let second_statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v31-target-2', 't31b', '# t31b', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v31@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert second statement");
+    let negative_position = sqlx::query(
+        "INSERT INTO contest_problems (contest_id, statement_id, position)
+         VALUES ($1, $2, -1)",
+    )
+    .bind(contest_id)
+    .bind(second_statement_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        negative_position.is_err(),
+        "the position CHECK must reject -1"
+    );
+    let index_def: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes
+         WHERE tablename = 'contest_problems'
+           AND indexname = 'contest_problems_contest_idx'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    let index_def = index_def.expect("contest_problems_contest_idx must exist");
+    assert!(
+        index_def.contains("contest_id") && index_def.contains("position"),
+        "the problems index must cover (contest_id, position): {index_def}"
+    );
+
+    // ---- the submissions tag index exists (the Phase 32 standings read).
+    let tag_index: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes
+         WHERE tablename = 'submissions'
+           AND indexname = 'submissions_contest_id_idx'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    assert!(
+        tag_index.is_some(),
+        "submissions_contest_id_idx must exist (the Phase 32 standings read)"
+    );
+
+    // ---- the updated_at trigger rides the mutable table (the repo
+    // convention — 0001's set_updated_at()).
+    let trigger_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_trigger
+          WHERE tgname = 'contests_set_updated_at'
+            AND tgrelid = 'contests'::regclass
+            AND NOT tgisinternal",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count triggers");
+    assert_eq!(
+        trigger_count, 1,
+        "contests must carry the updated_at trigger"
+    );
+
+    // ---- the enum labels (the lifecycle + visibility vocabularies).
+    for (enum_name, labels) in [
+        (
+            "contest_status",
+            vec!["draft", "published", "finished", "cancelled"],
+        ),
+        ("contest_visibility", vec!["public", "private"]),
+    ] {
+        let found: Vec<String> = sqlx::query_scalar(
+            "SELECT e.enumlabel FROM pg_enum e
+              JOIN pg_type t ON t.oid = e.enumtypid
+             WHERE t.typname = $1
+             ORDER BY e.enumsortorder",
+        )
+        .bind(enum_name)
+        .fetch_all(&pool)
+        .await
+        .expect("read enum labels");
+        assert_eq!(
+            found, labels,
+            "the {enum_name} labels must match the migration exactly"
+        );
+    }
+
+    // ---- the SET NULL stance, exercised: tagging a submission then
+    // deleting the contest leaves the submission ALIVE, untagged.
+    sqlx::query("UPDATE submissions SET contest_id = $1 WHERE id = $2")
+        .bind(contest_id)
+        .bind(pre_existing_submission)
+        .execute(&pool)
+        .await
+        .expect("tag the pre-existing submission");
+    sqlx::query("DELETE FROM contests WHERE id = $1")
+        .bind(contest_id)
+        .execute(&pool)
+        .await
+        .expect("delete the contest");
+    let survives: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT contest_id FROM submissions WHERE id = $1")
+            .bind(pre_existing_submission)
+            .fetch_one(&pool)
+            .await
+            .expect("the submission must survive the contest deletion");
+    assert!(
+        survives.is_none(),
+        "a deleted contest's submissions survive, UNtagged (SET NULL)"
+    );
+    let problems_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM contest_problems")
+        .fetch_one(&pool)
+        .await
+        .expect("count problems");
+    assert_eq!(
+        problems_left, 0,
+        "the deleted contest's problems went with it (CASCADE)"
+    );
+
+    // ---- the RESTRICT stance, exercised: a contest's creator cannot be
+    // deleted while the contest exists (a contest is a RECORD).
+    sqlx::query(
+        "INSERT INTO contests (slug, title, starts_at, ends_at, creator_id)
+         VALUES ('v31-restrict', 'restrict', now(), now() + interval '1 hour',
+                 (SELECT id FROM users WHERE email = 'v31@example.com'))",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert the restrict contest");
+    let user_delete = sqlx::query("DELETE FROM users WHERE email = 'v31@example.com'")
+        .execute(&pool)
+        .await;
+    assert!(
+        user_delete.is_err(),
+        "the creator FK must be RESTRICT (a contest is a record)"
+    );
 
     let _ = std::fs::remove_dir_all(&staged_dir);
     if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {

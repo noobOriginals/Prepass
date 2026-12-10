@@ -4,7 +4,12 @@
   import { goto } from '$app/navigation';
   import { api, apiForm, ApiError, getToken } from '#lib/api';
   import { Alert, Button, Card } from '#lib/components/ui';
-  import type { PracticeSessionDetail, StatementDetail, SubmissionCreated } from '#lib/types';
+  import type {
+    PracticeSessionDetail,
+    StatementContestRef,
+    StatementDetail,
+    SubmissionCreated
+  } from '#lib/types';
 
   let slug = $derived(page.params.slug as string);
 
@@ -34,10 +39,28 @@
   let practiceSession = $state<PracticeSessionDetail | null>(null);
   let tagSubmission = $state(true);
 
+  // Phase 31: the LIVE contests (published + inside their window) that
+  // include this statement — the statement-scoped surface
+  // (GET /api/statements/{slug}/contests). When the caller arrived via the
+  // statement page's "submit to this contest" offer, ?contest={slug}
+  // pre-selects the contest; otherwise the first live contest is offered.
+  // The checkbox is CHECKED BY DEFAULT (the Phase 30 pattern); the SERVER
+  // validates the tag regardless. A submission may carry BOTH tags (the
+  // documented decision — the columns are independent).
+  let liveContests = $state<StatementContestRef[]>([]);
+  let tagContest = $state(true);
+
   let expectedExt = $derived(stmt ? EXPECTED_EXT[stmt.language] ?? '' : '');
   const inPracticeSession = $derived(
     !!practiceSession &&
       practiceSession.items.some((item) => item.statement.slug === stmt?.slug)
+  );
+  // The contest the ?contest= param points at (when it is one of the live
+  // contests); otherwise the first live contest.
+  const contestParam = $derived(page.url.searchParams.get('contest'));
+  const selectedContest = $derived(
+    liveContests.find((c) => c.slug === contestParam) ??
+      (liveContests.length > 0 ? liveContests[0] : null)
   );
 
   onMount(async () => {
@@ -56,13 +79,15 @@
     }
     // The practice session is a bonus — its failure must never block the
     // submit form (the tag is optional; the server validates regardless).
-    try {
-      practiceSession = await api<PracticeSessionDetail | null>(
-        '/practice/sessions/current'
-      );
-    } catch {
-      practiceSession = null;
-    }
+    // Same for the live-contest surface (Phase 31).
+    const [session, contests] = await Promise.all([
+      api<PracticeSessionDetail | null>('/practice/sessions/current').catch(() => null),
+      api<StatementContestRef[]>(`/statements/${encodeURIComponent(slug)}/contests`).catch(
+        () => [] as StatementContestRef[]
+      )
+    ]);
+    practiceSession = session;
+    liveContests = contests;
     loading = false;
   });
 
@@ -102,6 +127,13 @@
       // inclusion).
       if (inPracticeSession && tagSubmission && practiceSession) {
         form.append('practice_session_id', practiceSession.id);
+      }
+      // Phase 31: tag the submission with the live contest when it includes
+      // this statement AND the user kept the checkbox (the server validates
+      // the tag regardless — published, inside the window, inclusion).
+      // Both tags may ride one submission (the documented decision).
+      if (selectedContest && tagContest) {
+        form.append('contest_id', selectedContest.id);
       }
       const created = await apiForm<SubmissionCreated>(`/statements/${slug}/submissions`, form);
       goto(`/submissions/${created.id}`);
@@ -166,6 +198,27 @@
           The submission is tagged with the session — its summary tracks the
           per-problem best during the session.
           <a href="/practice">View the session</a>.
+        </p>
+      </div>
+    {/if}
+
+    {#if selectedContest}
+      <!-- Phase 31: the contest tagging offer (checked by default — the
+           user can decline; the server validates the tag regardless —
+           published, inside the window, inclusion). The ?contest= param
+           pre-selects the contest the caller arrived from. -->
+      <div class="session-tag">
+        <label class="session-tag-label">
+          <input type="checkbox" bind:checked={tagContest} />
+          Count this submission toward the contest
+          <a href={`/contests/${selectedContest.slug}`}>"{selectedContest.title}"</a>
+        </label>
+        <p class="muted session-tag-note">
+          The window is open — the submission is tagged with the contest.
+          {#if liveContests.length > 1}
+            (+{liveContests.length - 1} more live contest{liveContests.length - 1 === 1 ? '' : 's'} —
+            <a href="/contests">see all</a>)
+          {/if}
         </p>
       </div>
     {/if}
