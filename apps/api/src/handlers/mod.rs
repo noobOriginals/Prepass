@@ -21,6 +21,10 @@ pub mod health;
 /// per-statement bests). Public by default; opt-out honored (self/admin
 /// exceptions — see the module docs).
 pub mod leaderboard;
+/// Phase 30: timed practice sessions — the session lifecycle (start/current/
+/// detail/end/abandon/history) + the stored summary (the documented
+/// aggregation over judge_runs on session-tagged submissions).
+pub mod practice;
 /// Phase 25: the PUBLIC user profile (no auth — public surface only).
 pub mod profile;
 pub mod revisions;

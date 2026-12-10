@@ -149,6 +149,19 @@
             href="/submissions"
             onclick={closeMenu}
           >Submissions</a>
+          <!-- Phase 30: practice — the session surface for authenticated
+               users (sessions are private: the hub + the session pages 404/
+               redirect without a token), so the link sits INSIDE the
+               isAuthed block (unlike the public Browse/Collections/
+               Leaderboards). The same nav-links block feeds the desktop bar
+               AND the collapsed mobile menu. -->
+          <a
+            class="nav-link"
+            class:active={active('/practice')}
+            aria-current={active('/practice') ? 'page' : undefined}
+            href="/practice"
+            onclick={closeMenu}
+          >Practice</a>
           {#if user && (user.role === 'curator' || user.role === 'admin')}
             <a
               class="nav-link"

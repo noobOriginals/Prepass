@@ -10,7 +10,7 @@
   import DiscussionThread from '#lib/components/DiscussionThread.svelte';
   import StatementLeaderboard from '#lib/components/StatementLeaderboard.svelte';
   import { Alert, Badge, Button, Card } from '#lib/components/ui';
-  import type { AuthUser, FavouriteToggleResponse, Page, ReferenceSolutionResponse, StatementDetail, SubmissionSummary } from '#lib/types';
+  import type { AuthUser, FavouriteToggleResponse, Page, PracticeSessionDetail, ReferenceSolutionResponse, StatementDetail, SubmissionSummary } from '#lib/types';
 
   let slug = $derived(page.params.slug as string);
   let stmt = $state<StatementDetail | null>(null);
@@ -27,6 +27,11 @@
 
   // The viewer's own submissions for this statement (counts only).
   let mySubmissionCount = $state<number | null>(null);
+
+  // Phase 30: the caller's ACTIVE practice session — when it includes this
+  // statement, the page offers "solve in this session" (the submit flow
+  // then tags the submission; the server validates the tag regardless).
+  let practiceSession = $state<PracticeSessionDetail | null>(null);
 
   // Phase 26: the favourite state — seeded from the detail DTO (the
   // documented fold-in: `is_favourited` rides the statement detail for
@@ -58,11 +63,16 @@
     if (getToken()) {
       try {
         currentUser = await me();
-        const subs = await api<Page<SubmissionSummary>>(`/submissions?statement_slug=${slug}&per_page=1`);
+        const [subs, session] = await Promise.all([
+          api<Page<SubmissionSummary>>(`/submissions?statement_slug=${slug}&per_page=1`),
+          api<PracticeSessionDetail | null>('/practice/sessions/current')
+        ]);
         mySubmissionCount = subs.total;
+        practiceSession = session;
       } catch {
         currentUser = null;
         mySubmissionCount = null;
+        practiceSession = null;
       }
     }
     loading = false;
@@ -121,6 +131,14 @@
     !!currentUser && (currentUser.role === 'moderator' || currentUser.role === 'admin')
   );
   const canPostDiscussion = $derived(!!currentUser && !isClosed);
+  // Phase 30: the "solve in this session" affordance — the caller has an
+  // ACTIVE session that INCLUDES this statement (the session's FIXED
+  // problem set). The submit page picks the session up from the current
+  // session itself (the tag is server-validated regardless).
+  const inPracticeSession = $derived(
+    !!practiceSession &&
+      practiceSession.items.some((item) => item.statement.slug === stmt?.slug)
+  );
 
   function formatDate(iso: string): string {
     return new Date(iso).toLocaleDateString();
@@ -267,8 +285,24 @@
       </div>
     {/if}
   {:else if currentUser}
+    {#if inPracticeSession}
+      <!-- Phase 30: the session context — the button below leads into the
+           tagging submit flow; the session itself lives on /practice. -->
+      <Alert tone="info">
+        This problem is part of your active <a href="/practice">practice session</a> —
+        submissions you make now count toward its summary.
+      </Alert>
+    {/if}
     <div class="stmt-actions">
-      <Button href={`/statements/${stmt.slug}/submit`}>Submit code</Button>
+      <!-- Phase 30: when the caller's active session includes this
+           statement, the session flow leads (the submit page then offers
+           the tagging checkbox — the submission counts toward the
+           session's summary). -->
+      {#if inPracticeSession}
+        <Button href={`/statements/${stmt.slug}/submit`}>Solve in this session</Button>
+      {:else}
+        <Button href={`/statements/${stmt.slug}/submit`}>Submit code</Button>
+      {/if}
       <!-- Phase 26: the heart (server-authoritative toggle; the state rides
            the detail DTO) + "Add to collection" (owner-only items — the
            modal lists the caller's collections). Both authenticated-only:

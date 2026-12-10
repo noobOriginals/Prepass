@@ -62,8 +62,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 27 — Discussions & community moderation | ✅ Done | `a0e008d` |
 | 28 — Tags & difficulty ratings | ✅ Done | `747bce1` |
 | 29 — Leaderboards | ✅ Done | `431ba2a` |
+| 30 — Timed practice sessions | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 30 — Timed practice sessions**
+**Next up: Phase 31 — Contests: model, management & participation**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -3522,3 +3523,187 @@ cargo test -p prepass-api --test schema migration_0016 # migration contract
   self/admin rule); the boards' DTO key-set leak-pin pattern
   (`assert_entry_keys`/`assert_global_entry_keys` in `phase29.rs`) is the
   response-body scan pattern to reuse for the hidden-data leak scans.
+
+### Phase 30 — Timed practice sessions — ✅ Done
+
+**Scope**: self-paced timed practice (roadmap 5) — `practice_sessions`
+(user, time budget, status) + `practice_session_items` (the FIXED pick);
+flow: pick problems (browse/collection) → start → statement pages offer
+"solve in this session" → submissions tagged `practice_session_id` →
+session summary (per-problem best during session, elapsed time, scores);
+lifecycle start/active/summary/abandon; self-paced (no synchronized start).
+
+**Done**
+- **Migration 0017 (additive)** — `practice_sessions`: user FK CASCADE;
+  `time_budget_minutes` INTEGER CHECK 5..=480 (DECISION: MINUTES — the
+  natural unit; the API 400s outside, the CHECK is the backstop); `status`
+  Postgres enum `practice_session_status` (active/summary/abandoned — the
+  repo's status-column convention); the ended_at lifecycle CHECK (active ⇒
+  NULL, terminal ⇒ NOT NULL); `summary` JSONB (the store-on-end snapshot);
+  the PARTIAL UNIQUE INDEX `WHERE status='active'` — **ONE ACTIVE SESSION
+  PER USER** (DECISION: a new start while one is active → **409** "end or
+  abandon your current session first"; auto-abandon considered + rejected —
+  silently killing a running session destroys its in-flight state; the
+  index is the race backstop, 23505 → the same 409); `(user_id,
+  created_at DESC)` history index; the updated_at trigger.
+  `practice_session_items`: both FKs CASCADE (the Phase 13/26 stance — a
+  deleted statement's items vanish, the session survives with a shorter
+  list); `position >= 0` dense 0..n-1 = the PICK ORDER, written once at
+  start (the problems are FIXED — no add/remove endpoints exist); UNIQUE
+  (session_id, statement_id); (session_id, position) index.
+  `submissions.practice_session_id` nullable FK **SET NULL** + index
+  (DECISION: a deleted session's submissions SURVIVE untagged — a
+  submission is the user's work). **No session-delete endpoint** (DECISION:
+  the summary IS the record; the FK stances are future-proofing). Staged-on-
+  data proof + contract pins (`schema.rs` `migration_0017_...`: additive on
+  a pre-existing submission, column shapes, the exact FK delete rules,
+  bounds CHECK, one-active + its partiality, ended_at/position CHECKs,
+  unique, trigger, jsonb→Rust-DTO deserialize); the enum-label lock + the
+  fresh-DB table list extended.
+- **Session API** (`handlers/practice.rs`) — `POST /api/practice/sessions`
+  (auth; `time_budget_minutes` + `statement_slugs` 1..=20 — the documented
+  cap; 400 empty/over-cap/duplicate; statements published+open → **404**
+  otherwise, the collections-items convention; one transaction);
+  `GET …/sessions/current` (**200 + null** when none — DECISION: not a 404,
+  "no session" is a normal state the UI polls); `GET …/sessions/{id}`
+  (owner-only — stranger/missing → the same **404**, existence hidden, the
+  submissions convention); `POST …/end` (computes + STORES the summary;
+  the `AND status='active'` UPDATE guard makes the transition race-safe —
+  the loser 409s); `POST …/abandon` (NO summary — DECISION: the
+  abandonment IS the record); `GET …/sessions` (paginated history, newest
+  first, caller-scoped, carries the stored summary per row). Non-active
+  transitions → 409 (terminal states are immutable).
+- **Submission tagging** — the submit endpoint's OPTIONAL
+  `practice_session_id` multipart text field (DECISION: explicit over
+  derived — a derived tag would surprise users submitting outside the
+  session; the server validates regardless, so the UI can't forge it).
+  Validation runs BEFORE the rate limit + INSERT (the Phase 10
+  anti-lockout ordering): malformed → 400; missing/not-the-caller's → 404
+  (existence hidden); not ACTIVE → 409 (the lifecycle state rejects the
+  tag); statement not in the session → 400; empty string → untagged.
+  **Sessions TAG SUBMISSIONS, NOT `scores`** (the Phase 29 handoff — the
+  all-time best/latest cache is untouched; per-session bests are a separate
+  aggregation). Untagged submissions unaffected. The point-in-time race
+  (session ended between validation and INSERT → the submission stays
+  tagged but misses the snapshot) is documented + accepted (milliseconds,
+  harmless — the submission remains tagged + visible).
+- **The session summary** — computed on `end`, **stored** on the row
+  (DECISION: store-on-end snapshot over live-compute — the summary is the
+  session's record; submissions are immutable after judging, so the only
+  thing the snapshot can miss is a submission IN FLIGHT at end time).
+  AGGREGATION SOURCE (the Phase 29 handoff): a SEPARATE aggregation over
+  `judge_runs` — never a read of `scores`. Each tagged submission's score =
+  its LATEST judge run's aggregate (the results page's rule); the
+  per-problem BEST = the highest such aggregate; ties keep the EARLIEST
+  submission; unscored submissions (no run / failed run) count as ATTEMPTS
+  only. Totals (documented): `total_score` = the sum of the per-problem
+  bests (no best → 0 — an honest record); `average_score` = total over ALL
+  session problems (the fixed set is the denominator); `problems_scored`;
+  `attempts`; `elapsed_seconds` = started → ended. Per-problem rows
+  snapshot slug/title/position (the record survives renames/deletes).
+  Scores/titles only — owner-visible; no hidden-subtask data (the leak
+  scan + key-set pins).
+- **UI** — `/practice` hub (the active session card, or the start form:
+  budget Input + 30/60/90/120 presets + the problem picker — search over
+  the public list → Add → picked list → Start; the `?collection={slug}`
+  prefill from the collections' "Practice these problems" button; the
+  paginated history) + `/practice/sessions/{id}` (every state, the shared
+  `PracticeSessionCard`: status badge, elapsed-vs-budget progress with the
+  live tick + over-budget warning, the FIXED problem list with Solve
+  links, the summary table + totals, End/Abandon with confirm). Statement
+  page: the info Alert + the leading "Solve in this session" button when
+  the caller's active session includes the statement. Submit page: the
+  tagging checkbox (checked by default — declineable; the note explains
+  the snapshot). Collections: "Practice these problems" (visible to
+  everyone who can see the collection; the hub's auth gate handles the
+  anonymous → `/login?next=` round-trip). Nav **"Practice"** INSIDE the
+  isAuthed block (DECISION: sessions are private — unlike the public
+  Browse/Collections/Leaderboards). Kit + tokens, both themes, 375px-safe
+  (flex-wrap + table scroll wrappers).
+- **Tests** — `phase30.rs` (**13**: lifecycle — start/items/one-active
+  409/bounds/slug-rules incl. all-or-nothing + `deny_unknown_fields`;
+  current/detail incl. per-caller isolation + 401; the summary ACCURACY
+  over seeded judge_runs — latest-run-wins, superseded runs, tie→earliest,
+  unscored attempts, cross-session + untagged decoys at 100 that never
+  count, totals/average/problems_scored/attempts, backdated elapsed;
+  abandon + terminal immutability both ways; history pagination/order/
+  scope; the tagging round-trip through the REAL submit path (Redis-
+  gated, the tests/submissions.rs pattern); the tag-validation rules +
+  NO submission row on any reject; the FK stances — statement-delete
+  cascade, session-delete SET NULL, unique). The 0017 schema contract
+  (above). E2E `practice.spec.ts` (start via picker → statement-page
+  offer → tagging checkbox → REAL judged 100% → end → summary
+  100%/1-of-1/1 attempt → the abandon path → history order) + the
+  reviewer's `practice-prefill.spec.ts` (**2** tests, kept in-tree: the
+  `?collection=` prefill path — seeded via API, started from the prefilled
+  problems — and the /practice routes at 375px; suite **21**).
+- **Review + the two pre-commit fixes** — the review (all seven scrutiny
+  points verified; SQL-injection + privacy + migration + summary-SQL
+  audits clean) landed two small fixes in-phase: (1) the elapsed-tick
+  double-count on the detail-page ERROR path (a failed end/abandon
+  refetches the still-active session → the stale tick stacked on the fresh
+  server baseline ≈ 2× true; self-healing, summary unaffected — FIXED: the
+  tick effect reads the `session` prop so it re-runs on EVERY prop
+  replacement and resets `tick = 0` before arming); (2) the summary-SQL
+  timestamp-tie non-determinism (FIXED: `jr.id DESC` on the latest-run
+  subquery + `ss.submission_id ASC` on the best LATERAL — fully
+  deterministic; `best_score` was tie-independent either way). Verified:
+  `make lint` + `make test` + `make web-check` + `make web-test` (177) +
+  `make e2e` (**21/21**) + `make smoke` all green on the final tree.
+
+**Key files**: `migrations/0017_practice_sessions.sql`,
+`apps/api/src/handlers/practice.rs`, `apps/api/src/handlers/submissions.rs`,
+`apps/api/src/models.rs`, `apps/api/tests/phase30.rs`,
+`apps/web/src/routes/practice/+page.svelte`,
+`apps/web/src/lib/components/PracticeSessionCard.svelte`,
+`apps/e2e/tests/practice.spec.ts`, `apps/e2e/tests/practice-prefill.spec.ts`,
+`apps/web/src/lib/types.ts`
+
+**Verify by**:
+```sh
+make lint && make test && make web-check && make web-test
+make e2e    # practice.spec.ts + practice-prefill.spec.ts (production stack)
+cargo test -p prepass-api --test phase30               # lifecycle + tagging + summary
+cargo test -p prepass-api --test schema migration_0017 # migration contract
+```
+
+**Notes / gotchas**
+- **Phase 31 handoff** — contests tag submissions the SAME way
+  (`submissions.contest_id`): the `validate_session_tag` shape in
+  submissions.rs (owner → 404, window/state → 409, inclusion → 400,
+  validated before the rate limit) is the reusable template — and the
+  tagging race window (point-in-time validation vs the stored snapshot)
+  recurs for contests; decide the stance there (the practice stance:
+  documented + accepted, the submission stays tagged). The partial unique
+  index + 409 pattern covers "one active participation per user" if the
+  contest model needs it. Phase 32's standings compute LIVE over the
+  window (not a stored snapshot) but can reuse the summary's aggregation
+  shape (per-problem best over a submission set, the tie-break rules).
+- **The summary SQL** (CTE + two LATERALs + ROW_NUMBER) pins three rules
+  at once: latest-run-per-submission (`jr.id DESC` tie-break), MAX-per-
+  problem, earliest-tie (`submitted_at ASC, submission_id ASC`).
+  `phase30.rs::session_end_stores_an_accurate_summary` seeds a scenario
+  for EACH (superseded run, 80/80 tie, 90-then-10 latest-wins) + decoys
+  (other-session + untagged at 100 that never count).
+- **Session items are NOT visibility-filtered after start** (the
+  documented divergence from the collections rule): a session is the
+  owner's PRIVATE surface — no public resurrection risk — and the problems
+  are FIXED at start; a statement that leaves the public surface mid-
+  session stays in the record (its Solve button simply stops being
+  offered; the submit endpoint's own closed-409 stands).
+- **The hub after `end`** shows the start form again (current → null —
+  the API's current is active-only) + the history row; the summary is one
+  click away (history → detail). Deliberate: the start form returning is
+  the "you can practice again" signal.
+- **Deferred review finding (follow-up candidate)** — the `?collection=`
+  prefill SILENTLY TRUNCATES collections over 20 items (the session cap)
+  to the first 20; a UX notice (or a cap decision) is a product call, not
+  a bug — the current behavior is acceptable + the cap is documented.
+- **New source files landed 600 twice** (the Phase 17/20 umask gotcha —
+  this phase it also caught the migration-adjacent test + e2e files, not
+  just sources); every file verified 644 before the gates. The production
+  image's `migrate` runs as the non-root app user (the Phase 29 gotcha) —
+  0017 is 644.
+- **`make audit` not run** — no dependency changes (the chrono advisory
+  stays tracked). `make smoke` WAS run (green) since the e2e stack left
+  the sandbox images warm.

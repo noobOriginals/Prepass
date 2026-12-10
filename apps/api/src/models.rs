@@ -2065,3 +2065,125 @@ pub struct GlobalLeaderboardResponse {
     /// not change it — ranks are population-based).
     pub participants: i64,
 }
+
+// ------------------------------------------------- Phase 30: practice sessions
+
+/// Practice session status (migration 0017). The lifecycle: `active` →
+/// `summary` (ended — the summary is computed + stored) or `active` →
+/// `abandoned`. Both terminal states are immutable (the API 409s any
+/// transition out of one; the DB's ended_at CHECK pins the shape).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "practice_session_status", rename_all = "lowercase")]
+pub enum PracticeSessionStatus {
+    Active,
+    Summary,
+    Abandoned,
+}
+
+impl PracticeSessionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PracticeSessionStatus::Active => "active",
+            PracticeSessionStatus::Summary => "summary",
+            PracticeSessionStatus::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// Request body of `POST /api/practice/sessions` — the picked problems +
+/// the time budget. `time_budget_minutes` is MINUTES (the documented
+/// unit) bounded 5..=480 (400 outside); `statement_slugs` must carry 1..=20
+/// published + open statements (400/404 otherwise — see
+/// handlers/practice.rs). The pick order IS the session's problem order
+/// (positions 0..n-1, fixed at start).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePracticeSessionRequest {
+    pub time_budget_minutes: i32,
+    pub statement_slugs: Vec<String>,
+}
+
+/// One problem of a practice session — the statement's PUBLIC summary
+/// (the hidden-subtask rule: session items never extend statements) +
+/// the fixed position (0..n-1, the pick order).
+#[derive(Debug, Clone, Serialize)]
+pub struct PracticeSessionItem {
+    pub statement_id: Uuid,
+    pub position: i32,
+    pub statement: StatementSummary,
+}
+
+/// One problem row of a STORED session summary (computed on `end` — the
+/// snapshot). `best_score` is the highest aggregate pct among the
+/// session-tagged submissions for the problem (the submission's LATEST
+/// judge run's aggregate — the results page's rule; null when the problem
+/// was never scored during the session). `best_submission_id` names the
+/// submission achieving it (ties keep the EARLIEST submission — the
+/// leaderboard's "earliest wins" philosophy). `attempts` counts every
+/// session-tagged submission for the problem (scored or not).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PracticeSessionSummaryProblem {
+    pub statement_id: Uuid,
+    /// Snapped at `end` (the record keeps the title/slug even if the
+    /// statement is renamed or deleted later).
+    pub statement_slug: String,
+    pub statement_title: String,
+    pub position: i32,
+    pub attempts: i64,
+    pub best_score: Option<f64>,
+    pub best_submission_id: Option<Uuid>,
+}
+
+/// The STORED session summary (`practice_sessions.summary`, computed on
+/// `end` — the documented store-on-end snapshot). Totals: `total_score` =
+/// the sum of the per-problem bests (a problem without a best contributes
+/// 0 — an honest record: unscored problems drag the total); `average_score`
+/// = total over ALL session problems (the fixed problem set is the
+/// denominator); `problems_scored` = the problems with a best; `attempts` =
+/// the total tagged submissions. `elapsed_seconds` = started_at → ended_at.
+///
+/// Scores/titles only — all owner-visible (the session is private); no
+/// hidden-subtask data (the phase-30 tests pin the key sets).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PracticeSessionSummary {
+    pub elapsed_seconds: i64,
+    pub problems: Vec<PracticeSessionSummaryProblem>,
+    pub total_score: f64,
+    pub average_score: f64,
+    pub problems_scored: i64,
+    pub attempts: i64,
+}
+
+/// `GET /api/practice/sessions/current` + `GET /api/practice/sessions/{id}`
+/// — the session with its items + the stored summary (when summarized).
+/// `elapsed_seconds` is live for an active session (now − started_at) and
+/// frozen (ended_at − started_at) for a terminal one.
+#[derive(Debug, Clone, Serialize)]
+pub struct PracticeSessionDetail {
+    pub id: Uuid,
+    pub status: PracticeSessionStatus,
+    pub time_budget_minutes: i32,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub elapsed_seconds: i64,
+    pub items: Vec<PracticeSessionItem>,
+    /// The stored snapshot — present only once the session is summarized
+    /// (null while active/abandoned).
+    pub summary: Option<PracticeSessionSummary>,
+}
+
+/// One row of `GET /api/practice/sessions` — the caller's session history
+/// (newest first, paginated). Carries the stored summary (when summarized)
+/// so the history renders per-session totals without N detail fetches.
+#[derive(Debug, Clone, Serialize)]
+pub struct PracticeSessionHistoryItem {
+    pub id: Uuid,
+    pub status: PracticeSessionStatus,
+    pub time_budget_minutes: i32,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    /// The session's problem count (fixed at start).
+    pub item_count: i64,
+    pub summary: Option<PracticeSessionSummary>,
+}

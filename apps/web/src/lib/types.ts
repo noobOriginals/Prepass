@@ -1162,3 +1162,92 @@ export interface GlobalLeaderboardResponse {
   /** Users with at least one counted best (the rank population). */
   participants: number;
 }
+
+// ------------------------------------------------- Phase 30: practice sessions
+
+/** Practice session status. Keep in sync with apps/api/src/models.rs
+ *  `PracticeSessionStatus` (migration 0017). The lifecycle: `active` →
+ *  `summary` (ended — the summary is computed + stored) or `active` →
+ *  `abandoned`; both terminal states are immutable. */
+export type PracticeSessionStatus = 'active' | 'summary' | 'abandoned';
+
+/** Request body of POST /api/practice/sessions. `time_budget_minutes` is
+ *  MINUTES bounded 5..=480; `statement_slugs` carries 1..=20 published +
+ *  open statements (the pick order IS the problem order). Keep in sync with
+ *  apps/api/src/models.rs `CreatePracticeSessionRequest`. */
+export interface CreatePracticeSessionRequest {
+  time_budget_minutes: number;
+  statement_slugs: string[];
+}
+
+/** One problem of a session — the statement's PUBLIC summary + the fixed
+ *  position (0..n-1, the pick order). Keep in sync with
+ *  apps/api/src/models.rs `PracticeSessionItem`. */
+export interface PracticeSessionItem {
+  statement_id: string;
+  position: number;
+  statement: StatementSummary;
+}
+
+/** One problem row of a STORED session summary (computed on `end`).
+ *  `best_score` is the highest aggregate pct among the session-tagged
+ *  submissions for the problem (each submission's LATEST judge run — never
+ *  a read of `scores`); `null` when the problem was never scored during the
+ *  session. Keep in sync with apps/api/src/models.rs
+ *  `PracticeSessionSummaryProblem`. */
+export interface PracticeSessionSummaryProblem {
+  statement_id: string;
+  /** Snapped at `end` (the record keeps the title/slug even if the
+   *  statement is renamed or deleted later). */
+  statement_slug: string;
+  statement_title: string;
+  position: number;
+  /** Every session-tagged submission for the problem (scored or not). */
+  attempts: number;
+  best_score: number | null;
+  best_submission_id: string | null;
+}
+
+/** The STORED session summary (computed on `end` — the store-on-end
+ *  snapshot). `total_score` = the sum of the per-problem bests (a problem
+ *  without a best contributes 0); `average_score` = total over ALL session
+ *  problems. Keep in sync with apps/api/src/models.rs
+ *  `PracticeSessionSummary`. */
+export interface PracticeSessionSummary {
+  elapsed_seconds: number;
+  problems: PracticeSessionSummaryProblem[];
+  total_score: number;
+  average_score: number;
+  problems_scored: number;
+  attempts: number;
+}
+
+/** GET /api/practice/sessions/current + /{id} — the session with its items
+ *  + the stored summary (when summarized). `elapsed_seconds` is live for an
+ *  active session, frozen (ended_at − started_at) for a terminal one. Keep
+ *  in sync with apps/api/src/models.rs `PracticeSessionDetail`. */
+export interface PracticeSessionDetail {
+  id: string;
+  status: PracticeSessionStatus;
+  time_budget_minutes: number;
+  started_at: string;
+  ended_at: string | null;
+  elapsed_seconds: number;
+  items: PracticeSessionItem[];
+  /** The stored snapshot — present only once the session is summarized. */
+  summary: PracticeSessionSummary | null;
+}
+
+/** One row of GET /api/practice/sessions — the caller's session history
+ *  (newest first, paginated). Keep in sync with
+ *  apps/api/src/models.rs `PracticeSessionHistoryItem`. */
+export interface PracticeSessionHistoryItem {
+  id: string;
+  status: PracticeSessionStatus;
+  time_budget_minutes: number;
+  started_at: string;
+  ended_at: string | null;
+  /** The session's problem count (fixed at start). */
+  item_count: number;
+  summary: PracticeSessionSummary | null;
+}

@@ -228,7 +228,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: `scores` migration tracking **best** + latest per (user, statement) (`GREATEST` in `upsert_score`); `users.leaderboard_opt_out` (default false) + profile setting; per-statement leaderboard API (top N by best, tie-break earliest-achieved, "your rank" row) + global leaderboard (sum of per-statement bests — formula documented); UI leaderboard cards on statement pages + `/leaderboards` page; public by default, opt-out honored (except self/admin views).
   - Acceptance: best-score tracking verified; opt-out excluded from public boards; rank rendering correct; tests green.
 
-- [ ] **Phase 30 — Timed practice sessions**
+- [x] **Phase 30 — Timed practice sessions**
   - Goal: self-paced timed practice (roadmap 5).
   - Deliverables: `practice_sessions` (user, time budget, status) + `practice_session_items`; flow: pick problems (browse/collection) → start session → statement pages offer "solve in this session" → submissions tagged `practice_session_id` → session summary (per-problem best during session, elapsed time, scores); lifecycle start/active/summary/abandon; self-paced (no synchronized start).
   - Acceptance: session lifecycle works; submissions tagged; summary accurate; tests green.

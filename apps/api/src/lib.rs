@@ -126,6 +126,31 @@ pub fn router(state: AppState) -> Router {
             "/api/leaderboards",
             get(handlers::leaderboard::get_global_leaderboard),
         )
+        // Timed practice sessions (Phase 30): the session lifecycle —
+        // start (one active per user, 409 otherwise), the caller's current
+        // active session (200 + null when none), the owner-only detail,
+        // end (→ the stored summary) + abandon, and the paginated history.
+        // The rules + the summary aggregation live in handlers/practice.rs.
+        .route(
+            "/api/practice/sessions",
+            get(handlers::practice::list_sessions).post(handlers::practice::create_session),
+        )
+        .route(
+            "/api/practice/sessions/current",
+            get(handlers::practice::get_current_session),
+        )
+        .route(
+            "/api/practice/sessions/{id}",
+            get(handlers::practice::get_session),
+        )
+        .route(
+            "/api/practice/sessions/{id}/end",
+            post(handlers::practice::end_session),
+        )
+        .route(
+            "/api/practice/sessions/{id}/abandon",
+            post(handlers::practice::abandon_session),
+        )
         .route(
             "/api/submissions",
             get(handlers::submissions::list_submissions),

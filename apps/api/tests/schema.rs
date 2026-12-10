@@ -140,6 +140,8 @@ async fn migrations_apply_cleanly_and_are_idempotent() {
         "scores",
         "rate_limit_configs",
         "audit_events",
+        "practice_sessions",
+        "practice_session_items",
     ] {
         assert!(tables.contains(&table.to_string()), "missing table {table}");
     }
@@ -216,6 +218,9 @@ async fn enum_labels_are_locked() {
         "curation_decision.pending",
         "curation_decision.approved",
         "curation_decision.rejected",
+        "practice_session_status.active",
+        "practice_session_status.summary",
+        "practice_session_status.abandoned",
     ];
     for label in expected {
         assert!(
@@ -3857,6 +3862,428 @@ async fn migration_0016_applies_on_a_database_with_data_and_enforces_its_rules()
         .await
         .expect("count statements");
     assert_eq!(statements_left, 1, "0016 must not disturb statements");
+
+    let _ = std::fs::remove_dir_all(&staged_dir);
+    if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {
+        let _ = sqlx::query(&format!(
+            r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#
+        ))
+        .execute(&admin)
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn migration_0017_applies_on_a_database_with_data_and_enforces_its_rules() {
+    dotenvy::dotenv().ok();
+    let Some(base_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    let database = format!(
+        "prepass_schema_0017_test_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before UNIX epoch")
+            .as_nanos()
+    );
+    let admin = sqlx::PgPool::connect(&with_database(&base_url, "postgres"))
+        .await
+        .expect("connect to maintenance db");
+    sqlx::query(&format!(r#"CREATE DATABASE "{database}""#))
+        .execute(&admin)
+        .await
+        .expect("create throwaway db");
+    drop(admin);
+
+    let url = with_database(&base_url, &database);
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to throwaway db");
+
+    // --- stage 1: apply migrations 0001–0016 only (the pre-Phase-30 schema —
+    // no practice tables, submissions has no practice_session_id).
+    let staged_dir = std::env::temp_dir().join(format!(
+        "prepass-schema-staged-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&staged_dir).expect("create staged migrations dir");
+    for name in [
+        "0001_init.sql",
+        "0002_judging.sql",
+        "0003_curation.sql",
+        "0004_submissions_failure_reason.sql",
+        "0005_sessions_audit_rate_limits.sql",
+        "0006_languages_rust_c_go.sql",
+        "0007_statement_integrity.sql",
+        "0008_revisions.sql",
+        "0009_statement_validations.sql",
+        "0010_test_generators.sql",
+        "0011_curation_v2.sql",
+        "0012_profiles_reputation.sql",
+        "0013_favourites_collections.sql",
+        "0014_discussions.sql",
+        "0015_tags_difficulty.sql",
+        "0016_leaderboards.sql",
+    ] {
+        std::fs::copy(migrations_dir().join(name), staged_dir.join(name))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    sqlx::migrate::Migrator::new(staged_dir.clone())
+        .await
+        .expect("load staged migrations")
+        .run(&pool)
+        .await
+        .expect("apply migrations 0001-0016");
+
+    // --- stage 2: pre-Phase-30 data — a user, a statement and a SUBMISSION
+    // (the tag column 0017 adds must leave it untouched: NULL = untagged).
+    sqlx::query(
+        "INSERT INTO users (email, password_hash, handle, role)
+         VALUES ('v30@example.com', 'hash', 'v30', 'user')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert user");
+    let statement_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v30-target', 't30', '# t30', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v30@example.com'))
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("insert statement");
+    let pre_existing_submission: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO submissions (statement_id, user_id, language, source_file, status)
+         VALUES ($1, (SELECT id FROM users WHERE email = 'v30@example.com'), 'python',
+                 'x.py', 'scored')
+         RETURNING id",
+    )
+    .bind(statement_id)
+    .fetch_one(&pool)
+    .await
+    .expect("insert pre-Phase-30 submission");
+
+    // --- stage 3: apply the full migration set — 0017 runs on the data.
+    sqlx::migrate::Migrator::new(migrations_dir())
+        .await
+        .expect("load migrations")
+        .run(&pool)
+        .await
+        .expect("apply migration 0017 on a database with data");
+
+    // ---- ADDITIVE: the pre-Phase-30 submission survives, UNtagged.
+    let tag: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT practice_session_id FROM submissions WHERE id = $1")
+            .bind(pre_existing_submission)
+            .fetch_one(&pool)
+            .await
+            .expect("read the pre-existing submission");
+    assert!(tag.is_none(), "existing submissions stay untagged (NULL)");
+    let users_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&pool)
+        .await
+        .expect("count users");
+    assert_eq!(users_left, 1, "0017 must not disturb users");
+
+    // ---- column shapes (contract pins).
+    for (table, column, expected_type, nullable) in [
+        ("practice_sessions", "id", "uuid", "NO"),
+        ("practice_sessions", "user_id", "uuid", "NO"),
+        ("practice_sessions", "time_budget_minutes", "integer", "NO"),
+        ("practice_sessions", "status", "USER-DEFINED", "NO"),
+        (
+            "practice_sessions",
+            "started_at",
+            "timestamp with time zone",
+            "NO",
+        ),
+        (
+            "practice_sessions",
+            "ended_at",
+            "timestamp with time zone",
+            "YES",
+        ),
+        ("practice_sessions", "summary", "jsonb", "YES"),
+        (
+            "practice_sessions",
+            "created_at",
+            "timestamp with time zone",
+            "NO",
+        ),
+        (
+            "practice_sessions",
+            "updated_at",
+            "timestamp with time zone",
+            "NO",
+        ),
+        ("practice_session_items", "session_id", "uuid", "NO"),
+        ("practice_session_items", "statement_id", "uuid", "NO"),
+        ("practice_session_items", "position", "integer", "NO"),
+        ("submissions", "practice_session_id", "uuid", "YES"),
+    ] {
+        let (data_type, is_nullable): (String, String) = sqlx::query_as(
+            "SELECT data_type, is_nullable FROM information_schema.columns
+             WHERE table_name = $1 AND column_name = $2",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_else(|_| panic!("{table}.{column} must exist"));
+        assert_eq!(
+            data_type, expected_type,
+            "{table}.{column} must be {expected_type}"
+        );
+        assert_eq!(
+            is_nullable, nullable,
+            "{table}.{column} nullability must be {nullable}"
+        );
+    }
+    // The status column's UNDERLYING type is the Phase 30 enum (the
+    // information_schema reports enum columns as USER-DEFINED).
+    let status_udt: String = sqlx::query_scalar(
+        "SELECT udt_name FROM information_schema.columns
+         WHERE table_name = 'practice_sessions' AND column_name = 'status'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read status udt");
+    assert_eq!(
+        status_udt, "practice_session_status",
+        "practice_sessions.status must be the Phase 30 enum"
+    );
+
+    // ---- FK delete rules (the documented stances), pinned EXACTLY per
+    // (table, column): sessions CASCADE with their user; items CASCADE with
+    // their session AND their statement; submissions go SET NULL with their
+    // session (a deleted session's submissions survive, untagged).
+    for (table, column, delete_rule) in [
+        ("practice_sessions", "user_id", "CASCADE"),
+        ("practice_session_items", "session_id", "CASCADE"),
+        ("practice_session_items", "statement_id", "CASCADE"),
+        ("submissions", "practice_session_id", "SET NULL"),
+    ] {
+        let rule: Option<String> = sqlx::query_scalar(
+            "SELECT rc.delete_rule
+               FROM information_schema.referential_constraints rc
+               JOIN information_schema.key_column_usage kcu
+                 ON kcu.constraint_name = rc.constraint_name
+              WHERE kcu.table_name = $1
+                AND kcu.column_name = $2
+                AND rc.unique_constraint_schema = 'public'",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_optional(&pool)
+        .await
+        .expect("read FK rule");
+        assert_eq!(
+            rule.as_deref(),
+            Some(delete_rule),
+            "{table}.{column} must carry the {delete_rule} FK rule"
+        );
+    }
+
+    // ---- the time budget CHECK (5..=480 minutes — the documented bounds).
+    sqlx::query(
+        "INSERT INTO practice_sessions (user_id, time_budget_minutes)
+         VALUES ((SELECT id FROM users WHERE email = 'v30@example.com'), 60)",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert active session");
+    for bad in [4, 0, -5, 481, 10_000] {
+        let rejected = sqlx::query(
+            "INSERT INTO practice_sessions (user_id, time_budget_minutes)
+             VALUES ((SELECT id FROM users WHERE email = 'v30@example.com'), $1)",
+        )
+        .bind(bad)
+        .execute(&pool)
+        .await;
+        assert!(
+            rejected.is_err(),
+            "the time_budget CHECK must reject {bad} (the 5..=480 bounds)"
+        );
+    }
+    // The bounds themselves are accepted (480 and 5 — ONE active per user,
+    // so each bound gets its own fresh user; the partial unique index below
+    // is exactly what would otherwise reject the second active row).
+    for (email, handle, budget) in [
+        ("v30b@example.com", "v30b", 480),
+        ("v30c@example.com", "v30c", 5),
+    ] {
+        sqlx::query(
+            "INSERT INTO users (email, password_hash, handle, role)
+             VALUES ($1, 'hash', $2, 'user')",
+        )
+        .bind(email)
+        .bind(handle)
+        .execute(&pool)
+        .await
+        .expect("insert bound user");
+        sqlx::query(
+            "INSERT INTO practice_sessions (user_id, time_budget_minutes)
+             VALUES ((SELECT id FROM users WHERE email = $1), $2)",
+        )
+        .bind(email)
+        .bind(budget)
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("budget {budget} must be accepted: {e}"));
+    }
+
+    // ---- the ONE-ACTIVE-PER-USER partial unique index: a second active
+    // session for the same user is rejected; once the first is terminal
+    // (abandoned), a new active one is accepted.
+    let second_active = sqlx::query(
+        "INSERT INTO practice_sessions (user_id, time_budget_minutes)
+         VALUES ((SELECT id FROM users WHERE email = 'v30@example.com'), 30)",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        second_active.is_err(),
+        "the partial unique index must reject a second active session per user"
+    );
+    let index_def: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes
+         WHERE tablename = 'practice_sessions'
+           AND indexname = 'practice_sessions_one_active_per_user'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read indexes");
+    let index_def = index_def.expect("practice_sessions_one_active_per_user must exist");
+    assert!(
+        index_def.contains("user_id") && index_def.to_lowercase().contains("where"),
+        "the one-active index must be partial (WHERE status = 'active'): {index_def}"
+    );
+    sqlx::query(
+        "UPDATE practice_sessions SET status = 'abandoned', ended_at = now()
+          WHERE user_id = (SELECT id FROM users WHERE email = 'v30@example.com')",
+    )
+    .execute(&pool)
+    .await
+    .expect("abandon the session");
+    sqlx::query(
+        "INSERT INTO practice_sessions (user_id, time_budget_minutes)
+         VALUES ((SELECT id FROM users WHERE email = 'v30@example.com'), 30)",
+    )
+    .execute(&pool)
+    .await
+    .expect("a new active session must be accepted once the old one is terminal");
+
+    // ---- the ended_at lifecycle CHECK: active ⇒ ended_at NULL;
+    // summary/abandoned ⇒ ended_at NOT NULL.
+    let active_with_end = sqlx::query(
+        "INSERT INTO practice_sessions (user_id, time_budget_minutes, status, ended_at)
+         VALUES ((SELECT id FROM users WHERE email = 'v30@example.com'), 30, 'active', now())",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        active_with_end.is_err(),
+        "an active session with ended_at must violate the lifecycle CHECK"
+    );
+    let summary_without_end = sqlx::query(
+        "INSERT INTO practice_sessions (user_id, time_budget_minutes, status)
+         VALUES ((SELECT id FROM users WHERE email = 'v30b@example.com'), 30, 'summary')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        summary_without_end.is_err(),
+        "a summarized session without ended_at must violate the lifecycle CHECK"
+    );
+
+    // ---- the items: position CHECK + the (session_id, statement_id) unique.
+    let session_id: uuid::Uuid = sqlx::query_scalar(
+        "SELECT id FROM practice_sessions
+          WHERE user_id = (SELECT id FROM users WHERE email = 'v30@example.com')
+            AND status = 'active'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the v30 active session");
+    sqlx::query(
+        "INSERT INTO practice_session_items (session_id, statement_id, position)
+         VALUES ($1, $2, 0)",
+    )
+    .bind(session_id)
+    .bind(statement_id)
+    .execute(&pool)
+    .await
+    .expect("insert first item");
+    let duplicate = sqlx::query(
+        "INSERT INTO practice_session_items (session_id, statement_id, position)
+         VALUES ($1, $2, 1)",
+    )
+    .bind(session_id)
+    .bind(statement_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        duplicate.is_err(),
+        "the (session_id, statement_id) unique must hold"
+    );
+    let negative = sqlx::query(
+        "INSERT INTO practice_session_items (session_id, statement_id, position)
+         VALUES ($1, $2, -1)",
+    )
+    .bind(session_id)
+    .bind(statement_id)
+    .execute(&pool)
+    .await;
+    assert!(negative.is_err(), "the position CHECK must reject -1");
+
+    // ---- the updated_at trigger rides the mutable table (the repo
+    // convention — 0001's set_updated_at()).
+    let trigger_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_trigger
+          WHERE tgname = 'practice_sessions_set_updated_at'
+            AND tgrelid = 'practice_sessions'::regclass
+            AND NOT tgisinternal",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count triggers");
+    assert_eq!(
+        trigger_count, 1,
+        "practice_sessions must carry the updated_at trigger"
+    );
+
+    // ---- the summary jsonb deserializes into the Rust DTO (the typed
+    // contract — the API stores/reads this exact shape).
+    {
+        use prepass_api::models::{PracticeSessionSummary, PracticeSessionSummaryProblem};
+        let stored: serde_json::Value = sqlx::query_scalar(
+            "SELECT '{\"elapsed_seconds\": 1830, \
+              \"problems\": [{\"statement_id\": \"00000000-0000-0000-0000-000000000001\", \
+              \"statement_slug\": \"v30-target\", \"statement_title\": \"t30\", \
+              \"position\": 0, \"attempts\": 2, \"best_score\": 80.0, \
+              \"best_submission_id\": \"00000000-0000-0000-0000-000000000002\"}], \
+              \"total_score\": 80.0, \"average_score\": 80.0, \
+              \"problems_scored\": 1, \"attempts\": 2}'::jsonb",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("literal jsonb");
+        let summary: PracticeSessionSummary = serde_json::from_value(stored.clone())
+            .unwrap_or_else(|e| panic!("the summary jsonb must deserialize: {e}\n{stored}"));
+        assert_eq!(summary.elapsed_seconds, 1830);
+        assert_eq!(summary.problems.len(), 1);
+        let problem: &PracticeSessionSummaryProblem = &summary.problems[0];
+        assert_eq!(problem.statement_slug, "v30-target");
+        assert_eq!(problem.best_score, Some(80.0));
+        assert_eq!(problem.attempts, 2);
+        assert!((summary.total_score - 80.0).abs() < f64::EPSILON);
+        assert!((summary.average_score - 80.0).abs() < f64::EPSILON);
+        assert_eq!(summary.problems_scored, 1);
+        assert_eq!(summary.attempts, 2);
+    }
 
     let _ = std::fs::remove_dir_all(&staged_dir);
     if let Ok(admin) = sqlx::PgPool::connect(&with_database(&base_url, "postgres")).await {

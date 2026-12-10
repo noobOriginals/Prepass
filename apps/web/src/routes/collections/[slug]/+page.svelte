@@ -259,12 +259,27 @@
         {/if}
       </div>
     </div>
-    {#if isOwner}
-      <div class="owner-actions">
-        <Button variant="secondary" size="sm" onclick={openEdit}>Edit</Button>
-        <Button variant="danger" size="sm" onclick={() => void deleteCollection()}>Delete</Button>
-      </div>
-    {/if}
+    <div class="coll-head-actions">
+      <!-- Phase 30: the practice entry point — the problems of the
+           collection prefill the /practice start form (the session itself
+           is private to the caller; anonymous visitors land on the login
+           round-trip via the hub's auth gate). -->
+      {#if detail.items.length > 0}
+        <Button
+          variant="secondary"
+          size="sm"
+          href={`/practice?collection=${encodeURIComponent(detail.slug)}`}
+        >
+          Practice these problems
+        </Button>
+      {/if}
+      {#if isOwner}
+        <div class="owner-actions">
+          <Button variant="secondary" size="sm" onclick={openEdit}>Edit</Button>
+          <Button variant="danger" size="sm" onclick={() => void deleteCollection()}>Delete</Button>
+        </div>
+      {/if}
+    </div>
   </div>
 
   {#if detail.description}
@@ -415,6 +430,12 @@
     display: flex;
     gap: var(--space-2);
     flex-wrap: wrap;
+  }
+  .coll-head-actions {
+    display: flex;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+    align-items: center;
   }
   .coll-desc {
     margin: var(--space-3) 0 0;

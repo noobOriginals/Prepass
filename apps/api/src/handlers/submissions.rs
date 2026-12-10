@@ -22,9 +22,9 @@ use uuid::Uuid;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::models::{
-    ComparisonType, CurationStatus, FileEntry, IoMode, Language, PublicExampleSubtask,
-    ReferenceSolution, ReferenceSolutionResponse, StatementCategory, StatementStatus,
-    SubmissionCreated, SubmissionDetail, SubmissionSource, SubmissionStatementRef,
+    ComparisonType, CurationStatus, FileEntry, IoMode, Language, PracticeSessionStatus,
+    PublicExampleSubtask, ReferenceSolution, ReferenceSolutionResponse, StatementCategory,
+    StatementStatus, SubmissionCreated, SubmissionDetail, SubmissionSource, SubmissionStatementRef,
     SubmissionStatus, SubmissionSummary, SubtaskResultDto, SubtaskVerdict,
 };
 use crate::pagination::{Page, Pagination};
@@ -231,13 +231,92 @@ async fn enforce_rate_limit(state: &AppState, user_id: Uuid) -> Result<i64, ApiE
     Ok(limit)
 }
 
+/// Phase 30: validate the OPTIONAL practice-session tag (the multipart's
+/// `practice_session_id` form field — the "solve in this session" flow) and
+/// return the session id to tag the submission with (`None` = untagged).
+///
+/// The validation rules (documented in handlers/practice.rs):
+///   * a malformed id → 400;
+///   * a session that does not exist OR does not belong to the caller →
+///     404 (existence hidden — the repo-wide convention for owner-only
+///     resources; a 400 would confirm the id space);
+///   * a session that is not ACTIVE (already ended/abandoned) → 409 (the
+///     lifecycle state rejects the tag — the same shape as the
+///     closed-statement 409 above);
+///   * a session that does not include the submitted statement → 400 (the
+///     request references an invalid combination).
+///
+/// RACE NOTE (documented + accepted): the check is point-in-time — a
+/// session ended between validation and the INSERT stays tagged on the
+/// submission, but the stored summary snapshot (computed at `end`) misses
+/// it. The submission remains tagged and visible on the submission
+/// surfaces; the window is milliseconds and the outcome is harmless.
+async fn validate_session_tag(
+    state: &AppState,
+    caller_id: Uuid,
+    statement_id: Uuid,
+    raw: &str,
+) -> Result<Option<Uuid>, ApiError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let session_id = Uuid::parse_str(raw).map_err(|_| {
+        ApiError::BadRequest("`practice_session_id` is not a valid UUID".to_string())
+    })?;
+
+    // The session must exist AND belong to the caller — a stranger's (or a
+    // missing) session id is the same 404 (existence hidden).
+    let row: Option<(PracticeSessionStatus,)> =
+        sqlx::query_as("SELECT status FROM practice_sessions WHERE id = $1 AND user_id = $2")
+            .bind(session_id)
+            .bind(caller_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(ApiError::internal)?;
+    let Some((status,)) = row else {
+        return Err(ApiError::NotFound("practice session not found".to_string()));
+    };
+
+    // Only an ACTIVE session accepts tags (the summary is computed at
+    // `end` — a terminal session's record is frozen).
+    if status != PracticeSessionStatus::Active {
+        return Err(ApiError::Conflict(
+            "the practice session is not active — it can no longer be tagged".to_string(),
+        ));
+    }
+
+    // The session must include the statement being submitted (its FIXED
+    // problem set — written once at start, migration 0017).
+    let included: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT statement_id FROM practice_session_items \
+         WHERE session_id = $1 AND statement_id = $2",
+    )
+    .bind(session_id)
+    .bind(statement_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+    if included.is_none() {
+        return Err(ApiError::BadRequest(
+            "the practice session does not include this statement".to_string(),
+        ));
+    }
+
+    Ok(Some(session_id))
+}
+
 // ---------------------------------------------------------------- handlers
 
 /// POST /api/statements/{slug}/submissions — multipart upload.
 ///
-/// The body carries a single form field `file` (the source file). The source
-/// is stored locally and the submission is queued for judging; the API never
-/// compiles or runs it.
+/// The body carries a single form field `file` (the source file) plus the
+/// OPTIONAL text field `practice_session_id` (Phase 30 — the "solve in this
+/// session" flow; see [`validate_session_tag`] for the validation rules).
+/// The source is stored locally and the submission is queued for judging;
+/// the API never compiles or runs it. Untagged submissions are unaffected
+/// (the tag rides the nullable `submissions.practice_session_id` column —
+/// migration 0017; sessions tag SUBMISSIONS, never `scores`).
 pub async fn submit_submission(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -260,22 +339,33 @@ pub async fn submit_submission(
     // ---- parse + validate the multipart body ----
     let mut filename: Option<String> = None;
     let mut bytes: Option<Vec<u8>> = None;
+    // Phase 30: the OPTIONAL practice-session tag (the "solve in this
+    // session" flow passes the session id as a text form field).
+    let mut practice_session_field: Option<String> = None;
     while let Some(field) = multipart
         .next_field()
         .await
         .map_err(|e| ApiError::BadRequest(format!("could not parse multipart body: {e}")))?
     {
-        if field.name() != Some("file") {
-            continue;
+        match field.name() {
+            Some("file") => {
+                filename = field.file_name().map(|n| n.to_string());
+                bytes = Some(
+                    field
+                        .bytes()
+                        .await
+                        .map_err(|e| ApiError::BadRequest(format!("could not read upload: {e}")))?
+                        .to_vec(),
+                );
+            }
+            Some("practice_session_id") => {
+                practice_session_field =
+                    Some(field.text().await.map_err(|e| {
+                        ApiError::BadRequest(format!("could not read upload: {e}"))
+                    })?);
+            }
+            _ => continue,
         }
-        filename = field.file_name().map(|n| n.to_string());
-        bytes = Some(
-            field
-                .bytes()
-                .await
-                .map_err(|e| ApiError::BadRequest(format!("could not read upload: {e}")))?
-                .to_vec(),
-        );
     }
 
     let Some(filename) = filename else {
@@ -308,6 +398,14 @@ pub async fn submit_submission(
         )));
     }
 
+    // ---- Phase 30: validate the OPTIONAL practice-session tag (before the
+    // rate limit — an invalid tag never consumes budget, the Phase 10
+    // anti-lockout ordering) ----
+    let practice_session_id = match &practice_session_field {
+        Some(raw) => validate_session_tag(&state, caller.id(), statement.id, raw).await?,
+        None => None,
+    };
+
     // ---- rate limit (before any expensive work or row creation) ----
     enforce_rate_limit(&state, caller.id()).await?;
 
@@ -315,8 +413,9 @@ pub async fn submit_submission(
     let id = Uuid::new_v4();
     let key = storage::storage_key(id, statement.language);
     let created_at: DateTime<Utc> = sqlx::query_scalar(
-        "INSERT INTO submissions (id, statement_id, user_id, language, source_file, status)
-         VALUES ($1, $2, $3, $4, $5, 'queued')
+        "INSERT INTO submissions (id, statement_id, user_id, language, source_file, status, \
+                                  practice_session_id)
+         VALUES ($1, $2, $3, $4, $5, 'queued', $6)
          RETURNING created_at",
     )
     .bind(id)
@@ -324,6 +423,7 @@ pub async fn submit_submission(
     .bind(caller.id())
     .bind(statement.language)
     .bind(&key)
+    .bind(practice_session_id)
     .fetch_one(&state.pool)
     .await
     .map_err(ApiError::internal)?;
