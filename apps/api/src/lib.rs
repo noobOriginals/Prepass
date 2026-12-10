@@ -25,6 +25,10 @@ pub mod rate_limit;
 pub mod reputation;
 pub mod revisions;
 pub mod search;
+/// Phase 33: the first-run CONTENT seeding engine (the `seed-content`
+/// binary's logic — statements + the official Starter pack collection,
+/// idempotent by slug). Shared with the integration tests.
+pub mod seed_content;
 pub mod state;
 pub mod storage;
 pub mod validation;

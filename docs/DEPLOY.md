@@ -21,7 +21,7 @@ built SPA, so the public origin is the API itself (one port, no gateway).
 
 - Linux host with Docker (≥ 24) and Docker Compose v2.
 - One host-side directory where the **host docker socket** will live (standard: `/var/run/docker.sock`).
-- ~2 GB free disk for sandbox images (python / gcc / temurin) plus your data.
+- ~2 GB free disk for sandbox images (python / gcc / temurin / rust / golang) plus your data.
 - 4 GB+ RAM recommended (sandbox limits are per-run, not host-sized).
 
 ## 3. Deploy
@@ -94,6 +94,42 @@ against the deployed database is not supported — use `make deploy-seed`.
 
 (The seeded admin handle/role gives you a curator/admin for the admin UI. Keep
 `SEED_ADMIN_PASSWORD` strong and change it after first sign-in.)
+
+### Optional: first-run content
+
+A fresh deploy is an empty site. The optional content seed populates it so it
+**feels complete** the moment you open it — eight published starter statements
+covering every comparison mode (exact, numeric tolerance, unordered lines,
+file diff, custom evaluator), both I/O modes (stdin + files) and all six
+supported languages, each with an example + hidden subtasks, a verified
+reference solution, tags and a difficulty — plus the official **"Starter
+pack"** collection (public, admin-owned) linking them in learning order:
+
+```sh
+make deploy-seed-content
+# optionally point it at a non-default admin email (same variable as deploy-seed):
+SEED_ADMIN_EMAIL='you@example.com' make deploy-seed-content
+```
+
+Requirements + behavior:
+
+- **Run `make deploy-seed` first** — the content is authored by the seeded
+  admin (looked up by `SEED_ADMIN_EMAIL`, default `admin@prepass.local`).
+  Without that user the seed refuses with a clear error (never a fallback
+  author).
+- **Idempotent by slug (skip-if-exists)** — re-running never duplicates and
+  never overwrites: statements whose slug already exists are left alone (so
+  owner edits to seeded content survive a re-seed), the collection is reused
+  and its items topped up without duplication. Safe to re-run after an
+  upgrade that adds new statements.
+- The statements publish **curated + approved** (admin content ships
+  curator-verified) and pass the same authoring validation + quality lint the
+  publish gate runs; their reference solutions were verified against the
+  judge's exact pinned toolchains.
+- Same execution shape as `deploy-seed`: a one-shot container on the
+  production network against the deployed Postgres — do NOT run it from the
+  host against the deployed database (the production Postgres does not publish
+  a host port; see the warning above).
 
 ## 4. Configuration
 
@@ -628,6 +664,7 @@ volumes (project `prepass`); the production stack uses
 ```sh
 make deploy-logs                     # tail everything
 SEED_ADMIN_PASSWORD='...' make deploy-seed   # seed the first admin (profile-gated one-shot)
+make deploy-seed-content             # optional first-run content (after deploy-seed; idempotent by slug)
 make backup DEST=./backups           # pg_dump + sources tar + manifest (§8.1)
 make restore DEST=./backups          # restore — explicit confirmation, never silent (§8.3)
 make verify-backup-roundtrip         # safe backup→restore fidelity proof (§8.4)

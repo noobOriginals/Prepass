@@ -1,6 +1,6 @@
 [package]
 name = "prepass-api"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 default-run = "prepass-api"
 
@@ -58,3 +58,10 @@ path = "src/bin/migrate.rs"
 [[bin]]
 name = "seed"
 path = "src/bin/seed.rs"
+
+# Phase 33: the first-run CONTENT seeder (statements + the official Starter
+# pack collection; idempotent by slug). The engine lives in the lib
+# (`src/seed_content.rs`) so the integration tests drive it directly.
+[[bin]]
+name = "seed-content"
+path = "src/bin/seed_content.rs"

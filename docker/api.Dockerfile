@@ -3,7 +3,7 @@
 #
 # Stage 1 builds the frontend (adapter-static). Stage 2 builds the Rust
 # binaries. The runtime image carries:
-#   - prepass-api (ENTRYPOINT via CMD), migrate, seed
+#   - prepass-api (ENTRYPOINT via CMD), migrate, seed, seed-content
 #   - the SPA build (served at / via STATIC_DIR)
 #   - the SQL migrations (for the migrate bin)
 #
@@ -46,6 +46,7 @@ WORKDIR /app
 COPY --from=rust-builder /app/target/release/prepass-api /usr/local/bin/prepass-api
 COPY --from=rust-builder /app/target/release/migrate /usr/local/bin/migrate
 COPY --from=rust-builder /app/target/release/seed /usr/local/bin/seed
+COPY --from=rust-builder /app/target/release/seed-content /usr/local/bin/seed-content
 COPY --from=rust-builder /app/migrations /app/migrations
 COPY --from=web /app/apps/web/build /app/static
 # Named volume mounted here at runtime; ownership inherited by the fresh volume.

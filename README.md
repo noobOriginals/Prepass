@@ -5,8 +5,9 @@ upload a single-file program, Prepass compiles/runs it against the hidden
 subtasks, and returns an aggregate score based on output correctness, time
 performance, and memory usage.
 
-> Status: early development. See `docs/PLAN.md` for the product design and
-> `AGENTS.md` for the implementation plan (phases 0–8).
+> Status: v2 roadmap shipped (phases 0–33; the phase-34 security review is the
+> last step). See `docs/PLAN.md` for the product design (§9: the v2 roadmap),
+> `AGENTS.md` for the implementation plan, and `CHANGELOG.md` for releases.
 
 ## Stack
 
@@ -63,6 +64,8 @@ cp .env.example .env        # dev defaults; never commit .env
 make up                     # Postgres + Redis via docker compose (waits for health)
 make db-migrate             # apply SQL migrations
 make db-seed                # seed the dev admin user
+make db-seed-content        # OPTIONAL: seed the starter content (8 statements + the
+                            #   official "Starter pack" collection; idempotent by slug)
 make dev                    # API + worker on the host (foreground)
 make dev-web                # SvelteKit dev server (separate terminal)
 ```
@@ -147,8 +150,16 @@ health checks, sandbox image digest pinning, upgrades, operations.
 ```sh
 cp deploy/.env.example deploy/.env   # set JWT_SECRET + POSTGRES_PASSWORD
 make deploy-up
+SEED_ADMIN_PASSWORD='<strong>' make deploy-seed        # the first admin (required)
+make deploy-seed-content             # OPTIONAL: populate the site (starter content)
 make smoke                           # end-to-end: register → publish → upload → scored 100%
 ```
+
+The optional `deploy-seed-content` fills a fresh deploy with eight published
+starter statements (every comparison mode, both I/O modes, all six languages —
+each with example + hidden subtasks, a verified reference solution, tags and
+a difficulty) and the official **"Starter pack"** collection. Idempotent by
+slug — re-running never duplicates or overwrites. See **docs/DEPLOY.md §3**.
 
 Operations (docs/DEPLOY.md §8–§11): `make backup DEST=./backups` (pg_dump +
 sources-volume tar + manifest), `make restore DEST=./backups` (explicit
@@ -224,11 +235,13 @@ Quick manual check:
 prepass-worker --once <submission_id>   # single-submission mode
 ```
 
-Note: per-subtask `time_ms` is measured on the host (includes container boot
-overhead); target thresholds should leave headroom. The `io_mode = both`
-statement mode is accepted at authoring time but is rejected by the judge
-(fail-fast, not silently scored) until the semantics are defined — see
-docs/PROGRESS.md.
+Note: per-subtask `time_ms` is measured IN-CONTAINER (the wrapper timestamps
+around the program exec — Phase 11), so container-boot overhead is already
+excluded; target thresholds should still leave headroom under gVisor (its
+sentry interposes syscalls — docs/DEPLOY.md §6.1). The `io_mode = both`
+statement mode is rejected at authoring time (400 — Phase 17) until the
+semantics are defined; legacy rows are failed fast by the judge, never
+silently scored.
 
 `make help` lists all targets. `make test` runs the full suite
 (unit + schema + API + curation + judge-integration tests, Postgres via make).

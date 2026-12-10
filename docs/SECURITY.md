@@ -14,11 +14,12 @@ Product design context: `docs/PLAN.md` §4–§5. Implementation:
 
 ## 1. Threat model
 
-**What runs untrusted:** single-file programs (Python, C++, Java) submitted
-by end users, plus author-supplied *evaluator scripts* (custom-judge
-Python) and *reference solutions* during curation auto-check. All of it is
-executed **only** inside Docker sandbox containers on the judge worker's
-Docker host — never on the API host, never in the worker process itself.
+**What runs untrusted:** single-file programs (Python, C++, Java, Rust, C,
+Go — the Phase 12 languages included) submitted by end users, plus
+author-supplied *evaluator scripts* (custom-judge Python) and *reference
+solutions* during curation auto-check. All of it is executed **only** inside
+Docker sandbox containers on the judge worker's Docker host — never on the
+API host, never in the worker process itself.
 
 **Assets to protect:**
 
@@ -270,7 +271,7 @@ Honest list — what this design does **not** protect against:
    documented.
 7. **gVisor coverage gaps.** runsc does not implement 100% of the Linux
    syscall surface; exotic programs may behave differently under runsc than
-   runc. The judging suite (Python/C++/Java pipelines) runs under both in
+   runc. The judging suite (all six language pipelines) runs under both in
    CI to catch regressions.
 8. **Supply chain.** Digest-pinned images + `make audit` + Dependabot reduce
    but do not eliminate risk (a pinned image can still carry a 0-day; an

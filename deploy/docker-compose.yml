@@ -117,6 +117,28 @@ services:
     networks: [internal]
     restart: "no"
 
+  seed-content:
+    # One-shot first-run CONTENT seeding (Phase 33) — profile-gated so it
+    # NEVER runs as part of `deploy-up`. Run explicitly:
+    # `make deploy-seed-content` (the admin must exist first —
+    # `make deploy-seed`; the author is looked up by SEED_ADMIN_EMAIL,
+    # passed through by the make target, default admin@prepass.local).
+    # Idempotent by slug: re-running skips what exists, never duplicates.
+    image: ${PREPASS_API_IMAGE:-prepass-api:latest}
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    command: ["seed-content"]
+    profiles: ["tools"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://prepass:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/prepass
+      ENVIRONMENT: production
+    networks: [internal]
+    restart: "no"
+
   worker:
     image: ${PREPASS_WORKER_IMAGE:-prepass-worker:latest}
     build:

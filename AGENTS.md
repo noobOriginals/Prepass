@@ -243,7 +243,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: standings engine — per-problem best submission inside the window (aggregate pct); user total = sum of per-problem bests; tie-break earliest-achieved; live standings until `ends_at`, final after; auto-finish transition (worker or lazy compute — decided at implementation, documented).
   - Acceptance: standings correct under seeded submissions (incl. out-of-window exclusions); final/live states; tests green.
 
-- [ ] **Phase 33 — First-run & release hygiene**
+- [x] **Phase 33 — First-run & release hygiene**
   - Goal: a fresh deploy feels complete.
   - Deliverables: `seed-content` binary (idempotent by slug) — statements covering stdin/exact, numeric tolerance, unordered lines, files mode, custom evaluator, plus the new languages where sensible; each with example + hidden subtasks + reference solutions + tags/difficulty; authored by the seeded admin; official "Starter pack" collection; `make db-seed-content` + `make deploy-seed-content`; DEPLOY.md optional first-run section; `CHANGELOG.md` (0.1.0 = phases 0–8; 0.2.0 = v2 roadmap); version bump api/worker/web → 0.2.0; `.github` issue/PR templates; final docs pass.
   - Acceptance: fresh deploy + seed shows a populated, working site; versioning/changelog/templates in place; gates green.

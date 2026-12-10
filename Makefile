@@ -1,4 +1,4 @@
-.PHONY: help up down logs dev dev-web build test test-judging check lint web-check web-test fmt clippy hooks progress clean db-migrate db-seed deploy-up deploy-down deploy-migrate deploy-logs deploy-seed smoke e2e e2e-browser audit backup restore verify-backup-roundtrip
+.PHONY: help up down logs dev dev-web build test test-judging check lint web-check web-test fmt clippy hooks progress clean db-migrate db-seed db-seed-content deploy-up deploy-down deploy-migrate deploy-logs deploy-seed deploy-seed-content smoke e2e e2e-browser audit backup restore verify-backup-roundtrip
 
 # --- configuration -----------------------------------------------------------
 
@@ -55,8 +55,9 @@ logs: ## Tail dev service logs
 # guard is a VARIABLE concatenated into the SAME recipe line as the build (a
 # separate recipe line would be a separate shell — the export would not reach
 # docker compose). Wired into every target that builds/runs a compose image
-# (deploy-up, deploy-migrate, deploy-seed — the paths `make smoke` / `make
-# e2e` go through; e2e.sh carries the same guard for its own invocations).
+# (deploy-up, deploy-migrate, deploy-seed, deploy-seed-content — the paths
+# `make smoke` / `make e2e` go through; e2e.sh carries the same guard for its
+# own invocations).
 BUILDX_GUARD := activity_dir="$${DOCKER_CONFIG:-$$HOME/.docker}/buildx/activity"; \
 	if ! mkdir -p "$$activity_dir" 2>/dev/null || [ ! -w "$$activity_dir" ]; then \
 		export DOCKER_BUILDKIT=0; \
@@ -78,6 +79,10 @@ deploy-seed: ## Seed the first admin (SEED_ADMIN_PASSWORD required in the enviro
 	@$(BUILDX_GUARD) \
 	$(DC) --profile tools -f deploy/docker-compose.yml run --rm -T -e SEED_ADMIN_PASSWORD -e SEED_ADMIN_EMAIL seed
 
+deploy-seed-content: ## Seed the production first-run content (optional; the admin must exist first — make deploy-seed)
+	@$(BUILDX_GUARD) \
+	$(DC) --profile tools -f deploy/docker-compose.yml run --rm -T -e SEED_ADMIN_EMAIL seed-content
+
 deploy-logs: ## Tail production logs
 	$(DC) -f deploy/docker-compose.yml logs -f
 
@@ -94,6 +99,14 @@ db-migrate: up ## Apply SQL migrations to the dev database
 
 db-seed: up ## Seed the dev admin user (idempotent)
 	cargo run -q -p prepass-api --bin seed
+
+# Phase 33: the first-run CONTENT seeder — the starter statements (every
+# comparison mode + both I/O modes + all six languages) + the official
+# "Starter pack" collection, authored by the seeded admin (run db-seed
+# first). Idempotent by slug: re-running skips what exists, never duplicates
+# or overwrites (the mechanism is documented in apps/api/src/seed_content.rs).
+db-seed-content: up ## Seed the dev first-run content (optional; idempotent by slug — needs db-seed first)
+	cargo run -q -p prepass-api --bin seed-content
 
 # --- tests -------------------------------------------------------------------
 

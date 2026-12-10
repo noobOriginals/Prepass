@@ -9,7 +9,7 @@
 
 | # | Decision |
 |---|----------|
-| 1 | Languages: Python, C++, Java (extensible later) |
+| 1 | Languages: Python, C++, Java (extensible later — extended in v2: Rust, C, Go; §9.1) |
 | 2 | I/O: stdin/stdout **and** file-based |
 | 3 | Auth: email/password; users and all data in a database (Postgres) |
 | 4 | Scoring: weighted partial credit — output quality × time performance (memory is a hard constraint) |
