@@ -238,7 +238,7 @@ phase per commit, each reviewed before the next starts.
   - Deliverables: `contests` (slug, title, description_md, starts_at/ends_at UTC, status draft→published→finished/cancelled, creator, visibility) + `contest_problems` (ordered); submissions tagged `contest_id` when inside the window; management UI (creator/admin: create, schedule, add/remove problems, publish, finish/cancel); contest pages (problem list, window status, submit-during-window flow); public contest listing.
   - Acceptance: contest lifecycle + participation tagging work; visibility enforced; tests + E2E green.
 
-- [ ] **Phase 32 — Contests: standings & rules**
+- [x] **Phase 32 — Contests: standings & rules**
   - Goal: contest rankings.
   - Deliverables: standings engine — per-problem best submission inside the window (aggregate pct); user total = sum of per-problem bests; tie-break earliest-achieved; live standings until `ends_at`, final after; auto-finish transition (worker or lazy compute — decided at implementation, documented).
   - Acceptance: standings correct under seeded submissions (incl. out-of-window exclusions); final/live states; tests green.

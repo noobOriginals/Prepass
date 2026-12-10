@@ -1256,9 +1256,10 @@ export interface PracticeSessionHistoryItem {
 
 /** Contest status. Keep in sync with apps/api/src/models.rs
  *  `ContestStatus` (migration 0018). The lifecycle: `draft` → `published`
- *  → `finished`/`cancelled`; `finished` and `cancelled` are TERMINAL.
- *  Phase 32 adds the auto-finish transition at `ends_at`; Phase 31 finishes
- *  manually. */
+ *  → `finished`/`cancelled`; `finished` and `cancelled` are TERMINAL. The
+ *  Phase 32 auto-finish is LAZY COMPUTE: a published contest past `ends_at`
+ *  stays `published` (the standings report `final` on read — no worker job,
+ *  no status flip); the manual finish remains available. */
 export type ContestStatus = 'draft' | 'published' | 'finished' | 'cancelled';
 
 /** Contest visibility. Keep in sync with apps/api/src/models.rs
@@ -1376,4 +1377,76 @@ export interface StatementContestRef {
   title: string;
   starts_at: string;
   ends_at: string;
+}
+
+// ------------------------------------------------------- Phase 32: standings
+
+/** The standings' lifecycle state — LIVE until `ends_at`, FINAL after.
+ *  Computed LAZILY at read time (the auto-finish decision — no worker job,
+ *  no status flip; a published contest past its window stays `published`
+ *  while the board reports `final`). Keep in sync with
+ *  apps/api/src/models.rs `ContestStandingsState`. */
+export type ContestStandingsState = 'live' | 'final';
+
+/** One problem COLUMN of the standings board — the contest's VISIBLE
+ *  problems (published + open — the detail's item-visibility rule), ordered
+ *  by position. Keep in sync with
+ *  apps/api/src/models.rs `ContestStandingsProblem`. */
+export interface ContestStandingsProblem {
+  statement_id: string;
+  statement_slug: string;
+  statement_title: string;
+  position: number;
+}
+
+/** One user's BEST on one problem (inside the window) — the highest
+ *  aggregate pct among their contest-tagged in-window SCORED submissions;
+ *  `achieved_at` is the winning submission's created_at. Keep in sync with
+ *  apps/api/src/models.rs `ContestStandingsBest`. */
+export interface ContestStandingsBest {
+  statement_id: string;
+  best_score: number;
+  achieved_at: string;
+}
+
+/** One user's row on the standings board (public surface only — rank,
+ *  handle, role, total, the tie-break key, the per-problem bests). `total`
+ *  = the SUM of the per-problem bests; `first_best` = the earliest
+ *  per-problem best time (the tie-break key). `problems` is SPARSE (only
+ *  problems with a scored in-window best) — align cells to the board's
+ *  `problems` columns by `statement_id`. Keep in sync with
+ *  apps/api/src/models.rs `ContestStandingsEntry`. */
+export interface ContestStandingsEntry {
+  rank: number;
+  handle: string;
+  role: UserRole;
+  total: number;
+  first_best: string;
+  problems: ContestStandingsBest[];
+  is_you: boolean;
+}
+
+/** The caller's standing on the board — `null` for anonymous callers AND
+ *  callers without an in-window scored best (the board has no zero rows).
+ *  `opted_out` powers the self-view note (the Phase 29 pattern). Keep in
+ *  sync with apps/api/src/models.rs `ContestStandingsYou`. */
+export interface ContestStandingsYou {
+  rank: number;
+  total: number;
+  problems_scored: number;
+  opted_out: boolean;
+}
+
+/** GET /api/contests/{slug}/standings — the contest standings, computed
+ *  LIVE over the window (not a stored snapshot): per-problem best over the
+ *  contest-tagged submissions inside the closed window, user total = the
+ *  sum of the per-problem bests, tie-break earliest-achieved, the caller's
+ *  rank. `entries` is the FULL board (no cap). Keep in sync with
+ *  apps/api/src/models.rs `ContestStandingsResponse`. */
+export interface ContestStandingsResponse {
+  state: ContestStandingsState;
+  problems: ContestStandingsProblem[];
+  entries: ContestStandingsEntry[];
+  you: ContestStandingsYou | null;
+  participants: number;
 }

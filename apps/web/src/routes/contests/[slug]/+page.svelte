@@ -1,6 +1,7 @@
 <script lang="ts">
-  // Contest detail (Phase 31) — the public contest page + the management
-  // surface for creators/admins.
+  // Contest detail (Phase 31 + Phase 32) — the public contest page + the
+  // management surface for creators/admins + the STANDINGS (Phase 32 — the
+  // live/final board over the window).
   //
   // Visibility is the API's job: private contests 404 for non-managers (the
   // documented 404-vs-403 choice) — this page renders the 404 as the
@@ -12,6 +13,14 @@
   // open / ended) + a local countdown tick (the practice session's pattern:
   // the server's value is the baseline; the tick counts down locally; when
   // it crosses zero the page re-fetches — the server is authoritative).
+  //
+  // The STANDINGS (Phase 32) complement the window card: the board is
+  // LIVE until `ends_at` and FINAL after (the server computes the state
+  // lazily — the page just renders it). The card shows for published +
+  // finished contests (a draft has no board — nothing can be tagged before
+  // publication; a cancelled contest never ran). The board is the Phase 29
+  // leaderboard pattern: rank rendering, the caller's row highlighted, the
+  // "your rank" strip + the opt-out note.
   //
   // Management (the `is_manager` flag rides the DTO — creator or admin):
   //   * DRAFT: fully editable (the Edit modal — title/description/window/
@@ -29,14 +38,16 @@
   import { onMount, onDestroy } from 'svelte';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { api, ApiError } from '#lib/api';
+  import { api, ApiError, getToken } from '#lib/api';
   import Markdown from '#lib/components/Markdown.svelte';
   import type {
     ContestDetail,
     ContestProblem,
+    ContestStandingsResponse,
     ContestVisibility,
     StatementDetail,
-    UpdateContestRequest
+    UpdateContestRequest,
+    UserRole
   } from '#lib/types';
   import {
     Alert,
@@ -47,8 +58,11 @@
     Modal,
     Select,
     Skeleton,
+    Table,
     Textarea,
-    type SelectOption
+    type SelectOption,
+    type TableColumn,
+    type Tone
   } from '#lib/components/ui';
 
   let slug = $derived(page.params.slug as string);
@@ -66,6 +80,78 @@
   const isTerminal = $derived(
     detail?.status === 'finished' || detail?.status === 'cancelled'
   );
+
+  // ---- the standings (Phase 32) ----------------------------------------
+  // The board renders for published + finished contests (a draft has no
+  // board — nothing can be tagged before publication; a cancelled contest
+  // never ran). The API computes the live/final state lazily — the page
+  // renders it; the window-crossing re-fetch (the countdown tick's load())
+  // flips LIVE → FINAL automatically.
+  let standings = $state<ContestStandingsResponse | null>(null);
+  let standingsLoading = $state(false);
+  let standingsError = $state<string | null>(null);
+
+  const showStandings = $derived(
+    detail !== null && (detail.status === 'published' || detail.status === 'finished')
+  );
+
+  const boardProblems = $derived(standings?.problems ?? []);
+
+  // The board's columns (the Phase 29 leaderboard pattern): #, User, one
+  // column per problem, Total.
+  const standingsColumns = $derived<TableColumn[]>([
+    { key: 'rank', label: '#' },
+    { key: 'handle', label: 'User' },
+    ...boardProblems.map((problem) => ({
+      key: problem.statement_id,
+      label: problem.statement_title
+    })),
+    { key: 'total', label: 'Total', align: 'right' }
+  ]);
+
+  // Role badge tones (the leaderboards' documented mapping — staff roles
+  // get the louder tones; plain users render no badge in the row).
+  function roleTone(role: UserRole): Tone {
+    switch (role) {
+      case 'admin':
+        return 'warning';
+      case 'curator':
+        return 'info';
+      case 'moderator':
+      case 'author':
+        return 'accent';
+      default:
+        return 'neutral';
+    }
+  }
+
+  function fmtScore(value: number): string {
+    return `${value.toFixed(1)}%`;
+  }
+
+  const signedIn = $derived(getToken() !== null);
+
+  /** Fetch the board (best-effort auth — the api() helper rides the stored
+   *  token; the board itself is public per the contest's visibility). No-ops
+   *  (and clears) when the contest does not show a board. */
+  async function loadStandings(): Promise<void> {
+    if (!showStandings) {
+      standings = null;
+      return;
+    }
+    standingsLoading = true;
+    standingsError = null;
+    try {
+      standings = await api<ContestStandingsResponse>(
+        `/contests/${encodeURIComponent(slug)}/standings`
+      );
+    } catch (e) {
+      standings = null;
+      standingsError = e instanceof Error ? e.message : 'Failed to load the standings';
+    } finally {
+      standingsLoading = false;
+    }
+  }
 
   // ---- the window countdown (the local tick; the server's window_state
   // is the baseline — crossing zero re-fetches) ----
@@ -166,6 +252,9 @@
       detail = await api<ContestDetail>(`/contests/${encodeURIComponent(slug)}`);
       notFound = false;
       armTick();
+      // The board (Phase 32) — fetched alongside the detail (the card has
+      // its own loading state; the detail render never waits for it).
+      void loadStandings();
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {
         notFound = true;
@@ -308,6 +397,10 @@
         method: 'POST'
       });
       armTick();
+      // The transition may have moved the contest in or out of the board's
+      // lifecycle (draft → published: the board appears; published →
+      // finished: the record freezes; → cancelled: the board hides).
+      void loadStandings();
     } catch (e) {
       actionError = e instanceof Error ? e.message : `Failed to ${action} the contest`;
     }
@@ -409,9 +502,9 @@
       {:else if detail.status === 'published'}
         <p class="window-ended" role="status">
           <strong>The window has closed</strong> ({formatDateTime(detail.ends_at)}).
+          The standings below are FINAL.
           {#if isManager}
-            Finish the contest when you're ready — standings arrive with the
-            next phase.
+            Finish the contest when you're ready to record it.
           {/if}
         </p>
       {:else if detail.status === 'draft'}
@@ -427,6 +520,104 @@
       {/if}
     </Card>
   </div>
+
+  <!-- the standings (Phase 32) — the live/final board over the window -->
+  {#if showStandings}
+    <div class="standings-card">
+      <Card>
+        {#if standingsLoading && !standings}
+          <p class="muted" role="status">Loading standings…</p>
+        {:else if standingsError && !standings}
+          <Alert tone="danger">{standingsError}</Alert>
+        {:else if standings}
+          <div class="standings-head">
+            <h2>Standings</h2>
+            {#if standings.state === 'live'}
+              <Badge tone="success">Live</Badge>
+            {:else}
+              <Badge tone="neutral">Final</Badge>
+            {/if}
+          </div>
+          <p class="muted standings-note">
+            {#if standings.state === 'live'}
+              The board updates live as in-window submissions are judged.
+            {:else}
+              The window has closed — these are the final standings.
+            {/if}
+            A user's total is the sum of their per-problem bests inside the
+            window; ties go to the earlier achievement.
+          </p>
+
+          {#if standings.entries.length === 0}
+            <p class="muted standings-empty">
+              No ranked submissions yet{#if standings.state === 'live'} — the
+              board fills as submissions are judged inside the
+              window.{/if}
+            </p>
+          {:else}
+            <div class="standings-scroll">
+              <Table
+                columns={standingsColumns}
+                rows={standings.entries}
+                rowKey={(row) => String(row.rank)}
+                rowClass={(row) => (row.is_you ? 'row-you' : '')}
+              >
+                {#snippet cell(row)}
+                  <td>{row.rank}</td>
+                  <td>
+                    <a class="standings-user" href={`/u/${row.handle}`}>{row.handle}</a>
+                    {#if row.role !== 'user'}
+                      <Badge tone={roleTone(row.role)}>{row.role}</Badge>
+                    {/if}
+                  </td>
+                  {#each boardProblems as problem (problem.statement_id)}
+                    {@const best = row.problems.find(
+                      (b) => b.statement_id === problem.statement_id
+                    )}
+                    <td class="num-cell">{best ? fmtScore(best.best_score) : '–'}</td>
+                  {/each}
+                  <td class="num-cell"><strong>{fmtScore(row.total)}</strong></td>
+                {/snippet}
+              </Table>
+            </div>
+          {/if}
+
+          <p class="muted standings-meta">
+            {standings.participants} {standings.participants === 1 ? 'participant' : 'participants'} ·
+            only in-window scored submissions count
+          </p>
+
+          {#if standings.you}
+            <div class="your-rank">
+              <strong>
+                Your rank: #{standings.you.rank} — total {fmtScore(standings.you.total)}
+              </strong>
+              <span class="muted">
+                across {standings.you.problems_scored}
+                {standings.you.problems_scored === 1 ? 'problem' : 'problems'}
+              </span>
+            </div>
+            {#if standings.you.opted_out}
+              <Alert tone="info" title="You're opted out of public boards">
+                Only you can see this row — other users don't see your handle or
+                scores on public boards, including this contest's standings.
+                Manage this on your <a href="/account">account page</a>.
+              </Alert>
+            {/if}
+          {:else if signedIn}
+            <p class="muted your-rank-note">
+              You have no scored submissions inside this contest's window yet —
+              solve a problem during the window to get on the board.
+            </p>
+          {:else}
+            <p class="muted your-rank-note">
+              <a href="/login?mode=login">Sign in</a> to see your rank.
+            </p>
+          {/if}
+        {/if}
+      </Card>
+    </div>
+  {/if}
 
   {#if detail.description_md}
     <div class="contest-desc">
@@ -617,6 +808,67 @@
   .window-note {
     margin: var(--space-2) 0 0;
     font-size: 0.85rem;
+  }
+  /* The standings card (Phase 32) — token-driven, both themes from the
+     design tokens; the table wrapper scrolls horizontally on narrow
+     screens instead of overflowing the page (the leaderboards' pattern). */
+  .standings-card {
+    margin-top: var(--space-4);
+  }
+  .standings-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+  }
+  .standings-card h2 {
+    margin: 0;
+    font-size: var(--text-lg);
+  }
+  .standings-note {
+    margin: var(--space-2) 0 0;
+    font-size: 0.85rem;
+    max-width: 70ch;
+  }
+  .standings-empty {
+    margin: var(--space-3) 0 0;
+  }
+  .standings-scroll {
+    margin-top: var(--space-3);
+    overflow-x: auto;
+  }
+  .standings-user {
+    font-weight: 600;
+    text-decoration: none;
+    margin-right: var(--space-2);
+  }
+  /* Custom-cell snippets render in THIS page's scope — the alignment
+     class is local (the leaderboards' `.num-cell` pattern). */
+  .num-cell {
+    text-align: right;
+    white-space: nowrap;
+  }
+  .standings-meta {
+    margin: var(--space-2) 0 0;
+    font-size: var(--text-xs);
+  }
+  .your-rank {
+    margin-top: var(--space-3);
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--color-accent);
+    border-radius: var(--radius-md);
+    background: var(--color-accent-soft);
+    display: flex;
+    gap: var(--space-2);
+    align-items: baseline;
+    flex-wrap: wrap;
+  }
+  .your-rank-note {
+    margin-top: var(--space-3);
+    font-size: 0.85rem;
+  }
+  :global(tr.row-you) td {
+    background: var(--color-accent-soft);
   }
   .contest-desc {
     margin-top: var(--space-4);

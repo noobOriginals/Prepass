@@ -373,6 +373,15 @@ pub fn router(state: AppState) -> Router {
             "/api/contests/{slug}/cancel",
             post(handlers::contests::cancel_contest),
         )
+        // The standings (Phase 32): computed LIVE over the window —
+        // per-problem best over the contest-tagged submissions inside the
+        // closed window, user total = the sum of the per-problem bests,
+        // tie-break earliest-achieved; LIVE until `ends_at`, FINAL after
+        // (the lazy auto-finish — documented in handlers/contests.rs).
+        .route(
+            "/api/contests/{slug}/standings",
+            get(handlers::contests::get_contest_standings),
+        )
         // The statement-scoped participation surface (Phase 31): the LIVE
         // contests (published + inside their window) that include the
         // statement, visibility-filtered — powers the statement page's

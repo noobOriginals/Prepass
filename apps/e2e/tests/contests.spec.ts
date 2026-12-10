@@ -1,10 +1,11 @@
 // Phase 31 spec: contests through the REAL UI — the lean lifecycle
 // extension the phase spec asked for (create via the UI → add problem →
-// publish → participate with REAL judging → cancel). The API-level
-// contract (the visibility rules, the edit rules, the tagging validation
-// split, the FK stances, the leak pins) is pinned by
-// apps/api/tests/phase31.rs + apps/api/tests/schema.rs; this spec proves
-// the USER-VISIBLE surface:
+// publish → participate with REAL judging → standings → cancel). The
+// API-level contract (the visibility rules, the edit rules, the tagging
+// validation split, the FK stances, the leak pins, the standings
+// aggregation + the live/final states + the opt-out rule + the F1 status
+// guards) is pinned by apps/api/tests/phase31.rs + phase32.rs +
+// apps/api/tests/schema.rs; this spec proves the USER-VISIBLE surface:
 //
 //   1. the /contests listing (the public nav link) + the create modal —
 //      the schedule (datetime-local, local clock) + the draft landing on
@@ -16,7 +17,14 @@
 //      checkbox (checked by default, ?contest= pre-selected) → a REAL
 //      judged submission (100%);
 //   4. the contest detail's participation count;
-//   5. cancel (confirm) → the terminal badge — and the listing still
+//   5. the STANDINGS (Phase 32): the LIVE board card (the Standings
+//      heading + the Live badge + the caller's highlighted row + the
+//      "Your rank: #1 — total 100.0%" strip) — checked in the UI AND at
+//      the API layer (the F4 lesson: scoped to the run's contest, never
+//      "the first row" on the shared volume — the board is
+//      volume-independent: the contest is run-created, so the run user is
+//      its only possible participant);
+//   6. cancel (confirm) → the terminal badge — and the listing still
 //      carries the (cancelled) contest for its creator.
 //
 // Plus the 375px check for the /contests routes (the practice-prefill
@@ -60,7 +68,10 @@ async function expectNoHorizontalScroll(page: Page): Promise<void> {
   ).toBeLessThanOrEqual(metrics.innerWidth);
 }
 
-test('contests: create → add problem → publish → participate → cancel', async ({ page }) => {
+test('contests: create → add problem → publish → participate → cancel', async ({
+  page,
+  request
+}) => {
   const suffix = runSuffix();
   const statement = await publishStatementViaApi(suffix);
   // The publishStatementViaApi identity (mirrors its internals — the
@@ -156,6 +167,39 @@ test('contests: create → add problem → publish → participate → cancel', 
   await page.getByRole('link', { name: contestTitle }).first().click();
   await expect(page).toHaveURL(/\/contests\/[a-z0-9-]+$/);
   await expect(page.getByText('your submissions: 1')).toBeVisible();
+
+  // ---- 6b. the standings (Phase 32): the LIVE board + the caller's rank.
+  // The UI card (the rendered surface): the Standings heading, the Live
+  // badge, the caller's highlighted row + the "Your rank" strip.
+  await expect(page.getByRole('heading', { name: 'Standings' })).toBeVisible();
+  await expect(page.locator('.standings-card .pp-badge', { hasText: 'Live' })).toBeVisible();
+  await expect(page.locator('.standings-card tr.row-you')).toBeVisible();
+  await expect(page.locator('.your-rank')).toContainText('Your rank: #1');
+  await expect(page.locator('.your-rank')).toContainText('100.0%');
+  // The API layer (the F4 lesson — scoped to the RUN's contest, never "the
+  // first row" on the shared volume): state live, the run user the only
+  // participant at rank 1 with the real judged total (100.0). The `request`
+  // fixture IS an APIRequestContext (the 375px test's pattern — baseURL
+  // rides the config).
+  const contestSlug = page.url().split('/contests/')[1].split(/[?#]/)[0];
+  const loginRes = await request.post('/api/auth/login', {
+    data: { email, password }
+  });
+  expect(loginRes.ok(), `login failed: ${await loginRes.text()}`).toBeTruthy();
+  const { token } = await loginRes.json();
+  const standingsRes = await request.get(`/api/contests/${contestSlug}/standings`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  expect(standingsRes.ok(), `standings failed: ${await standingsRes.text()}`).toBeTruthy();
+  const standings = await standingsRes.json();
+  expect(standings.state).toBe('live');
+  expect(standings.entries).toHaveLength(1);
+  expect(standings.entries[0].rank).toBe(1);
+  expect(standings.entries[0].total).toBe(100);
+  expect(standings.entries[0].is_you).toBe(true);
+  expect(standings.you.rank).toBe(1);
+  expect(standings.you.total).toBe(100);
+  expect(standings.participants).toBe(1);
 
   // ---- 7. cancel (confirm) → the terminal badge -----------------------
   page.once('dialog', (dialog) => void dialog.accept());

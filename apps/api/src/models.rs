@@ -2367,3 +2367,127 @@ pub struct StatementContestRef {
     pub starts_at: DateTime<Utc>,
     pub ends_at: DateTime<Utc>,
 }
+
+// ------------------------------------------------------- Phase 32: standings
+
+/// The standings' lifecycle state (Phase 32 — the spec: "live standings
+/// until `ends_at`, final after"). Computed LAZILY at read time (the
+/// auto-finish decision — documented in handlers/contests.rs): a published
+/// contest past `ends_at` reports `final` WITHOUT a worker job or a status
+/// flip (the manual finish remains available).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContestStandingsState {
+    /// The board is LIVE — it grows as in-window scored submissions are
+    /// judged. A published contest whose window has not opened yet is also
+    /// `live` (the board is simply empty until the window opens — no
+    /// submission can be tagged before it).
+    Live,
+    /// The board is FINAL — frozen: the window has ended (`now > ends_at`),
+    /// or the contest is `finished`/`cancelled` (terminal — no new tags can
+    /// arrive; the board is the record).
+    Final,
+}
+
+/// One problem COLUMN of the standings board — the contest's VISIBLE
+/// problems (published + open — the same item-visibility rule as the detail
+/// page's problem list; a takedown must not resurrect through a public
+/// board), ordered by position. The hidden-subtask rule: titles/slugs are
+/// the public surface; nothing else rides the column.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContestStandingsProblem {
+    pub statement_id: Uuid,
+    pub statement_slug: String,
+    pub statement_title: String,
+    pub position: i32,
+}
+
+/// One user's BEST on one problem (inside the window) — the Phase 30
+/// aggregation shape: the highest aggregate pct among the user's
+/// contest-tagged IN-WINDOW SCORED submissions for the problem; the tie
+/// keeps the EARLIEST submission (`submitted_at ASC`, then
+/// `submission_id ASC`). `achieved_at` is the winning submission's
+/// `created_at` (immutable after judging — the Phase 30 template's
+/// `submitted_at`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContestStandingsBest {
+    pub statement_id: Uuid,
+    /// The best aggregate pct (0..=100) — the problem's contribution to the
+    /// user's total.
+    pub best_score: f64,
+    /// When the best submission was made (the earliest-achieved key).
+    pub achieved_at: DateTime<Utc>,
+}
+
+/// One user's row on the standings board. LEAK RULE (the Phase 29 pattern):
+/// the row carries ONLY the public surface — rank, handle, role (public:
+/// the profile + browse already expose it), the total, the tie-break key
+/// and the per-problem bests (scores/titles are public per the contest's
+/// visibility). No user id, no email (pinned by the phase-32 tests' key-set
+/// assertions).
+#[derive(Debug, Clone, Serialize)]
+pub struct ContestStandingsEntry {
+    /// 1-based position on the board (total DESC, first_best ASC, handle
+    /// ASC — deterministic; ranks NEVER move for opt-out).
+    pub rank: i64,
+    pub handle: String,
+    pub role: Role,
+    /// The user's total — the SUM of the per-problem bests (the spec).
+    pub total: f64,
+    /// The EARLIEST per-problem best time across the user's bests — the
+    /// tie-break key (the Phase 29 global board's `first_best` semantics:
+    /// total DESC → first_best ASC → handle ASC).
+    pub first_best: DateTime<Utc>,
+    /// The user's per-problem bests — SPARSE (only problems with a scored
+    /// in-window best; a problem without one contributes 0 to the total and
+    /// renders as an empty cell), ordered by `statement_id` (the UI aligns
+    /// cells to the `problems` columns by `statement_id`).
+    pub problems: Vec<ContestStandingsBest>,
+    /// True when this row IS the caller (the "your rank" highlight — the
+    /// Phase 29 pattern).
+    pub is_you: bool,
+}
+
+/// The caller's standing on the board (rides the standings response for
+/// authenticated callers; `null` for anonymous callers AND for callers
+/// without an in-window scored best — the board has no zero rows, the
+/// Phase 29 rule). `opted_out` powers the UI's self-view note (the Phase
+/// 29 pattern: the opted-out caller ALWAYS sees their own row).
+#[derive(Debug, Clone, Serialize)]
+pub struct ContestStandingsYou {
+    /// The caller's rank over the FULL board population (opt-out never
+    /// moves ranks — the Phase 29 rule).
+    pub rank: i64,
+    pub total: f64,
+    /// The number of problems the caller has a best on.
+    pub problems_scored: i64,
+    pub opted_out: bool,
+}
+
+/// `GET /api/contests/{slug}/standings` — the contest standings, computed
+/// LIVE over the window (NOT a stored snapshot — the Phase 31 handoff):
+/// per-problem best over the contest-tagged submissions INSIDE the closed
+/// window (`starts_at <= submitted_at <= ends_at`), user total = the sum of
+/// the per-problem bests, tie-break earliest-achieved, the caller's rank.
+/// Visibility: per the contest's visibility (public → everyone; private →
+/// creator/admin — 404 for others, the Phase 31 rule). Opt-out: honored
+/// with the Phase 29 self/admin exceptions (documented in the handler).
+#[derive(Debug, Clone, Serialize)]
+pub struct ContestStandingsResponse {
+    /// `live` until `ends_at`, `final` after (the lazy auto-finish —
+    /// computed at read time; no worker job, no status flip).
+    pub state: ContestStandingsState,
+    /// The problem COLUMNS (the contest's visible problems, position
+    /// order) — a draft contest's board is empty (problems: []).
+    pub problems: Vec<ContestStandingsProblem>,
+    /// The ranked entries — the FULL board (no cap: the participant pool is
+    /// bounded by the contest's visibility + window; the leaderboard's top
+    /// N exists for the global board's scale — documented in the handler).
+    pub entries: Vec<ContestStandingsEntry>,
+    /// The caller's standing — `null` for anonymous callers + callers
+    /// without an in-window scored best.
+    pub you: Option<ContestStandingsYou>,
+    /// The rank population — every user with at least one in-window scored
+    /// best (opt-out does NOT change it — the Phase 29 rule).
+    pub participants: i64,
+}

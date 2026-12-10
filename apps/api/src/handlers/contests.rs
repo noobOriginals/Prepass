@@ -1,12 +1,11 @@
 //! Contests (Phase 31 — roadmap 5: competitive programming features, final
-//! category).
+//! category; Phase 32 — standings & rules).
 //!
 //! A contest is a SCHEDULED WINDOW over an ordered problem set: create
 //! (draft) → add/remove problems (draft only) → publish → participate
 //! (submissions tagged `contest_id` while the window is open) → finish or
-//! cancel (terminal). Standings are Phase 32 (computed live over the
-//! window) — this phase is the model + management + participation tagging.
-//! Endpoints:
+//! cancel (terminal). Phase 32 adds the STANDINGS (computed live over the
+//! window) + the F1 race-safe mutation guards. Endpoints:
 //!
 //!   * `POST /api/contests` — auth; creator = CALLER (documented decision:
 //!     no admin "create for someone else" path this phase — the management
@@ -80,10 +79,12 @@
 //!     → 409. The status guard on the UPDATE makes the transition
 //!     race-safe (a concurrent transition → the loser 409s).
 //!   * `POST /api/contests/{slug}/finish` — creator/admin; published →
-//!     finished. MANUAL finish (documented: the auto-finish transition at
-//!     `ends_at` — worker or lazy compute — is Phase 32's scope; a
-//!     published contest past its window stays `published` until someone
-//!     finishes it or Phase 32 lands). A non-published contest → 409.
+//!     finished. MANUAL finish — the AUTO-FINISH at `ends_at` is LAZY
+//!     COMPUTE (Phase 32 decision, documented in the STANDINGS section
+//!     below): the standings/detail report the ended/final state on read —
+//!     NO worker job flips the status, and a published contest past its
+//!     window stays `published` until a manager finishes it manually. A
+//!     non-published contest → 409.
 //!   * `POST /api/contests/{slug}/cancel` — creator/admin; draft/published
 //!     → cancelled (TERMINAL — the documented "this never/should not
 //!     happen" state; there is NO contest-delete endpoint: the lifecycle
@@ -100,6 +101,104 @@
 //!     used the caller-scoped `/practice/sessions/current`; contest
 //!     participation is not caller-scoped, so the query is
 //!     statement-scoped instead).
+//!   * `GET /api/contests/{slug}/standings` — Phase 32: the contest
+//!     STANDINGS, computed LIVE over the window (NOT a stored snapshot —
+//!     the Phase 31 handoff). Per-problem best over the contest-tagged
+//!     submissions INSIDE the closed window, user total = the sum of the
+//!     per-problem bests, tie-break earliest-achieved, the caller's rank;
+//!     LIVE until `ends_at`, FINAL after. Visibility per the contest's
+//!     visibility (private → creator/admin — 404 for others). See the
+//!     STANDINGS section below for the aggregation, the opt-out rule and
+//!     the auto-finish decision.
+//!
+//! ## STANDINGS (Phase 32 — the spec: "standings engine")
+//!
+//!   * AGGREGATION (the Phase 30 `SUMMARY_PROBLEMS_SELECT` template, the
+//!     Phase 31 handoff): over the contest-tagged submissions
+//!     (`submissions.contest_id` — `submissions_contest_id_idx` serves it)
+//!     INSIDE the CLOSED window (`starts_at <= submitted_at <= ends_at` —
+//!     the same interval the tagging validation uses). Per submission: its
+//!     LATEST judge run's aggregate (`ORDER BY created_at DESC, id DESC
+//!     LIMIT 1` — the results page's rule); per (user, problem): the
+//!     highest such aggregate, ties keeping the EARLIEST submission
+//!     (`submitted_at ASC`, then `submission_id ASC` — fully deterministic).
+//!     Submissions without a scored run (queued/failed — the latest run's
+//!     aggregate is NULL) never raise a best (the Phase 30 stance).
+//!     SCORED + IN-WINDOW ONLY, at COMPUTE time: the tagging race (a
+//!     contest ends between validation and INSERT) can leave a tagged
+//!     submission OUTSIDE the window — the window filter excludes it here
+//!     (the Phase 31 handoff: "aggregate filters window + status at
+//!     compute time"). The aggregation also covers only the contest's
+//!     VISIBLE problems (published + open — the same item-visibility rule
+//!     as the detail's problem list + the Phase 29 counted-statement rule:
+//!     a takedown must not resurrect through a public board).
+//!   * TOTALS + RANKING (the Phase 29 pattern): `total` = the SUM of the
+//!     per-problem bests (a problem without a best contributes 0); rank =
+//!     total DESC → `first_best` ASC → handle ASC, where `first_best` =
+//!     the EARLIEST per-problem best time across the user's bests (the
+//!     Phase 29 global board's tie-break semantics — "earliest achievement
+//!     wins"). Ranks are 1-based over the FULL scored population; users
+//!     without an in-window scored best do not appear (no zero rows — the
+//!     Phase 29 rule). The FULL board is returned (no cap — the
+//!     participant pool is bounded by the contest's visibility + window;
+//!     the leaderboard's top N exists for the global board's scale).
+//!   * STATE + THE AUTO-FINISH DECISION (the spec leaves worker vs lazy to
+//!     the implementation — LAZY COMPUTE chosen): the standings report
+//!     `live` while the window has not ended and `final` after — computed
+//!     AT READ TIME (now vs `ends_at` + the status). NO worker job flips
+//!     the status and NO read-time write happens: a published contest past
+//!     its window stays `published` (the lifecycle record — the manual
+//!     finish remains available, the Phase 31 semantics carry over) while
+//!     the board reports FINAL. Rationale: the worker is a pure queue
+//!     consumer (no scheduler to hang a sweep on); the standings are
+//!     computed live anyway, so finality is a read-time function of
+//!     (status, now, ends_at) — flipping a column would add no information
+//!     and a read-side write would be surprising + race-prone; and a
+//!     manager's cancel-after-window-end stays possible (an auto-flip to
+//!     `finished` would make the terminal-after-window cancel impossible).
+//!     `draft` answers an EMPTY board (state per the rule; no submission
+//!     can be tagged before publication); `finished`/`cancelled` report
+//!     `final` (terminal — the board is the frozen record).
+//!   * VISIBILITY: per the contest's visibility (the Phase 31 rule) —
+//!     public → everyone (best-effort auth); private → creator/admin only
+//!     (404 for others — existence hidden). The board leaks nothing the
+//!     contest page already shows (scores/titles/handles — the public
+//!     surface; the key-set pins in the phase-32 tests).
+//!   * OPT-OUT (the Phase 29 pattern, extended to the contest board): a
+//!     public contest's standings ARE a public board, so
+//!     `leaderboard_opt_out` is honored — opted-out rows are excluded from
+//!     other callers' entries; the SELF view (the caller always sees their
+//!     own row, flagged `is_you`, + the `you` object) and the ADMIN view
+//!     ("admins see everyone") apply exactly as on the leaderboards. Ranks
+//!     never move (computed over the full population) and `participants`
+//!     counts the full population too. The rule applies to private
+//!     contests too (the conservative reading: the opt-out promise covers
+//!     every board the app renders — a participant's opt-out is honored
+//!     even on their creator's private board; the self/admin exceptions
+//!     still apply).
+//!   * HIDDEN-SUBTASK RULE: the board carries scores/titles/handles only
+//!     (public per the contest's visibility) — no hidden inputs/expected
+//!     outputs ride any standings DTO (the phase-32 tests pin the key
+//!     sets + run the recursive leak scan).
+//!
+//! ## MUTATION GUARDS (Phase 32 — the F1 carry-over from the Phase 31
+//! review)
+//!
+//! The three contest-mutation writes (`update_contest` /
+//! `add_contest_problem` / `remove_contest_problem`) are STATUS-GUARDED:
+//! each carries `AND status = <the loaded status>` (the transitions'
+//! race-safe shape) and maps `rows_affected() == 0` to the existing
+//! "the contest state changed concurrently — reload and retry" 409. A
+//! concurrent publish/finish/cancel landing between a mutation's
+//! load-check and its write can no longer let a window edit touch a
+//! now-published contest or an edit touch a terminal one. For the
+//! contest_problems writes (INSERT/DELETE) the guard re-checks the
+//! CONTEST's status at write time (the problem row itself carries no
+//! status); the residual race is narrowed to the load→snapshot window and
+//! is the same point-in-time class the repo documents for tagging (the
+//! aggregate filters at compute time regardless). The phase-32 tests pin
+//! the guard deterministically (a lock-held uncommitted publish blocks
+//! the racing window edit → 409 + the window unchanged).
 //!
 //! CREATOR FK stance (migration 0018): ON DELETE RESTRICT — a contest is a
 //! RECORD (the community may have participated; tagged submissions
@@ -131,9 +230,11 @@ use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::handlers::statements::{summary_dto, SummaryRow, SUMMARY_COLUMNS};
 use crate::models::{
-    AddContestProblemRequest, ContestDetail, ContestProblem, ContestStatus, ContestSummary,
-    ContestVisibility, ContestWindowState, ContestYourParticipation, CreateContestRequest, Role,
-    StatementContestRef, UpdateContestRequest,
+    AddContestProblemRequest, ContestDetail, ContestProblem, ContestStandingsBest,
+    ContestStandingsEntry, ContestStandingsProblem, ContestStandingsResponse,
+    ContestStandingsState, ContestStandingsYou, ContestStatus, ContestSummary, ContestVisibility,
+    ContestWindowState, ContestYourParticipation, CreateContestRequest, Role, StatementContestRef,
+    UpdateContestRequest,
 };
 use crate::state::AppState;
 use crate::validation;
@@ -633,10 +734,16 @@ pub async fn update_contest(
     };
     let visibility = payload.visibility.unwrap_or(row.visibility);
 
-    sqlx::query(
+    // The F1 race-safe write (Phase 32 carry-over): the UPDATE is guarded
+    // on the LOADED status — a concurrent lifecycle transition (publish/
+    // finish/cancel) landing between the load-check above and this write
+    // makes rows_affected 0 → the same "state changed concurrently" 409 the
+    // transitions use. Without the guard, a window edit loaded as draft
+    // could touch a now-published contest (or an edit touch a terminal one).
+    let updated = sqlx::query(
         "UPDATE contests SET title = $2, description_md = $3, starts_at = $4, ends_at = $5, \
                              visibility = $6
-          WHERE id = $1",
+          WHERE id = $1 AND status = $7",
     )
     .bind(row.id)
     .bind(&title)
@@ -644,9 +751,17 @@ pub async fn update_contest(
     .bind(starts_at)
     .bind(ends_at)
     .bind(visibility)
+    .bind(row.status)
     .execute(&state.pool)
     .await
     .map_err(ApiError::internal)?;
+
+    if updated.rows_affected() == 0 {
+        // A concurrent transition won the race — re-read and 409.
+        return Err(ApiError::Conflict(
+            "the contest state changed concurrently — reload and retry".to_string(),
+        ));
+    }
 
     let row = load_contest(&state, Some(&caller), &row.slug).await?;
     let problems = load_problems(&state, row.id).await?;
@@ -702,19 +817,42 @@ pub async fn add_contest_problem(
         return Err(ApiError::NotFound("statement not found".to_string()));
     }
 
+    // The F1 race-safe write (Phase 32 carry-over): the INSERT is guarded
+    // on the contest STILL being at the LOADED status (draft — the rule
+    // above) AT WRITE TIME. A concurrent publish/finish/cancel landing
+    // between the load-check and this INSERT is blocked by the guard (the
+    // snapshot reads the committed status; a transition that committed
+    // before the INSERT's snapshot is seen). rows_affected 0 is then
+    // EITHER the guard (state changed concurrently → the transitions' 409)
+    // OR the UNIQUE backstop (a duplicate) — the re-read below tells them
+    // apart so each keeps its honest message.
     let inserted = sqlx::query(
-        "INSERT INTO contest_problems (contest_id, statement_id, position)
-         VALUES ($1, $2, $3)
+        "WITH guard AS (SELECT 1 FROM contests WHERE id = $1 AND status = $4)
+         INSERT INTO contest_problems (contest_id, statement_id, position)
+         SELECT $1, $2, $3 FROM guard
          ON CONFLICT (contest_id, statement_id) DO NOTHING",
     )
     .bind(row.id)
     .bind(payload.statement_id)
     .bind(position)
+    .bind(row.status)
     .execute(&state.pool)
     .await
     .map_err(ApiError::internal)?;
 
     if inserted.rows_affected() == 0 {
+        // Guard vs UNIQUE backstop — the status re-read decides which 409.
+        let current_status =
+            sqlx::query_scalar::<_, ContestStatus>("SELECT status FROM contests WHERE id = $1")
+                .bind(row.id)
+                .fetch_one(&state.pool)
+                .await
+                .map_err(ApiError::internal)?;
+        if current_status != row.status {
+            return Err(ApiError::Conflict(
+                "the contest state changed concurrently — reload and retry".to_string(),
+            ));
+        }
         return Err(ApiError::Conflict(
             "statement is already in this contest".to_string(),
         ));
@@ -748,15 +886,39 @@ pub async fn remove_contest_problem(
         )));
     }
 
-    let deleted =
-        sqlx::query("DELETE FROM contest_problems WHERE contest_id = $1 AND statement_id = $2")
-            .bind(row.id)
-            .bind(statement_id)
-            .execute(&state.pool)
-            .await
-            .map_err(ApiError::internal)?;
+    // The F1 race-safe write (Phase 32 carry-over): the DELETE is guarded
+    // on the contest STILL being at the LOADED status (draft) AT WRITE
+    // TIME — a concurrent publish/finish/cancel landing between the
+    // load-check and this DELETE is blocked (the same narrowed race window
+    // as the add guard; documented in the module docs). rows_affected 0 is
+    // EITHER the guard (state changed concurrently → the transitions' 409)
+    // OR the item is simply missing (the existing 404) — the re-read below
+    // tells them apart.
+    let deleted = sqlx::query(
+        "DELETE FROM contest_problems
+          WHERE contest_id = $1 AND statement_id = $2
+            AND EXISTS (SELECT 1 FROM contests WHERE id = $1 AND status = $3)",
+    )
+    .bind(row.id)
+    .bind(statement_id)
+    .bind(row.status)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
 
     if deleted.rows_affected() == 0 {
+        // Guard vs missing item — the status re-read decides which error.
+        let current_status =
+            sqlx::query_scalar::<_, ContestStatus>("SELECT status FROM contests WHERE id = $1")
+                .bind(row.id)
+                .fetch_one(&state.pool)
+                .await
+                .map_err(ApiError::internal)?;
+        if current_status != row.status {
+            return Err(ApiError::Conflict(
+                "the contest state changed concurrently — reload and retry".to_string(),
+            ));
+        }
         return Err(ApiError::NotFound("problem not found".to_string()));
     }
 
@@ -956,4 +1118,284 @@ pub async fn list_statement_contests(
             })
             .collect(),
     ))
+}
+
+// ---------------------------------------------------------------- standings
+// (Phase 32 — the module docs' STANDINGS section documents the
+// aggregation, the tie-breaks, the opt-out rule and the auto-finish
+// decision; the SQL below is that contract.)
+
+/// The standings aggregation (the Phase 30 `SUMMARY_PROBLEMS_SELECT`
+/// template, adapted to the contest window — see the module docs):
+///
+///   * `contest_submissions` — the contest-tagged submissions INSIDE the
+///     CLOSED window (`starts_at <= submitted_at <= ends_at` — the tagging
+///     validation's interval; the tagging-race out-of-window tags are
+///     excluded HERE, at compute time), restricted to the contest's
+///     VISIBLE problems (published + open — the takedown rule), each
+///     scored by its LATEST judge run's aggregate (the results page's
+///     rule; `jr.id DESC` breaks a created_at tie — the higher id is the
+///     later insert).
+///   * `problem_bests` — per (user, problem): the highest aggregate, ties
+///     keeping the EARLIEST submission (`submitted_at ASC`, then
+///     `submission_id ASC` — fully deterministic); submissions whose
+///     latest run never scored (NULL aggregate) never raise a best.
+///   * `user_totals` — `total` = the SUM of the per-problem bests;
+///     `first_best` = the EARLIEST best time (the tie-break key);
+///     `problems_scored` counts the bests.
+///   * `ranked_users` — the board order: total DESC → first_best ASC →
+///     handle ASC (the Phase 29 global-board semantics), 1-based ranks
+///     over the FULL scored population (opt-out never moves ranks).
+///
+/// Binds: `$1` contest_id, `$2` starts_at, `$3` ends_at (the window).
+const STANDINGS_AGG: &str = "
+    WITH contest_submissions AS (
+        SELECT sub.id AS submission_id,
+               sub.user_id,
+               sub.statement_id,
+               sub.created_at AS submitted_at,
+               (SELECT jr.aggregate_score FROM judge_runs jr
+                 WHERE jr.submission_id = sub.id
+                 ORDER BY jr.created_at DESC, jr.id DESC LIMIT 1) AS score
+        FROM submissions sub
+        JOIN contest_problems cp
+          ON cp.contest_id = sub.contest_id AND cp.statement_id = sub.statement_id
+        JOIN statements s
+          ON s.id = sub.statement_id
+         AND s.status = 'published' AND s.closed_at IS NULL
+        WHERE sub.contest_id = $1
+          AND sub.created_at >= $2
+          AND sub.created_at <= $3
+    ),
+    problem_bests AS (
+        SELECT ranked.user_id, ranked.statement_id, ranked.score, ranked.submitted_at
+        FROM (
+            SELECT cs.user_id, cs.statement_id, cs.submission_id,
+                   cs.score, cs.submitted_at,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY cs.user_id, cs.statement_id
+                       ORDER BY cs.score DESC NULLS LAST,
+                                cs.submitted_at ASC,
+                                cs.submission_id ASC
+                   ) AS rn
+            FROM contest_submissions cs
+        ) ranked
+        WHERE ranked.rn = 1 AND ranked.score IS NOT NULL
+    ),
+    user_totals AS (
+        SELECT pb.user_id,
+               SUM(pb.score) AS total,
+               MIN(pb.submitted_at) AS first_best,
+               COUNT(*)::bigint AS problems_scored
+        FROM problem_bests pb
+        GROUP BY pb.user_id
+    ),
+    ranked_users AS (
+        SELECT ut.user_id, u.handle, u.role, u.leaderboard_opt_out,
+               ut.total, ut.first_best, ut.problems_scored,
+               ROW_NUMBER() OVER (
+                   ORDER BY ut.total DESC, ut.first_best ASC, u.handle ASC
+               ) AS rank
+        FROM user_totals ut
+        JOIN users u ON u.id = ut.user_id
+    )
+";
+
+/// The board row — one row per (user, problem-best) pair (the user data
+/// repeats per best row; [`assemble_entries`] groups it). `user_id` rides
+/// the row for the `is_you` comparison ONLY — it never reaches the
+/// response (the DTOs are built explicitly — the Phase 29 leak rule).
+#[derive(sqlx::FromRow)]
+struct StandingsBoardRow {
+    rank: i64,
+    user_id: Uuid,
+    handle: String,
+    role: Role,
+    total: f64,
+    first_best: DateTime<Utc>,
+    best_statement_id: Option<Uuid>,
+    best_score: Option<f64>,
+    best_achieved_at: Option<DateTime<Utc>>,
+}
+
+/// Group the board rows (ordered by rank, then statement_id — every user's
+/// bests are contiguous) into the entry DTOs.
+fn assemble_entries(
+    rows: Vec<StandingsBoardRow>,
+    caller: Option<&AuthUser>,
+) -> Vec<ContestStandingsEntry> {
+    use std::collections::HashMap;
+    let mut entries: Vec<ContestStandingsEntry> = Vec::new();
+    let mut index_by_user: HashMap<Uuid, usize> = HashMap::new();
+    for row in rows {
+        let idx = match index_by_user.get(&row.user_id) {
+            Some(i) => *i,
+            None => {
+                entries.push(ContestStandingsEntry {
+                    rank: row.rank,
+                    handle: row.handle.clone(),
+                    role: row.role,
+                    total: row.total,
+                    first_best: row.first_best,
+                    problems: Vec::new(),
+                    is_you: caller.is_some_and(|c| c.id() == row.user_id),
+                });
+                let idx = entries.len() - 1;
+                index_by_user.insert(row.user_id, idx);
+                idx
+            }
+        };
+        if let (Some(statement_id), Some(score), Some(achieved_at)) =
+            (row.best_statement_id, row.best_score, row.best_achieved_at)
+        {
+            entries[idx].problems.push(ContestStandingsBest {
+                statement_id,
+                best_score: score,
+                achieved_at,
+            });
+        }
+    }
+    entries
+}
+
+/// The standings' lifecycle state — computed LAZILY at read time (the
+/// auto-finish decision — the module docs): `final` when the window has
+/// ended or the contest is terminal (finished/cancelled — no new tags can
+/// arrive); `live` otherwise (a published contest whose window has not
+/// opened yet is `live` too — the board is simply empty until it opens).
+fn standings_state(status: ContestStatus, ends_at: DateTime<Utc>) -> ContestStandingsState {
+    match status {
+        ContestStatus::Finished | ContestStatus::Cancelled => ContestStandingsState::Final,
+        _ if Utc::now() > ends_at => ContestStandingsState::Final,
+        _ => ContestStandingsState::Live,
+    }
+}
+
+/// GET /api/contests/{slug}/standings — the contest standings (Phase 32 —
+/// computed LIVE over the window; see the module docs' STANDINGS section
+/// for the aggregation, the tie-breaks, the opt-out rule and the
+/// auto-finish decision). Best-effort auth (the board is public per the
+/// contest's visibility); private contests 404 for non-managers (the
+/// Phase 31 rule — existence hidden).
+pub async fn get_contest_standings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+) -> Result<Json<ContestStandingsResponse>, ApiError> {
+    let caller = AuthUser::optional_from_headers(&state, &headers).await;
+    let row = load_contest(&state, caller.as_ref(), &slug).await?;
+    ensure_visible(&row)?;
+
+    let standings_state = standings_state(row.status, row.ends_at);
+
+    // A draft has no board: no submission can be tagged before publication
+    // (the tagging validation requires published + inside the window) —
+    // the board arrives with the publish (documented in the module docs).
+    if row.status == ContestStatus::Draft {
+        return Ok(Json(ContestStandingsResponse {
+            state: standings_state,
+            problems: Vec::new(),
+            entries: Vec::new(),
+            you: None,
+            participants: 0,
+        }));
+    }
+
+    // The problem COLUMNS — the contest's VISIBLE problems (the same
+    // item-visibility rule + order as the detail's problem list).
+    let problem_rows = sqlx::query_as::<_, (Uuid, String, String, i32)>(
+        "SELECT cp.statement_id, s.slug, s.title, cp.position
+         FROM contest_problems cp
+         JOIN statements s ON s.id = cp.statement_id
+         WHERE cp.contest_id = $1 AND s.status = 'published' AND s.closed_at IS NULL
+         ORDER BY cp.position ASC, cp.id ASC",
+    )
+    .bind(row.id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let problems: Vec<ContestStandingsProblem> = problem_rows
+        .into_iter()
+        .map(
+            |(statement_id, statement_slug, statement_title, position)| ContestStandingsProblem {
+                statement_id,
+                statement_slug,
+                statement_title,
+                position,
+            },
+        )
+        .collect();
+
+    // The board rows — $4 (nullable) the caller's id + $5 the admin flag
+    // drive the opt-out display predicate (the Phase 29 visibility rule:
+    // opted-out rows render ONLY to the caller themselves or admins).
+    let (caller_id, is_admin) = match &caller {
+        Some(c) => (Some(c.id()), is_admin(c)),
+        None => (None, false),
+    };
+    let board_rows = sqlx::query_as::<_, StandingsBoardRow>(&format!(
+        "{STANDINGS_AGG}
+         SELECT ru.rank, ru.user_id, ru.handle, ru.role, ru.total, ru.first_best,
+                pb.statement_id AS best_statement_id, pb.score AS best_score,
+                pb.submitted_at AS best_achieved_at
+         FROM ranked_users ru
+         LEFT JOIN problem_bests pb ON pb.user_id = ru.user_id
+         WHERE NOT ru.leaderboard_opt_out OR ru.user_id = $4 OR $5
+         ORDER BY ru.rank ASC, pb.statement_id ASC"
+    ))
+    .bind(row.id)
+    .bind(row.starts_at)
+    .bind(row.ends_at)
+    .bind(caller_id)
+    .bind(is_admin)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let entries = assemble_entries(board_rows, caller.as_ref());
+
+    // The caller's standing (the Phase 29 pattern — same population, same
+    // order; skipped for anonymous callers). NO visibility filter: the
+    // SELF view always shows the caller's own row (even when opted out).
+    let you = match &caller {
+        Some(caller) => sqlx::query_as::<_, (i64, f64, i64)>(&format!(
+            "{STANDINGS_AGG}
+                 SELECT ru.rank, ru.total, ru.problems_scored
+                 FROM ranked_users ru
+                 WHERE ru.user_id = $4"
+        ))
+        .bind(row.id)
+        .bind(row.starts_at)
+        .bind(row.ends_at)
+        .bind(caller.id())
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?
+        .map(|(rank, total, problems_scored)| ContestStandingsYou {
+            rank,
+            total,
+            problems_scored,
+            opted_out: caller.0.leaderboard_opt_out,
+        }),
+        None => None,
+    };
+
+    // The rank population — every user with at least one in-window scored
+    // best (opt-out does NOT change it — the Phase 29 rule).
+    let participants: i64 = sqlx::query_scalar(&format!(
+        "{STANDINGS_AGG} SELECT COUNT(*)::bigint FROM user_totals"
+    ))
+    .bind(row.id)
+    .bind(row.starts_at)
+    .bind(row.ends_at)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(ContestStandingsResponse {
+        state: standings_state,
+        problems,
+        entries,
+        you,
+        participants,
+    }))
 }

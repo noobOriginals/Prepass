@@ -64,8 +64,9 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 29 — Leaderboards | ✅ Done | `431ba2a` |
 | 30 — Timed practice sessions | ✅ Done | `8a88ca5` |
 | 31 — Contests: model, management & participation | ✅ Done | `30a441a` |
+| 32 — Contests: standings & rules | ✅ Done | _(this commit)_ |
 
-**Next up: Phase 32 — Contests: standings & rules**
+**Next up: Phase 33 — First-run & release hygiene**
 
 > **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
@@ -3906,3 +3907,197 @@ cargo test -p prepass-api --test schema migration_0018   # migration contract
 - **`make audit` not run** — no dependency changes (the chrono advisory
   stays tracked). `make smoke` WAS run (green) since the e2e stack left
   the sandbox images warm.
+
+### Phase 32 — Contests: standings & rules — ✅ Done
+
+**Scope**: contest rankings (roadmap 5, final category) — the standings
+engine (per-problem best submission inside the window, aggregate pct; user
+total = the sum of the per-problem bests; tie-break earliest-achieved; live
+standings until `ends_at`, final after; the auto-finish transition at
+`ends_at` — decided at implementation, documented); the F1 carry-over (the
+contest-mutation status guards — the Phase 31 review finding); the standings
+UI on the contest page.
+
+**Done**
+- **Standings engine** — `GET /api/contests/{slug}/standings`, computed
+  LIVE over the window (NOT a stored snapshot — the Phase 31 handoff),
+  reusing the Phase 30 `SUMMARY_PROBLEMS_SELECT` aggregation shape: per
+  submission = its LATEST judge run's aggregate (`ORDER BY created_at DESC,
+  id DESC LIMIT 1`); per (user, problem) = the highest aggregate, ties
+  keeping the EARLIEST submission (`submitted_at ASC, submission_id ASC` —
+  fully deterministic); user total = the SUM of the per-problem bests;
+  rank = total DESC → `first_best` ASC (the EARLIEST per-problem best time
+  across the user's bests — the Phase 29 global-board tie-break semantics,
+  "earliest achievement wins") → handle ASC. The CLOSED window
+  (`starts_at <= submitted_at <= ends_at`, bound from the stored window) —
+  the tagging race's out-of-window tags are EXCLUDED at compute time (the
+  Phase 31 handoff: "aggregate filters window + status at compute time");
+  scored only (the latest run's aggregate NULL never raises a best); only
+  the contest's VISIBLE problems aggregate (published + open — the
+  item-visibility rule + the Phase 29 counted-statement rule: a taken-down
+  statement's bests stop counting + its column disappears). No zero rows
+  (users without an in-window scored best don't appear); the FULL board
+  (no cap — documented: the pool is bounded by visibility + window; the
+  leaderboard's top N exists for the global board's scale). The caller's
+  rank (`you` — null for anonymous + callers without an in-window best);
+  `participants` = the full population. VISIBILITY per the contest's
+  (public → everyone, best-effort auth; private → creator/admin — 404 for
+  others, existence hidden — the Phase 31 rule). OPT-OUT honored (the
+  Phase 29 pattern — opted-out rows excluded from other callers' entries;
+  the self/admin views; ranks never move; `participants` counts the full
+  population; the rule extends to PRIVATE boards too — the conservative
+  reading, documented + endorsed + pinned by the review's test). STATE:
+  `live` until `ends_at`, `final` after — the AUTO-FINISH is LAZY COMPUTE
+  (the decision, documented in handlers/contests.rs): NO worker job, NO
+  status flip — a published contest past its window stays `published`
+  (the manual finish remains available; the Phase 31 semantics carry over)
+  while the board reports FINAL. Rationale: the worker is a pure queue
+  consumer (no scheduler to hang a sweep on); the standings compute live
+  anyway, so finality is a read-time function of (status, now, ends_at) —
+  flipping a column adds no information and a read-side write would be
+  surprising + race-prone; and a manager's cancel-after-window-end stays
+  possible (an auto-flip to `finished` would make it terminal). Draft →
+  the empty board (nothing can be tagged before publication);
+  finished/cancelled → `final` (terminal — the board is the frozen record).
+- **F1 carry-over** (the Phase 31 review finding — the unguarded
+  contest-mutation writes) — all three writes are now STATUS-GUARDED (the
+  reviewer's fix shape): `update_contest` / `add_contest_problem` /
+  `remove_contest_problem` each carry `AND status = <the loaded status>`
+  (the transitions' race-safe shape) + map `rows_affected() == 0` to the
+  existing "the contest state changed concurrently — reload and retry"
+  409. The contest_problems writes (INSERT/DELETE) re-check the CONTEST's
+  status at write time (the problem row carries no status) and resolve the
+  guard-vs-duplicate/missing split with a status re-read (each case keeps
+  its honest message: 409 "state changed concurrently" vs 409 "already in
+  this contest" / 404 "problem not found"). A window edit can no longer
+  touch a now-published contest; an edit can no longer touch a terminal
+  one. The `update_contest` guard is airtight (READ COMMITTED
+  re-evaluation on the same row); the problem-set writes' residual race is
+  narrowed to the load→snapshot window — the tagging's point-in-time class
+  (documented; harmless for the standings — the aggregate filters at
+  compute time regardless).
+- **UI** — the contest page (`/contests/{slug}`) gains the STANDINGS card
+  (the window-status card's complement): the LIVE/FINAL badge (the
+  server-computed state), the rank TABLE (the Phase 29 leaderboard pattern
+  — `#`, user + role badge, one column per problem, Total; the caller's row
+  highlighted via `row-you`; per-problem bests aligned to the columns by
+  statement_id; "–" for no best), the "Your rank: #N — total X%" strip +
+  the opt-out note, the participants note, and the empty state. Shown for
+  PUBLISHED + FINISHED contests (draft: no board — nothing tags before
+  publication; cancelled: never ran). Kit + tokens, both themes, 375px-safe
+  (the table scroll wrapper — the leaderboard pattern). The window card's
+  "standings arrive with the next phase" copy retired. `types.ts` in sync
+  (6 new interfaces).
+- **Tests** — `phase32.rs` (**7**): the aggregation ACCURACY over a seeded
+  scenario — one pin per rule (latest-run-per-submission + superseded runs,
+  latest-run-wins stark, the per-problem TIE → earliest (pinned via
+  achieved_at), unscored attempts, the OUT-OF-WINDOW exclusions both sides
+  (the tagging race), untagged + other-contest decoys at 100 that never
+  count, the TAKEDOWN exclusion (a closed statement's best drops at compute
+  time + its column disappears), totals = the sum of bests, the cross-user
+  tie-break (equal totals → the earlier first_best first), the caller's
+  rank + `you`, participants, no zero rows, the key-set leak pins + the
+  recursive hidden-data scan); the CLOSED-INTERVAL window (the boundary
+  timestamps count; ±1s outside never does); the LIVE/FINAL states (published+open
+  → live; published past the window → final WITH the lazy pin — the status
+  stays `published` + the manual finish still works; finished/cancelled →
+  final; draft → the empty board); VISIBILITY (public → everyone incl.
+  anonymous; private → creator/admin; 404 others); OPT-OUT (excluded from
+  other callers' rows; the self/admin views; ranks never move — the gap;
+  participants full) + the review's
+  `standings_opt_out_applies_to_private_contests_too` (the conservative
+  opt-out reading on a PRIVATE board — an opted-out participant hidden from
+  a non-admin creator's view; the judgment call the module docs document);
+  the F1 GUARD — deterministic via a row-lock interleave (a transaction
+  holds the contest row's lock with an UNCOMMITTED publish; the racing
+  window edit loads the stale committed draft — MVCC ignores the lock — and
+  its guarded UPDATE blocks on the lock; the commit → the UPDATE
+  re-evaluates the status guard → 0 rows → the 409 + the window unchanged;
+  WITHOUT the guard the edit would land — the test fails). Workspace
+  **549**. E2E `contests.spec.ts` extended (the lean standings step: the
+  LIVE card — the Standings heading + the Live badge + the highlighted row
+  + "Your rank: #1 — total 100.0%" — PLUS the API-layer board check
+  (state/entries/you/participants); volume-independent + run-scoped — the
+  F4 lesson applied; suite **23**).
+- **Review** — APPROVED, no blockers. All seven scrutiny points resolved in
+  the implementer's favor; the SQL-injection + privacy audits clean; the
+  standings-correctness + F1-guard audits verified. The reviewer ENDORSED
+  both judgment calls: the LAZY auto-finish (KEEP) and the conservative
+  opt-out reading (KEEP — + the pinning test above). The four optional
+  findings are recorded below as follow-up candidates (none needing a fix).
+
+**Follow-up candidates (review findings — optional/observational, NOT fixed here)**
+- **The derive inconsistency nit** — `ContestStandingsBest` /
+  `ContestStandingsState` derive `Deserialize` while the other response DTOs
+  derive `Serialize` only (the standings response is never deserialized —
+  the extra derives are harmless; a consistency cleanup is a product call).
+- **The cancelled-contest board stance** — the API is permissive (a
+  cancelled contest's board computes as a `final` "frozen record") while the
+  UI is conservative (the card hides for cancelled — "never ran"); a product
+  call (align one way or the other), not a bug.
+- **The triple-aggregation observation** — the standings handler runs the
+  aggregation CTE three times (entries / you / participants — the
+  leaderboard's duplicated-CTE convention); at contest scale it is fine, a
+  single-query fold is a possible optimization.
+- **The F1 test's 750ms timing** — the lock-trick test's generous sleep
+  before committing the held transition (stable across repeated runs; a
+  lock-wait signal would remove the timing assumption entirely).
+
+**Residual notes**
+- **The add/remove F1 guards narrow but don't fully close the race** — the
+  load→snapshot window remains (the optimistic guard on a different row);
+  it is the tagging's point-in-time class (documented + accepted) and
+  harmless for the standings (the aggregate filters window + status +
+  visibility at compute time regardless). The `update_contest` guard is
+  airtight + deterministically tested.
+- **The lazy auto-finish means a published contest past its window stays
+  `published`** until a manager finishes it manually (the board reports
+  FINAL regardless). Phase 33's seed content should NOT assume contests
+  auto-transition at `ends_at` (the lifecycle record is manager-driven; the
+  standings/detail report the window state on read).
+- **No migration** — the standings compute over the existing
+  `submissions.contest_id` + `judge_runs` (`submissions_contest_id_idx`
+  serves the aggregation; the `finished` status already exists in the
+  `contest_status` enum — the auto-finish is lazy, no column change).
+
+**Key files**: `apps/api/src/handlers/contests.rs`,
+`apps/api/src/models.rs`, `apps/api/src/lib.rs`,
+`apps/api/tests/phase32.rs`,
+`apps/web/src/routes/contests/[slug]/+page.svelte`,
+`apps/web/src/lib/types.ts`, `apps/e2e/tests/contests.spec.ts`
+
+**Verify by**:
+```sh
+make lint && make test && make web-check && make web-test
+make e2e    # contests.spec.ts incl. the standings step (production stack)
+cargo test -p prepass-api --test phase32               # standings + F1 guard
+```
+
+**Notes / gotchas**
+- **The auto-finish decision (LAZY COMPUTE)** — documented in
+  handlers/contests.rs (the STANDINGS section) + endorsed by the review: the
+  standings report live/final on read (now vs `ends_at` + the status); NO
+  worker job, NO status flip; the manual finish remains available; a
+  published contest past its window stays `published`. Pinned by a test
+  (the status stays `published` past the window + the finish still works).
+- **The opt-out extends to the contest board** — the conservative reading
+  (the promise covers every board the app renders; self/admin exceptions;
+  ranks never move); private-contest boards honor it too (the review's pin).
+  The task spec did not explicitly require opt-out for standings — the
+  reviewer endorsed the conservative extension.
+- **The standings aggregation filters at COMPUTE time** — window (closed
+  interval) + scored (latest-run aggregate non-NULL) + visible problems
+  (published + open — the takedown rule). The tagging race (out-of-window
+  late tags) is excluded here — the Phase 31 handoff's stance.
+- **The tie-break is `first_best` = MIN** (the earliest per-problem best —
+  the Phase 29 global-board semantics) — the MAX-based "total-completed"
+  alternative was considered and rejected for repo consistency (documented).
+- **The 600 gotcha struck again** (the write tool's umask — phase32.rs
+  landed 600; caught + fixed; every file verified 644 before the gates —
+  the Phase 17/20/29/30/31 notes stand).
+- **`make audit` not run** — no dependency changes (the chrono advisory
+  stays tracked). `make smoke` WAS run (green) on the e2e stack (kept up
+  via E2E_KEEP_STACK=1, then torn down). The e2e's first run failed on an
+  e2e-fixture typo (`request.newContext` isn't on the Playwright `request`
+  fixture — fixed to the fixture's direct pattern, matching the 375px
+  test); the final run was 23/23.
