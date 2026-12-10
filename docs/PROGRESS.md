@@ -65,7 +65,7 @@ The 30-second answer to "what's done, what's next?" for a new session.
 | 30 — Timed practice sessions | ✅ Done | `8a88ca5` |
 | 31 — Contests: model, management & participation | ✅ Done | `30a441a` |
 | 32 — Contests: standings & rules | ✅ Done | `f908811` |
-| 33 — First-run & release hygiene | ✅ Done | _(this commit)_ |
+| 33 — First-run & release hygiene | ✅ Done | `de8568c` |
 
 **Next up: Phase 34 — Security review & final verification**
 
