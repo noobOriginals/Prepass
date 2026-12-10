@@ -28,7 +28,7 @@ sqlx = { version = "0.8", default-features = false, features = [
   "macros",
 ] }
 argon2 = "0.5"
-base64 = "0.22"
+base64 = "0.23"
 # CSP boot-script hashing (Phase 10) + server-generated temp passwords.
 # Both are already in the dependency graph via sqlx — pinned here as direct
 # deps so the lockfile does not drift.
