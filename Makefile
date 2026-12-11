@@ -217,7 +217,7 @@ audit: ## Security audit: cargo audit (RustSec advisories) + pnpm audit — fail
 	fi
 	pnpm audit
 
-progress: ## Print current phase status (docs/PROGRESS.md)
+progress: ## Print current status (docs/PROGRESS.md — state, capture, queue, blockers)
 	cat docs/PROGRESS.md
 
 clean: ## Remove build artifacts

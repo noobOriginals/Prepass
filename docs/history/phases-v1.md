@@ -1,0 +1,535 @@
+# Phase history — v1 (phases 0–8)
+
+> Archived 2026-12-11 from `docs/PROGRESS.md` during the docs restructure.
+> Append-only history: what each phase delivered, how it was verified, and
+> its gotchas. The verify commands inside are historical — the current entry
+> point is always `make` (AGENTS.md §5). Grep for the phase you need; do not
+> read this file whole.
+
+## Phase completion record (v1)
+
+| Phase | Status | Commit |
+|---|---|---|
+| 0 — Repository bootstrap & tooling | ✅ Done | `3fc82da` (+ CI fix `37fecfc`) |
+| 1 — Database schema & migrations | ✅ Done | `69919ec` |
+| 2 — Auth & API foundation | ✅ Done | `2d9486c` |
+| 3 — Statements & subtasks (authoring & browse) | ✅ Done | `29dd3a6` |
+| 4 — Judging engine | ✅ Done | `65d359d` |
+| 5 — Submissions & results | ✅ Done | `053c282` |
+| 6 — Curation workflow | ✅ Done | `5efe20f` |
+| 7 — Admin & rate limits | ✅ Done | `aeffb04` |
+| 8 — Hardening & deploy | ✅ Done | `0ff2576` |
+
+## Phase details
+
+### Phase 0 — Repository bootstrap & tooling — ✅ Done
+
+**Commit(s)**: `3fc82da` (phase 0), `37fecfc` (CI: pin pnpm version in web job)
+**Scope**: working monorepo skeleton, git initialized, CI-ready
+
+**Done**
+- Cargo workspace: `apps/api` (`prepass-api`, axum) + `apps/worker` (`prepass-worker`, tokio skeleton); pnpm workspace (`apps/web`, SvelteKit)
+- API: `GET /health` → `ok` (config via env, default `127.0.0.1:8080`); worker: startup log + idle heartbeat
+- Frontend: SvelteKit 3 + adapter-node, `/` and `/about` pages, `svelte-check` clean, `vite build` passes
+- Dev services: `docker-compose.yml` — Postgres 16 + Redis 7 (healthchecks, bound to 127.0.0.1)
+- `.env.example` (no secrets; `.env` gitignored), README skeleton, Makefile, `.github/workflows/ci.yml` (rust + web + compose jobs), `.githooks` pre-commit/pre-push (`make hooks` installs them; per-clone)
+- Quality gates green: `cargo fmt --check` / `clippy -D warnings` / `check` / `test` (0 tests), `pnpm check`, `pnpm build`
+- Verified by hand: compose health checks green; `make dev` → API `/health` = `ok`; hooks run
+
+**Key files**: `Cargo.toml`, `apps/api/src/main.rs`, `apps/worker/src/main.rs`, `apps/web/vite.config.ts`, `docker-compose.yml`, `Makefile`, `.github/workflows/ci.yml`
+
+**Verify by**:
+```sh
+make check                          # cargo check/test + frontend check
+docker compose up -d postgres redis # then: curl -s 127.0.0.1:8080/health
+make hooks                          # run once per clone
+```
+
+**Notes / gotchas**
+- CI was initially broken (`pnpm/action-setup` had no `version` and no `packageManager` field → action failed); fixed by pinning `version: 12.26.0` in `.github/workflows/ci.yml`. **Pushed, awaiting first green CI run.** If CI fails, read the log — do not dismiss.
+- A root `package.json` with `packageManager: pnpm@x` was deliberately **not** added: pnpm 12 locks the whole `@pnpm/exe` distribution (~180 lockfile lines) as a `packageManagerDependency`. Version is pinned in CI only.
+- SvelteKit 3: no `svelte.config.js` — config lives in `apps/web/vite.config.ts` via the `sveltekit(...)` plugin; TypeScript pinned to `^6` (kit 3 / svelte-check require `<7`).
+- `make dev-web` (vite dev server) was not smoke-tested by hand; `pnpm check` and `pnpm build` were.
+- Git hooks are per-clone — run `make hooks` after every fresh clone before committing.
+
+### Phase 1 — Database schema & migrations — ✅ Done
+
+**Scope**: Postgres schema matching PLAN.md §3 via sqlx migrations.
+**Done**
+- `migrations/0001_init.sql` — enums (user_role, statement_category, curation_status, statement_status,
+  language, io_mode, comparison_type), `set_updated_at()` trigger function, `users`, `statements`,
+  `subtasks`; unique email/handle/slug, `UNIQUE (statement_id, position)`, check constraints
+  (`position >= 0`, `weight > 0`, `time_limit_ms >= time_target_ms`, `memory_limit_mb > 0`,
+  `hidden = NOT is_example`, numeric tolerance requires `tolerance`, input/expected output required)
+- `migrations/0002_judging.sql` — submission_status + subtask_verdict enums; `submissions`
+  (source_file = storage key), `judge_runs`, `subtask_results` (unique per run+subtask),
+  `scores` (cached aggregate per user+statement)
+- `migrations/0003_curation.sql` — curation_decision enum; `curation_requests`; `rate_limit_configs`
+  seeded with `submission_per_user_hour = 15`
+- Tooling: `cargo run -p prepass-api --bin migrate` (applies `migrations/`), `--bin seed`
+  (upserts admin user, argon2id hash; `SEED_ADMIN_EMAIL`/`SEED_ADMIN_PASSWORD` env, insecure
+  defaults + warning); Makefile targets `db-migrate`, `db-seed`, `test-schema`
+- Schema integration tests (`apps/api/tests/schema.rs`, 7 tests): migrations apply cleanly and
+  are idempotent on a throwaway DB; all 9 tables + enum labels exist; updated_at triggers on
+  every mutable table; unique/check constraints reject bad rows; rate limit default = 15 and
+  admin-editable; seed bin creates an argon2id admin. Tests skip (with a warning) when
+  `DATABASE_URL` is unset; CI `schema` job runs them against a postgres:16-alpine service
+- README quickstart updated (db-migrate/db-seed/test-schema)
+
+**Key files**: `migrations/*.sql`, `apps/api/src/bin/migrate.rs`, `apps/api/src/bin/seed.rs`,
+`apps/api/tests/schema.rs`, `.github/workflows/ci.yml` (schema job)
+
+**Verify by**:
+```sh
+make up && make db-migrate && make db-seed   # fresh empty DB
+cargo test -p prepass-api                  # schema tests (needs running Postgres)
+```
+
+**Notes / gotchas**
+- "Exactly one example subtask per statement" and "memory_limit_mb ≤ harness max
+  (`HARNESS_MEMORY_MAX_MB`)" are app-code concerns (Phase 3/4); the DB only enforces the
+  structural constraints above.
+- `hidden` has no default: example subtasks must explicitly pass `hidden = false` (the
+  `hidden = NOT is_example` check makes the invariant explicit at insert time).
+- The seed bin's default handle is `admin`; if another user already owns that handle the
+  seed now picks the next free handle (`admin2`, `admin3`, ...) instead of crashing.
+  Production (`ENVIRONMENT=production`) refuses to seed without `SEED_ADMIN_PASSWORD`
+  (and refuses known dev defaults); dev keeps the insecure-default + warning behavior.
+- Local `.env` was created from `.env.example` during verification (gitignored, not committed).
+
+### Phase 2 — Auth & API foundation — ✅ Done
+
+**Scope**: working email/password auth, roles, API skeleton.
+**Done**
+- `prepass-api` restructured into a lib (`src/lib.rs` + modules) + thin binary;
+  `router()` is shared between the binary and integration tests.
+- `config.rs` — env-based config (`DATABASE_URL` required, `API_HOST/PORT`,
+  `JWT_SECRET` required, `JWT_ACCESS_TTL_SECS` default 900); no secrets in code.
+- `error.rs` — `ApiError` → `{"error": {"code", "message"}}`; 400/401/403/409/404/500;
+  internal details logged, never sent to the client.
+- `auth/` — Argon2id (OWASP params, PHC format, verify without leaking
+  which inputs are well-formed); HS256 JWT issuance + validation (`sub` = user id,
+  roles re-read from the DB on every request, so role changes take effect next request).
+- `handlers/auth.rs` — `POST /api/auth/register` (201, 409 on duplicate, password ≥ 8),
+  `POST /api/auth/login` (constant-ish, no email existence oracle), `GET /api/me`,
+  `PATCH /api/me` (handle change; password change requires current password).
+- `handlers/users.rs` — `GET /api/users` (admin-only, paginated + role filter, never
+  leaks `password_hash`).
+- `pagination.rs` — `?page` / `?per_page` (default 20, max 100, 400 on violation),
+  `Page<T>` envelope `{items, page, per_page, total}`.
+- `state.rs` (AppState: pool + config) and `/health` retained.
+- Integration tests (`tests/auth.rs`, 17 tests): register/login/me flows,
+  duplicate-conflict, invalid input rejection, 401 without/with bad token,
+  role-gated 403/200, handle/password update rules, pagination validation,
+  public `/health`. `tests/common/mod.rs` — isolated throwaway DB per test
+  (retries + fresh names under parallel load). 17/17 green, plus 7 schema tests.
+- `seed` bin now reuses the lib's `hash_password` (single Argon2id implementation).
+
+**Key files**: `apps/api/src/lib.rs`, `auth/mod.rs`, `auth/jwt.rs`,
+`auth/password.rs`, `handlers/auth.rs`, `handlers/users.rs`, `models.rs`,
+`error.rs`, `config.rs`, `pagination.rs`, `state.rs`, `tests/auth.rs`,
+`tests/common/mod.rs`
+
+**Verify by**:
+```sh
+cargo test --workspace            # unit + auth + schema tests (needs Postgres)
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+**Notes / gotchas**
+- Bug found & fixed during development: `decode_token` was called with
+  swapped `(secret, token)` arguments — every authenticated request 401'd.
+  Caught by the integration tests; the unit round-trip test alone did not catch it.
+- `ListUsersQuery`/`Pagination` validate page/per_page strictly (400) rather than clamping.
+- `/api/me` `PATCH` requires `current_password` + `new_password` to change the password;
+  changing the handle needs nothing.
+- The Phase 0 CI `schema` job runs `cargo test -p prepass-api` against postgres, so the
+  17 auth tests now run in CI too (they spin up their own DBs).
+
+### Phase 3 — Statements & subtasks (authoring & browse) — ✅ Done
+
+**Scope**: full statement/subtask CRUD with validation; browse UI.
+
+**Done**
+- **API (`apps/api/src/handlers/statements.rs`)** —
+  `GET /api/statements` (public, published only, `?category=`, paginated),
+  `GET /api/statements/{slug}` (public, example-only), `POST /api/statements`
+  (any authenticated user → draft; category/status force-set server-side),
+  `GET /api/author/statements`, `GET /api/author/statements/{slug}` (owner-only
+  full view: hidden subtasks + evaluator sources + reference solutions),
+  `PUT` (owner-only full update; slug immutable), `DELETE` (draft-only),
+  `POST .../{slug}/publish` (draft → published).
+- **Validation (`apps/api/src/validation.rs`)** — pure functions, unit-tested
+  via integration tests: exactly one example subtask + ≥1 hidden; ≥1..100
+  subtasks; `time_limit_ms >= time_target_ms`; `memory_limit_mb` ≤
+  `HARNESS_MEMORY_MAX_MB` (default 2048, env-configurable); weights > 0;
+  comparison-specific rules (numeric_tolerance requires tolerance > 0;
+  custom_evaluator requires evaluator_source; no stray evaluator fields for
+  built-in comparisons); stdin mode → text I/O only, files mode → files only
+  (`file_diff`/`custom_evaluator`), `both` mode → mixed; file paths are
+  relative, no `..`/abs/backslash, ≤16 files, ≤64 KiB/file, ≤256 KiB total;
+  base64 content must decode; title/MD/slug bounds.
+- **Slug** auto-generated from title (lowercase-digits-hyphens, deduped with
+  `-2`, `-3`…); explicit slug must be unique (409 otherwise) and is immutable
+  after creation.
+- **Public DTOs are built explicitly** — `StatementDetail` carries only the
+  example subtask (input + expected output + requirements); hidden subtasks,
+  evaluator sources, reference solutions never reach the public API (asserted
+  by tests, including response-body scans for hidden content).
+- **`config.rs`** — `HARNESS_MEMORY_MAX_MB` (default 2048).
+- **Frontend** — `/statements` (Curated / User-created tabs, badges, empty
+  states, pagination), `/statements/[slug]` (statement + example subtask with
+  expected output, requirements, author-only edit link, liability disclaimer
+  for user-uploaded), `/statements/new` (authoring form),
+  `/author/statements` (own list, publish/delete draft),
+  `/author/statements/[slug]/edit` (full editor incl. hidden subtasks,
+  publish/delete), `/login` (sign in/register), auth-aware nav.
+- **SvelteKit 3.5 migration** — `$lib` was removed upstream; the app now uses
+  `#lib` (package.json `imports` + tsconfig `paths`).
+- 28 new integration tests (`tests/statements.rs`): create/validation rules,
+  slug rules, pub/publish flow, browse filtering, owner/404 authz rules,
+  hidden-subtask/reference-solution/evaluator-source leak scans.
+- **Bug found & fixed**: `make dev` was broken since Phase 1 (cargo could not
+  pick a default binary across api+migrate+seed). Added explicit
+  `[[bin]] prepass-api` + `default-run`.
+
+**Key files**: `apps/api/src/validation.rs`, `handlers/statements.rs`,
+`models.rs` (statement/subtask DTOs + enums), `config.rs`,
+`tests/statements.rs`, frontend `src/lib/{types,api,auth}.ts`,
+`src/routes/statements/*`, `src/routes/author/statements/*`,
+`src/routes/login/`, `src/lib/components/StatementForm.svelte`
+
+**Verify by**:
+```sh
+cargo test --workspace            # 17 auth + 7 schema + 28 statements + 1 unit
+source .env && cargo run -q -p prepass-api   # then: pnpm --dir apps/web dev
+make check                        # cargo check/test + pnpm check
+```
+
+**Notes / gotchas**
+- The UI authors **stdin/stdout** statements only; files mode works via the
+  API (validated + stored) but has no form yet — deferred deliberately.
+- `reference_solutions` is stored and returned to the author only; the UI
+  collects at most one (the API accepts up to 5) — enough for the Phase 6
+  auto-check; a multi-solution form can land with curation.
+- The frontend has no markdown renderer yet — statement markdown renders as
+  pre-wrapped text; a renderer can land with Phase 5/8.
+- Category and status are force-set by the server on create (`user_uploaded`,
+  `draft`) and are rejected if sent by the client — `curated` is set by
+  curators in Phase 6.
+- `DELETE` is draft-only; published statements cannot be deleted (close an
+  error instead once Phase 6 exists).
+- Judge wiring landed in Phase 4 (worker + sandbox + scoring); the upload
+  endpoint still lands in Phase 5.
+
+### Phase 4 — Judging engine — ✅ Done
+
+**Scope**: Redis queue + worker, Docker sandbox, Python/C++/Java pipelines,
+stdin/stdout + file-based I/O, per-subtask scoring (output/time/memory),
+aggregate over hidden subtasks.
+
+**Done**
+- **Worker crate (`apps/worker`)** restructured into lib + thin binary:
+  `config.rs` (env-based: DATABASE_URL/REDIS_URL/REDIS_QUEUE/images/
+  compile+evaluator budgets), `queue.rs` (BRPOP loop, `--once <uuid>` mode),
+  `runner.rs` (pipeline), `docker.rs` (sandbox), `compile.rs` (cpp/java),
+  `scoring.rs` (pure), `db.rs`, `models.rs`.
+- **Queue**: Redis list `prepass:judge` (payload `{"submission_id": "<uuid>"}`);
+  `prepass-worker` BRPOPs and processes submissions sequentially. A `--once`
+  mode processes a single submission (ops/testing). Phase 5 will push the
+  enqueue from the API.
+- **Sandbox** (per-run Docker container): `--network none`, `--read-only`
+  rootfs, `--cap-drop ALL`, `--security-opt no-new-privileges`, non-root
+  `1000:1000`, `--cpus 1`, `--pids-limit 256`, `--memory` + `--memory-swap`
+  equal (swap off), pinned images (`python:3.12-alpine`, `gcc:14`,
+  `eclipse-temurin:21-jdk-alpine`). Per-run staging dir host-mounted at
+  `/work` (uid 1000 can write it; nothing outside it is reachable).
+  No explicit seccomp flag (OrbStack rejects `seccomp=default`; the daemon
+  applies the default profile). **Memory** measured from
+  `/sys/fs/cgroup/memory.peak` (docker stats reports 0B on OrbStack);
+  **timeout** enforced via `docker kill` + `docker wait`.
+- **Pipelines**: Python (no compile); C++ (`g++ -O2 -std=c++20`); Java
+  (`javac -d compiled <ClassName>.java` — file name must match the public
+  class, so sources are staged as `<PublicClass>.java`; launch via
+  `java -cp /work/compiled <ClassName>`, class name parsed from the source).
+  Compile happens once per submission (shared across subtasks) and is NOT
+  scored; failure → every hidden subtask result is `compile_error`, run
+  finalizes with aggregate 0.
+- **Scoring** (`scoring.rs`, pure + unit-tested): `exact` (whitespace-
+  normalized), `unordered_lines` (sort lines), `numeric_tolerance`
+  (tokenwise |diff| ≤ tolerance), `file_diff` (path-set + content compare
+  with LF normalization), `custom_evaluator` (Python script run in a fresh
+  sandbox with the same limits, JSON `{score: 0..1, reason}` on stdout;
+  correct iff score ≥ 1.0 else wrong_answer; evaluator failure →
+  runtime_error). Time curve: ≤ target → 1.0; target..limit → linear decay
+  1.0 → 0.25; beyond limit → killed → 0.0. Memory is a hard gate
+  (peak > limit or OOMKilled → `memory_limit_exceeded`, score 0).
+  Aggregate = weighted mean of per-subtask scores (0..100) over **hidden**
+  subtasks only; example excluded; cached in `scores(user_id, statement_id)`.
+- **Staged layout**: `/work/solution.<ext>` (Java: `<Class>.java`),
+  `/work/compiled/`, `/work/sub/<pos>/{input.txt|input/, output/, stdout.txt,
+  stderr.txt, .peakmem}`, `/work/eval/<pos>/` (evaluator staging). Staging
+  dir deleted after the run.
+- **Results persisted**: `judge_runs` (status/aggregate/duration),
+  `subtask_results` (verdict, time_ms, memory_kb, output_score, time_factor,
+  memory_ok, score 0..100, diff_summary), `scores` cache, `submissions.status`.
+- **DB enums** bound as typed values (enum columns). Verdicts stored via a
+  local `SubtaskVerdict` enum.
+- 13 unit tests (scoring/math/compile-arg helpers) + 12 integration tests
+  (real Docker + throwaway Postgres; gated behind
+  `PREPASS_RUN_DOCKER_TESTS=1`): Python trivial program → 100%, wrong answer
+  → 0, time/memory limits → 0, numeric tolerance, unordered lines, file
+  mode, custom evaluator (full + partial), example excluded + weights
+  (75%), C++ trivial → 100%, Java trivial → 100%.
+- CI: new `judging` job (postgres service + docker + `cargo test -p
+  prepass-worker`). `make test-judging` added.
+
+**Key files**: `apps/worker/src/{lib,config,queue,runner,docker,compile,scoring,db,models}.rs`, `apps/worker/tests/{sandbox.rs,common/mod.rs}`
+
+**Verify by**:
+```sh
+make test-judging    # needs Docker + Postgres (images pinned)
+cargo test --workspace
+prepass-worker --once <submission_id>
+```
+
+**Notes / gotchas**
+- **Timing (superseded in Phase 11)**: the original host-side measurement
+  included ~50–300 ms of container boot overhead. Phase 11 measures the
+  in-container PROGRAM time instead — the run wrapper timestamps around the
+  program exec (`.etime`, via `/proc/uptime`) and both the TLE classification
+  and the score curve use it, so container-boot overhead no longer eats the
+  budget. The worker's hard kill deadline is now
+  `time_limit_ms + JUDGE_KILL_GRACE_MS` (default 1000) — a backstop, not the
+  classification basis (a program slightly past its limit can exit on its own
+  and is classified by measurement, with a 500 ms tolerance for runtime
+  startup + jitter). Authors should still set `time_target_ms` with headroom:
+  the measurement includes language-runtime startup, and runs are slightly
+  slower under gVisor/runsc — see docs/DEPLOY.md §6.1.
+- **`io_mode = both` is authoring-accepted but rejected by the judge**
+  (fails that subtask with verdict `runtime_error`, scored 0; other subtasks
+  still judge normally). The semantics (mixed text+file I/O in one run) are
+  undefined — define before accepting in the UI. Phase 5 should surface this
+  loudly.
+- **Compiles** use harness memory (not the tight subtask limit) — the memory
+  gate applies to the submitted program's runtime.
+- **Java** staging treats the public class name as the file name — a
+  non-public-class source falls back to `solution.java` and fails javac /
+  class-name resolution with a readable error.
+- The API now enqueues submission jobs (`POST /api/statements/{slug}/submissions`);
+  the worker consumption loop is unchanged.
+- Docker backend quirks: OrbStack rejects `--security-opt seccomp=default`
+  (dropped, daemon default remains); `docker cp` does not serve tmpfs mounts
+  on macOS (host bind mount used instead); `docker stats` reports 0B (peak
+  memory read from cgroup directly instead).
+- Images are pinned by tag (matches docs/PLAN.md examples), not by digest:
+  tags float across upstream rebuilds. Digest pinning is a Phase 8 hardening
+  item — note that digest pinning must be per-architecture on multi-arch
+  manifests.
+
+### Phase 6 — Curation workflow — ✅ Done
+
+**Scope**: user-uploaded statements → auto-check (reference solution vs ALL subtasks) → curator review (approve/reject) → Curated badge.
+
+**Done**
+- **Worker** — `runner.rs` refactored to share submission judging with the new auto-check: `prepare_and_compile` (stage + compile, no DB), `execute_subtask` (stage + sandbox + classify, no DB), `record_compile_failures` unchanged. New `check.rs`: loads the request + statement + **all** subtasks (example included), runs every reference solution through the same sandbox pipeline, persists the outcome. Pass/fail semantics: a solution passes only when every subtask returns the `correct` verdict (output matched, nothing killed, memory within limit) — time-target overshoot is NOT a failure (it is a score curve, not a statement-fairness check). Failure detail lists per-solution, per-subtask verdicts + diff summaries (capped at 2000 chars).
+- **Queue** — job payload now accepts `{"submission_id": ...}` (existing) or `{"curation_request_id": ...}` (new); worker dispatches on which is set.
+- **API** (`handlers/curation.rs`) — `POST /api/author/statements/{slug}/curation-requests` (owner; requires published + user_uploaded + ≥1 reference solution matching the statement language; rejects a second pending request with 409; rolls back request + statement curation_status with 503 when the queue is unavailable); `GET .../curation-requests` (owner); `GET /api/curation/requests` (curator/admin; `?decision=pending|approved|rejected|all`, default pending, paginated); `GET /api/curation/requests/{id}` (curator/admin/owner; 404 for strangers — existence never leaked); `POST .../approve` and `POST .../reject` (curator/admin; pending-only; approve blocked until `reference_solution_passed == true`; reject requires a non-empty note; both flip statement + request atomically in a transaction).
+- **Statement flip on approve**: `category = 'curated'` + `curation_status = 'approved'` (guarded `WHERE status='published' AND category='user_uploaded' AND curation_status='pending'`); the author stays the original uploader.
+- **Auto-check failure**: `curation_requests` → `decision='rejected'`, `reference_solution_passed=false`, `note=<detail>`, `decided_at=now()`; statement → `curation_status='rejected'` (only while pending). Author can see the detail + fix + resubmit.
+- **Frontend** — `/author/statements/[slug]/edit` gains a Curation panel (status/chip + submit/resubmit button + failure note); author list shows a curation chip per statement; `/curation` review inbox (pending/approved/rejected/all filter, pagination, curator/admin only — nav link only shown to those roles); `/curation/[id]` review page (statement text, auto-check status, example + hidden subtasks incl. scorer, reference solutions behind explicit prompt, approve/reject form with note, decided state read-only).
+- **Badges / disclaimers** — browse cards and statement header already carried "Not curator-verified" + the no-liability notice (pre-existing Phase 3/5 behavior); the results page shows the same badge + notice for user-uploaded statements; a rejected/approved statement updates everywhere it appears once `category` flips.
+- **Tests** — 19 API integration tests (`tests/curation.rs`): auth/owner rules, draft/no-solutions/language-mismatch rejections, one-pending-per-statement, rollback-on-503, happy-path enqueue (dedicated `prepass:judge:test` queue — never the real dev queue), author list visibility, curator list filter/forbidden, approve (flips category + note + author kept), reject (requires note; category stays user_uploaded), pending-only approve/reject. 4 new worker unit tests (`check.rs` formatting/capping).
+
+**Key files**: `apps/worker/src/check.rs`, `apps/worker/src/{runner,queue,db,models}.rs`, `apps/api/src/handlers/curation.rs`, `apps/api/src/handlers/statements.rs` (`author_view_by_id`), `apps/api/src/lib.rs` (routes), `apps/api/src/queue.rs` (`enqueue_curation_check`), `apps/web/src/lib/components/CurationPanel.svelte`, `apps/web/src/routes/curation/{+page,[id]/+page}.svelte`, `apps/api/tests/curation.rs`
+
+**Verify by**:
+```sh
+make test                       # 19 curation + 17 auth + 7 schema + 28 statements + 11 submissions
+make test-judging               # worker refactor verified against real Docker (12/12)
+# end-to-end: register author+curator → create statement → publish → submit →
+# worker auto-check passes → curator approves → statement shows Curated ✓
+# → bad statement (wrong solution) → rejected with per-subtask detail
+```
+
+**Notes / gotchas**
+- `author_view_by_id` in `handlers/statements.rs` is reused by the curator review endpoint so the AuthorStatement DTO shape stays single-sourced.
+- The submit endpoint enqueues a JobPayload `{"curation_request_id": ...}` — an older worker that only understands `submission_id` (pre-Phase-6) would discard it; do not mix worker revisions across a deploy.
+- My curation happy-path test enqueues to a **dedicated** `prepass:judge:test` queue (cleared before/after) — if a test enqueues to the shared `prepass:judge` the dev worker eats it. (The Phase 5 submissions tests still use the shared queue — a pre-existing wart.)
+- The worker log will show `curation request not found` for jobs enqueued by tests against throwaway DBs; production/dev never sees this (workers process only their own enqueued jobs).
+- `author_view_by_id` returns the same AuthorStatement (hidden subtasks + evaluator sources + reference solutions) as the owner — curators need it to review; it is never served to plain users (404).
+- E2E smoke-verified locally (API + worker + Docker + Postgres + Redis): good statement → auto-check pass → approve → curated; broken statement → auto-check fail → rejected with detail; author kept as uploader.
+
+### Phase 5 — Submissions & results — ✅ Done
+
+**Scope**: user upload flow, status tracking, results page, rate limiting
+(15/user/hr default), reference solution behind explicit spoiler prompt.
+
+**Done**
+- **API** (`apps/api/src/handlers/submissions.rs`, `storage.rs`, `queue.rs`):
+  - `POST /api/statements/{slug}/submissions` — multipart upload (field
+    `file`). Validates: published statement (404 otherwise), extension vs
+    statement language (400), size ≤ `MAX_UPLOAD_BYTES` (413, default 256 KiB),
+    non-empty file. Then: rate limit → insert submission → write source file
+    → LPUSH to `prepass:judge` (FIFO against the worker's BRPOP).
+  - **Rate limit** checked before any expensive work — reads the
+    `submission_per_user_hour` row from `rate_limit_configs` (default 15),
+    counts the caller's submissions in the last hour. Exceeded → 429
+    (`code: rate_limited`). Submissions older than the window are ignored.
+  - **Enqueue failure** → submission marked `failed` with
+    `failure_reason` ("judging queue unavailable") and the API returns 503 —
+    never a silently-stuck `queued`.
+  - `GET /api/submissions` — own history, newest first, paginated
+    (`?statement_slug=`, `?page=`, `?per_page=`), aggregate from the latest
+    judge run.
+  - `GET /api/submissions/{id}` — owner-only (404 otherwise): status,
+    failure reason, duration, aggregate %, example preview, per-subtask
+    results (verdict/time/memory/score/diff_summary).
+  - `GET /api/statements/{slug}/reference-solution` — published-only,
+    public, explicit-prompt only (the frontend never renders it by default).
+- **Local storage** (`storage.rs`) — source files written under
+  `STORAGE_DIR` at `submissions/<id>/source.<ext>`; key validated as strictly
+  relative (no traversal, no absolute paths) before any filesystem op;
+  atomic write-then-rename. The worker reads the same `STORAGE_DIR`.
+- **Status tracking** — `queued → compiling → running → scored` (or
+  `failed`). Migration `0004` adds `submissions.failure_reason`.
+- **Error types** — `TooManyRequests` (429), `PayloadTooLarge` (413),
+  `ServiceUnavailable` (503) added to `ApiError`.
+- **Frontend** — `/statements/{slug}/submit` (file picker, language-matched
+  extension check, 256 KiB client-side cap, rate-limit-aware error display),
+  `/submissions/{id}` (results page: aggregate %, per-subtask table with
+  verdict badges, example preview, reference-solution spoiler prompt,
+  auto-refresh every 2s while queued/compiling/running), `/submissions`
+  (history with pagination + per-statement filter link), Submit-code button +
+  reference-solution card + "your submissions" link on the statement page,
+  Submissions nav link, results page auto-stops polling in a terminal state.
+- **CI** — `schema` job now provisions a Redis service and runs the
+  API tests that enqueue real jobs.
+
+**Key files**: `apps/api/src/handlers/submissions.rs`, `storage.rs`,
+`queue.rs`, `migrations/0004_submissions_failure_reason.sql`,
+`tests/submissions.rs` (11 tests), frontend
+`src/routes/submissions/[id]/+page.svelte`, `src/routes/statements/[slug]/submit/+page.svelte`,
+`src/routes/submissions/+page.svelte`, `src/lib/api.ts` (`apiForm`)
+
+**Verify by**:
+```sh
+cargo test -p prepass-api     # 64 tests incl. 11 submission tests
+pnpm --dir apps/web check     # svelte-check clean
+pnpm --dir apps/web build
+# end-to-end: make dev → submit a .py from a published statement →
+# results page flips to scored with per-subtask data
+```
+
+**Notes / gotchas**
+- **Postgres was down when the first test run happened** — it reported
+  green with every test silently skipping (TestDb returns None). The real
+  failures were caught by (a) the running API + migrations + Docker and
+  (b) the second test run. If a green test run looks suspiciously fast,
+  verify with `--nocapture` that tests aren't skipping.
+- **`resolve_key` bug**: a relative `STORAGE_DIR` (`./var/sources`) always
+  failed the in-root check because the relative resolved path was compared
+  against a canonicalized absolute root — every upload 500'd. The test
+  harness used absolute temp paths (passing), so the happy path looked
+  clean while the dev path broke. Tests now cover both.
+- **`rate_limit_configs.value` is `int4`** — binding it as `i64` failed
+  with "mismatched types"; the handler now reads it as `i32`. Caught by the
+  500s in the real dev flow, not by tests (first runs skipped).
+- The `both` io_mode is still rejected by the judge at runtime (Phase 4
+  note) — Phase 5 surfaces it on the results page as a per-subtask verdict
+  with the "not supported" diff_summary.
+- Upload size cap (256 KiB) is enforced by the multipart extractor's 2MB
+  default body limit and then by the handler — the handler is the one that
+  produces the clear 413 message.
+
+### Phase 7 — Admin & rate limits — ✅ Done
+
+**Scope**: admin UI/API for manage curators (role changes), view jobs/submissions
+(status, throughput), and edit `RateLimitConfig` with an audit trail (`updated_by`).
+
+**Done**
+- **API** (`apps/api/src/handlers/admin.rs`):
+  - `GET /api/admin/stats` — admin + moderator (read-only). Users total, submissions
+    by status (queued/compiling/running/scored/failed) + throughput (last hour /
+    24h / 7d), judge-run totals + avg duration, and the current queue depth
+    (Redis `LLEN`; `null` when unreachable/unconfigured — never a crash).
+  - `GET /api/admin/rate-limit` — admin + moderator. Returns `{key, value, updated_by, updated_at}`.
+  - `PUT /api/admin/rate-limit` — admin only. Validates 1..=1000 (rejects 0/negative/typo-scale
+    values), upserts into `rate_limit_configs`, sets `updated_by = caller` (audit trail; the
+    migration already had the column, and the `updated_at` trigger bumps the timestamp).
+  - `PATCH /api/admin/users/{id}/role` — admin only. 400 on own-role change, 404 on unknown
+    user, 400 on unknown role. Change takes effect on the target's next request (roles are
+    re-read from the DB per request).
+- **Shared users list** — `users.rs::query_users` extracted; `GET /api/users` now allows
+  admin + moderator (read-only oversight). Plain users still get 403.
+- **Frontend** — `/admin` page (`apps/web/src/routes/admin/+page.svelte`): overview cards
+  (users / submissions / throughput / queue depth / judge runs), rate-limit editor
+  (admin: input + Save, moderator: read-only), users table with per-row role dropdown
+  (admin only; own row disabled), role filter tabs, pagination, global notice/error boxes.
+  Nav gains an "Admin" link for moderator/admin.
+- Tests — 13 integration tests (`tests/admin.rs`): role-change authz/effect/guards,
+  moderator read-vs-write rules, stats authz + live-count reflection, rate-limit
+  default/update/audit/validation, and an end-to-end check that the configured limit is
+  honored by the submission path (PUT 1 → first submit 503 (queue down) → second submit 429).
+
+**Key files**: `handlers/admin.rs`, `handlers/users.rs` (shared `query_users`), `queue.rs`
+(`queue_depth`), `models.rs` (admin DTOs), `lib.rs` (routes), `tests/admin.rs`,
+frontend `routes/admin/+page.svelte`, `lib/types.ts` (admin types), `lib/api.ts` (unchanged)
+
+**Verify by**:
+```sh
+make check                                            # 13 admin + 17 auth + 19 curation + ... all green
+cargo test -p prepass-api --test admin                # admin suite alone
+# end-to-end: sign in as admin (make seed) → /admin shows stats + rate limit,
+# change the limit, change a user's role in the table, observe the 429 on the next submit
+```
+
+**Notes / gotchas**
+- **Moderator tools are read-only oversight** (stats + rate-limit view + users list);
+  PLAN.md §7 specifies no moderator-specific write actions, so none were invented.
+  Writes stay admin-only.
+- The "cannot demote the last admin" guard is intentionally absent: it cannot be reached
+  through `PATCH /api/admin/users/{id}/role` (the caller is always an admin and self-
+  demotion is rejected above it). A future multi-admin deploy should do the count check
+  inside the same transaction as the update, not check-then-act.
+- `queue_depth` is best-effort: in tests (no Redis) the field is `null`; on an
+  unreachable queue the page shows "—". Never fakes a number.
+- Role changes reuse the existing per-request role re-read (`AuthUser::from_headers`) so a
+  promoted/demoted user's access flips on their very next request — asserted by tests.
+
+### Phase 8 — Hardening & deploy — ✅ Done
+
+**Scope**: production-ready self-hosted deployment — Dockerfiles, compose profile, env-based config, health checks, sandbox image pinning, graceful degradation, security review pass, fresh-VM deploy doc.
+
+**Done**
+- **Frontend serving redesigned to match PLAN.md §4** — the API serves the built SvelteKit SPA at `/` (`apps/web` switched from adapter-node to **adapter-static** with an SPA fallback; no gateway, one public origin). The vite dev proxy is unchanged (dev still runs the SvelteKit dev server). Unknown `/api/*` paths answer JSON 404 (never the SPA shell); SPA fallback applies only to non-API paths; real `/_app/*` assets serve correctly.
+- **API security** — security-headers middleware on every response (API + SPA + assets): CSP (`default-src 'self'`, see note on the inline SPA boot script), `nosniff`, `DENY` frame, referrer policy, permissions-policy, COOP. CSP: `script-src 'self' 'unsafe-inline'` (the SPA's inline boot script requires it — documented in docs/DEPLOY.md).
+- **Login throttle** — per-email sliding window in the API (`auth/throttle.rs`; 10 attempts / 15 min), applied to `/api/auth/login` before any expensive work; attempts recorded regardless of outcome so a success cannot reset an attacker's window. `X-Forwarded-For` is never trusted (per-email, not per-IP).
+- **Production-mode guard** — `ENVIRONMENT=production` (set by the compose profile) fails fast at startup on weak/default JWT secrets and warns loudly on relative STORAGE_DIR/missing STATIC_DIR (`config.rs`).
+- **Health/readiness** — `GET /health` (liveness) retained; `GET /health/ready` (DB check; Redis reported, not gated — a Redis blip must not take the API out). Compose healthchecks: api (`/health/ready`), worker (heartbeat file), postgres/redis (as before).
+- **Worker hardening** — digest-pinned sandbox images (defaults + Makefile + compose env); staging layout split into worker-side path (`STAGING_DIR`, e.g. `/data/staging`) vs host-side path (`STAGING_HOST_DIR` or `STAGING_VOLUME` resolved via `docker volume inspect`) — the bind-mount argument no longer depends on host paths; stale in-flight reaper (`compiling/running` → `failed` with reason at worker startup; `queued` left alone); heartbeat file (~1s) driving the compose healthcheck; docker-CLI probe at startup (fail fast); `ulimit -f` output caps in the run/compile/evaluator wrappers; per-file/total output caps (8 MiB / 32 MiB) with bounded reads (never load an unbounded file); `docker wait` stdio silenced (no more stray `0` lines).
+- **Production Dockerfiles** (`docker/`) — multi-stage builds: API image = frontend build + Rust binaries + SPA build + migrations (`migrate`/`seed` bins included, `MIGRATIONS_DIR=/app/migrations` so the path is not baked from the build tree); worker image = Rust binary + static docker CLI (x86_64; arm64 noted); both debian:bookworm-slim, non-root for the API (uid 1000), root for the worker (only because of the docker socket — untrusted code never runs in it).
+- **Production compose** (`deploy/`) — `name: prepass-prod`, explicit named volumes (`prepass-prod-pgdata`, `prepass-prod-redisdata`, `prepass-sources`, `prepass-staging`), no host-bound mounts except `/var/run/docker.sock` (documented as irreducible), loopback-only publish, restart policies, `migrate` as a one-shot service (api/worker `depends_on: service_completed_successfully`). Distinct project from the dev stack (which stays `prepass`).
+- **Smoke gate** — `scripts/smoke.sh` + `make smoke`: register → create/publish statement → upload trivial python solution → judge → results = 100% all-correct. Run locally (verified 3× including rebuilt images) and wired into CI as the `smoke` job (main branch + manual dispatch, teardown `down -v`). Also runs `./scripts/smoke.sh` locally.
+- **Docs** — `docs/DEPLOY.md` (deploy guide: first deploy, admin seeding, health checks, digest-bump procedure, upgrade/rollback, ops cheat sheet); `deploy/.env.example` (full annotated config); README deployment section; `.env.example` rewritten for the full var surface.
+
+**Tests** — 122 cargo assertions/tests green + frontend `svelte-check` + `pnpm build`. New: health/readiness + security headers (SPA + assets + APIs + 404 fallback), throttle (2 integration), reaper (1), staging layout (3), and existing suites unchanged.
+
+**Key files**: `docker/{api,worker}.Dockerfile`, `docker/healthcheck-worker.sh`, `deploy/docker-compose.yml`, `deploy/.env.example`, `docs/DEPLOY.md`, `apps/api/src/{lib.rs,config.rs,state.rs,handlers/health.rs,auth/throttle.rs}`, `apps/worker/src/{staging.rs,queue.rs,config.rs}`, `apps/api/tests/{health,throttle}.rs`, `apps/worker/tests/reaper.rs`, `scripts/smoke.sh`
+
+**Verify by**:
+```sh
+make check                                   # fmt + clippy + tests + frontend
+make deploy-up && make smoke                 # production stack + end-to-end gate
+docker compose -f deploy/docker-compose.yml ps   # all services healthy
+```
+
+**Notes / gotchas**
+- `deploy/.env` (local, gitignored) is REQUIRED by the compose file — `make deploy-up` without it fails with a clear interpolation error. CI renders a throwaway `deploy/.env` (junk values, never real secrets).
+- The dev stack (`docker-compose.yml`, project `prepass`) and the production stack (`deploy/`, project `prepass-prod`) share no containers/volumes — don't point both at the same Postgres.
+- Digest pins: the worker defaults, `Makefile`, `deploy/docker-compose.yml` env defaults and `.env.example`/`deploy/.env.example` all carry the same pins — `docs/DEPLOY.md §5` documents the bump procedure (`docker buildx imagetools inspect <tag>`).
+- `docker wait`/`docker kill` stdout was leaked into the worker's stdout — silenced (`Stdio::null()`).
+- SPA boot requires `script-src 'unsafe-inline'` — documented in docs/DEPLOY.md; a nonce-based CSP would require serving the HTML through the API with an injected nonce (not worth it for a same-origin self-hosted app).
+- Known caps: stdout/output files are bounded at read-back (8 MiB per-file / 32 MiB total) and by `ulimit -f` inside the sandbox; a program that fills the staging dir during the run between the cap and deletion is the one remaining disk-fill vector (documented; mitigated by tmpfs /tmp 24m + ulimit).
+
+

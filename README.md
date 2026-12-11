@@ -6,9 +6,10 @@ subtasks, and returns an aggregate score based on output correctness, time
 performance, and memory usage.
 
 > Status: **v0.2.0** — the full roadmap (phases 0–34) is complete, including
-> the phase-34 security review & final verification. See `docs/PLAN.md` for
-> the product design (§9: the v2 roadmap), `AGENTS.md` for the implementation
-> plan, and `CHANGELOG.md` for releases.
+> the phase-34 security review & final verification. A post-release code review
+> is in flight (open findings: `docs/PROGRESS.md` → Fix queue). See
+> `docs/PLAN.md` for the product design (§9: the v2 roadmap), `AGENTS.md` for
+> the development workflow, and `CHANGELOG.md` for releases.
 
 ## Stack
 
@@ -47,10 +48,12 @@ apps/
   e2e/      # Playwright browser tests (against the production stack)
   web/      # SvelteKit frontend        (package: web)
   worker/   # Judge worker              (crate: prepass-worker)
-docs/       # product design (PLAN.md — source of truth), deployment guide,
-            #   evaluator contract (EVALUATORS.md), authoring tooling (TEST-TOOLING.md)
+docs/       # PLAN.md (product design), PROGRESS.md (live tracker), DECISIONS.md,
+            #   plans/ (approved work waves), history/ (archive), reviews/,
+            #   DEPLOY.md, SECURITY.md, EVALUATORS.md, TEST-TOOLING.md
 scripts/    # dev/CI helper scripts
 .githooks/  # git pre-commit/pre-push hooks (make hooks)
+.agents/    # project skills (Agent Skills format — DSH discovers .agents/skills/)
 deploy/     # production compose profile + .env.example
 docker/     # Dockerfiles + worker healthcheck (Phase 4/8)
 migrations/ # Postgres migrations (Phase 1)
@@ -270,7 +273,11 @@ are gated by `make audit` (CI: `audit` job) and kept current by Dependabot
 
 ## Development workflow
 
-Phases are tracked in `AGENTS.md` and must be completed in order; each phase
-ends with a commit. `docs/PROGRESS.md` is the live status tracker — read it at session
-start (or run `make progress`); it stays in sync with the `AGENTS.md` checkboxes.
-See `docs/PLAN.md` for the product spec.
+Work runs through a fixed loop — `AGENTS.md` is the operating manual: each
+session completes one unit (a plan phase or a fix-queue item), hardened by an
+implementer/reviewer delegation loop, recorded in the live tracker
+(`docs/PROGRESS.md`, or `make progress`). Approved work waves live in
+`docs/plans/`; the decision log in `docs/DECISIONS.md`; phase history in
+`docs/history/`. Task-specific guides live in `.agents/skills/` (harnesses
+with Agent Skills support — e.g. DSH — discover them automatically). Product
+spec: `docs/PLAN.md`.

@@ -4,6 +4,13 @@
 **Repo:** https://github.com/noobOriginals/Prepass (public — verified via GitHub API)
 **Scope:** full codebase (~73k lines Rust/TS/Svelte): API server, judge worker + sandbox, frontend, migrations, deploy configs, scripts, CI. Deep-read by four parallel reviewers (API / worker / web / infra); every critical/high finding independently re-verified by the lead against the actual code paths (several with executable proofs).
 
+> **Moved 2026-12-11** from the repo root during the docs restructure. The
+> detail-section finding IDs (C1, H1, M1–M9, L1–L20 — 31 IDs) are the stable
+> handles used by the `docs/PROGRESS.md` fix queue and are canonical where the
+> exec summary's counts differ. Status at the move: M3 fixed doc-side
+> (`cbb1933`); L19 + L20 recorded as accepted decisions (DECISIONS.md
+> D-001/D-002, SECURITY.md residual risks 9–10); all other findings open.
+
 ---
 
 ## 1. Executive summary

@@ -231,9 +231,9 @@ dynamic per-statement difficulty curves.
 ## 9. v2 roadmap (approved 2026-12-08)
 
 The next development wave is organised around five roadmap categories plus a
-dedicated security track. Implementation order and acceptance criteria live in
-`AGENTS.md` §4 (phases 9–34); this section is the product-design record of
-**what** and **why**.
+dedicated security track. Implementation order and acceptance criteria lived in
+`AGENTS.md` §4 (phases 9–34 — archived in `docs/history/roadmap.md`); this
+section is the product-design record of **what** and **why**.
 
 ### 9.1 Confirmed decisions
 
