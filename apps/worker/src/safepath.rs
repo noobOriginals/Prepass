@@ -11,7 +11,8 @@
 //! sandbox program could rename the tree aside and plant symlinks at LATER
 //! subtask positions; the worker's `std::fs::write` then followed them — an
 //! arbitrary-path, arbitrary-content write as the worker's uid (root in
-//! production), and the worker execs `docker` right after staging.
+//! production before D-011; uid 1000 since), and the worker execs `docker`
+//! right after staging.
 //!
 //! Every staging write goes through the helpers here. Each one:
 //!
@@ -56,11 +57,13 @@
 //! - Run root: worker-owned, mode 0700, NEVER bind-mounted into any
 //!   container (`StagingGuard::new`).
 //! - Per-run dirs (compile/run/eval/gen): `chown(1000:1000)` + mode 0700
-//!   when the worker can chown (the production worker container runs as
-//!   root); dirs staged inside it get chown + 0755 (uid 1000 = owner →
-//!   writable); worker-created files get 0644 (0755 for compiled artifacts)
-//!   — world-readable is fine: the 0700 run root blocks host-side traversal,
-//!   and inside the container everything is the sandbox's own.
+//!   when the worker can chown — in production it can: the worker container
+//!   runs as uid 1000 / gid 1000 (D-011) and a chown to its own uid/gid on a
+//!   dir it owns succeeds without capabilities; dirs staged inside it get
+//!   chown + 0755 (uid 1000 = owner → writable); worker-created files get
+//!   0644 (0755 for compiled artifacts) — world-readable is fine: the 0700
+//!   run root blocks host-side traversal, and inside the container everything
+//!   is the sandbox's own.
 //! - Fallback (host-run dev — `scripts/dev.sh`, macOS: the worker is the
 //!   host user and `chown(1000)` fails with EPERM): per-run dirs stay 0777
 //!   and staged dirs 0777, files 0644/0755 (other-read/exec keeps uid 1000
@@ -73,8 +76,9 @@
 //!
 //! The scheme is self-consistent per directory without state: every dir
 //! creation attempts the chown; success yields the tight mode, failure the
-//! documented fallback. A worker is either root (all chowns succeed) or not
-//! (all fail) — the two never mix within a run.
+//! documented fallback. In production the worker chowns successfully (uid
+//! 1000/gid 1000 chowning to its own uid/gid); in host-run dev it cannot
+//! (chown to 1000 fails for another user) — the two never mix within a run.
 
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -269,7 +273,8 @@ pub(crate) fn safe_reset_dir(path: &Path) -> Result<(), JudgeError> {
 /// Initialize one container run's staging dir (the compile/run/eval/gen dir
 /// — `StagingGuard` hands out one per container run): reset it, create it
 /// fresh, and apply the top-level mode scheme — chown(1000:1000) + 0700 when
-/// the worker can chown (production: only the sandbox uid + root can enter),
+/// the worker can chown (production: the 0700 dir admits only its owner —
+/// uid 1000 — and root),
 /// otherwise the documented 0777 fallback (host-run dev). Callers stage
 /// everything into it afterwards through the safe-write helpers.
 pub(crate) fn prepare_run_dir(path: &Path) -> Result<(), JudgeError> {

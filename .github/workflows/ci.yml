@@ -128,6 +128,34 @@ jobs:
         run: |
           printf 'POSTGRES_PASSWORD=ci-placeholder\nJWT_SECRET=ci-placeholder-secret-0123456789abcdef0123456789abcdef0123456789abcdef\n' > deploy/.env
           docker compose -f deploy/docker-compose.yml config --quiet
+      - name: Assert the D-011 socket boundary (H1 regression guard)
+        run: |
+          set -euo pipefail
+          RENDERED="$(docker compose -f deploy/docker-compose.yml config --format json)"
+          # (a) The docker socket is mounted on socket-proxy ONLY — re-adding
+          # it anywhere reopens H1 (host-root-equivalent worker).
+          SOCK_SVCS="$(printf '%s' "$RENDERED" | jq -r '[.services | to_entries[] | select((.value.volumes // []) | map(.source // "") | any(contains("docker.sock"))) | .key] | join(",")')"
+          [ "$SOCK_SVCS" = "socket-proxy" ] || { echo "docker.sock must be mounted on socket-proxy only (got: ${SOCK_SVCS:-none})" >&2; exit 1; }
+          # (b) The proxy ACL boundary is pinned: the exact grant/deny set from
+          # deploy/docker-compose.yml (the tecnativa image defaults EVENTS to 1 —
+          # never inherit that; any drift fails loudly here).
+          printf '%s' "$RENDERED" | jq -e '
+            .services["socket-proxy"].environment as $e
+            | (["POST","CONTAINERS","IMAGES","VOLUMES","INFO","PING","VERSION"]
+               | map($e[.] // "MISSING") | all(. == "1"))
+              and (["EVENTS","AUTH","BUILD","COMMIT","CONFIGS","DISTRIBUTION","GRPC",
+                    "NETWORKS","NODES","PLUGINS","SECRETS","SERVICES","SESSION","SWARM",
+                    "SYSTEM","TASKS","EXEC","ALLOW_START","ALLOW_STOP","ALLOW_RESTARTS",
+                    "ALLOW_PAUSE","ALLOW_UNPAUSE"]
+               | map($e[.] // "MISSING") | all(. == "0"))
+              and (($e | keys | sort)
+               == ((["POST","CONTAINERS","IMAGES","VOLUMES","INFO","PING","VERSION"]
+                    + ["EVENTS","AUTH","BUILD","COMMIT","CONFIGS","DISTRIBUTION","GRPC",
+                       "NETWORKS","NODES","PLUGINS","SECRETS","SERVICES","SESSION","SWARM",
+                       "SYSTEM","TASKS","EXEC","ALLOW_START","ALLOW_STOP","ALLOW_RESTARTS",
+                       "ALLOW_PAUSE","ALLOW_UNPAUSE"]) | sort))
+          ' >/dev/null || { echo "socket-proxy ACL env drifted from the pinned grant/deny set" >&2; exit 1; }
+          echo "socket boundary OK: docker.sock on socket-proxy only; ACL grant/deny set pinned"
 
   smoke:
     # End-to-end production smoke test — the Phase 8 acceptance gate.

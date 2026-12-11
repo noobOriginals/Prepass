@@ -40,10 +40,27 @@ run it concurrently with many submissions, can make it consume CPU/memory/disk
 as fast as possible, can attempt kernel exploitation, network egress, and
 escape from the container. The attacker does **not** assume root on the host.
 
-**Trust boundary:** the Docker host (and the Docker daemon itself). The
-worker process holds the Docker socket and is therefore host-root-equivalent —
-this is irreducible for a socket-driven judge and is listed under residual
-risks (§7).
+**Trust boundary:** the Docker host (and the Docker daemon itself) — now
+fronted by a scoped proxy. The worker does **not** hold the Docker socket:
+since D-011 (Option A) the socket lives on the `socket-proxy` service
+(`tecnativa/docker-socket-proxy` — haproxy path-prefix ACLs) and the worker
+talks to it over the internal compose network (`DOCKER_HOST`). The worker
+runs non-root (uid 1000) with the full hardening set (cap_drop ALL,
+no-new-privileges, read-only rootfs + tmpfs /tmp, resource limits). The
+proxy ACLs the API to the sections the worker needs — container lifecycle,
+images (pull/inspect), volumes (inspect), info; build, commit, swarm,
+secrets, networks, plugins, system, auth and the rest stay denied.
+
+What remains is honest: a compromised worker can still drive the FULL
+container lifecycle through the proxy (e.g. create a privileged container
+mounting `/`) — CONTAINERS is prefix-wide, the proxy's granularity limit
+(`EXEC=0` keeps exec inert: a created exec can never be started). That is
+inherent to ANY socket-driven judge; the escalation path if the topology
+outgrows a single VM is a dedicated docker host for judges (D-011 Option B).
+The compensating controls: the symlink-safe staging writes (C1, R-phase 1 —
+no arbitrary-write primitive left to amplify), the non-root + cap-drop +
+no-new-privileges + read_only worker, and the seccomp/runtime tiers for the
+sandboxes themselves. Residual-risk entry: §7.1.
 
 ### 1.1 The v2 application surfaces (API level)
 
@@ -104,9 +121,10 @@ rw at `/work` for *every* container, and the seccomp profile allows
 `mkdir`/`symlink`/`rename`/`unlink`/`link`. A submitted program could rename
 the tree aside and plant symlinks at **later** subtask positions; the worker's
 subsequent `std::fs::write` followed them — an arbitrary-path,
-arbitrary-content write as the worker's uid (root in production), and the
-worker execs `docker` right after staging (the H1 amplifier — phase 2). R-phase
-1 closes the write side with three mechanisms, each pinned:
+arbitrary-content write as the worker's uid (root in production before D-011;
+uid 1000 since), and the worker execs `docker` right after staging (the H1
+amplifier — phase 2). R-phase 1 closes the write side with three mechanisms,
+each pinned:
 
 1. **Guarded write path** (`apps/worker/src/safepath.rs`) — every worker write
    into a run/staging dir verifies the target and each parent component are not
@@ -125,7 +143,9 @@ worker execs `docker` right after staging (the H1 amplifier — phase 2). R-phas
    staging subdir (`compile/`, `run-<pos>/`, `eval-<pos>/`, `gen-<seed>/`)
    mounted at `/work` for that run alone; the run root is worker-owned `0700`
    and **never mounted**. Per-run dir mode scheme: `chown(1000:1000)` + `0700`
-   when the worker can chown (the production worker container runs as root),
+   when the worker can chown — in production it can: the worker container runs
+   as uid 1000 / gid 1000 (D-011) and a chown to its own uid/gid on a dir it
+   owns succeeds without capabilities, so the TIGHT mode is the production path;
    otherwise the documented fallback — `0777` on the per-run dir only
    (host-run dev: the worker is the host user and `chown` fails). The fallback
    is safe because of mechanisms 1 + 3: the sandbox can only ever write inside
@@ -403,12 +423,24 @@ host-disk consumption per run; it is not a precise quota.
 
 Honest list — what this design does **not** protect against:
 
-1. **Docker socket = host root.** The worker (production profile) mounts
-   `/var/run/docker.sock`; anyone who compromises the worker process owns the
-   host. Irreducible for a socket-driven judge (documented in
-   `docs/DEPLOY.md` §4). Mitigations: the worker runs no untrusted code in
-   its own process; keep the host patched; restrict socket access at the OS
-   level if possible.
+1. **Docker API exposure — container-lifecycle level** (revised by D-011;
+   was: "Docker socket = host root"). The full-API exposure is **removed**:
+   the worker no longer mounts `/var/run/docker.sock` — the scoped
+   `socket-proxy` denies build/commit/swarm/secrets/networks/plugins/system/
+   auth/etc. What remains, honestly: a compromised worker can still drive
+   the full **container lifecycle** (CONTAINERS=1 is prefix-wide —
+   create/start/kill/rm/inspect/wait/attach/logs/cp; a privileged container
+   mounting `/` is a host compromise) — inherent to any socket-driven judge;
+   a dedicated docker host for judges (D-011 Option B) is the escalation
+   path. Plus a new component: the proxy is a new failure mode (availability
+   — the worker fail-fasts on an unreachable proxy) and a new attack surface
+   (mitigated: ACL-scoped, no published ports, hardened, vendored template
+   re-diffed on any base bump). Still holds from the old risk: the worker
+   runs no untrusted code in its own process (and fail-fasts at startup when
+   the Docker API is unreachable — proxy down = no judging, loudly); keep
+   the host patched.
+   Cross-reference: D-011, `docs/plans/2026-12-review-remediation.md`
+   phase 2.
 2. **runc tier kernel 0-days.** Under `runc`, a host-kernel exploit is an
    escape. The seccomp allowlist shrinks the surface but cannot eliminate
    it. Use `SANDBOX_RUNTIME=runsc` on public deployments.
@@ -556,6 +588,10 @@ researchers who follow this policy.
       hashing active" and `make smoke`'s CSP step passes (the hashed boot
       script is served, `'unsafe-inline'` dropped — Phase 10/34).
 - [ ] Docker host kept patched (especially under the runc tier, §7.2).
+- [ ] The `socket-proxy` is never exposed beyond the internal compose network
+      (no published `2375`), and the vendored haproxy template
+      (`docker/socket-proxy-haproxy.cfg.template`) is re-diffed against
+      upstream on any base-image bump (§7.1, D-011).
 - [ ] Containment suite green in CI under **both** runtimes
       (`judging` + `judging-runsc` jobs) before any release.
 - [ ] Postgres/Redis not exposed beyond loopback/private network (they sit on

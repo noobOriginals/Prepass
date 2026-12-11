@@ -33,7 +33,8 @@ before.
 | `postgres` | Metadata store (users, statements, submissions, results). Named volume. |
 | `redis` | Judging queue (list). Named volume. |
 | `api` | Rust+axum API — serves the JSON API **and** the built SvelteKit SPA at `/`. Published on `${WEB_PORT:-8080}` on `127.0.0.1` (loopback) by default. |
-| `worker` | Rust judge worker — claims jobs from the queue with `BLMOVE` (into a processing list), runs each subtask in a pinned sandbox container. Needs the host docker socket. |
+| `socket-proxy` | Scoped Docker API proxy (haproxy ACLs, `tecnativa/docker-socket-proxy`) — the ONE container holding `/var/run/docker.sock`; the worker's only path to the daemon (D-011). Internal network only, never published. |
+| `worker` | Rust judge worker — claims jobs from the queue with `BLMOVE` (into a processing list), runs each subtask in a pinned sandbox container. Reaches the Docker daemon through the scoped `socket-proxy` (`DOCKER_HOST`) — no socket mount of its own; runs non-root (uid 1000), hardened. |
 | `migrate` | One-shot SQL migrations (runs automatically before `api`/`worker` start). |
 
 The frontend is **not** served by a separate container — the API serves the
@@ -42,7 +43,9 @@ built SPA, so the public origin is the API itself (one port, no gateway).
 ## 2. Prerequisites
 
 - Linux host with Docker (≥ 24) and Docker Compose v2.
-- One host-side directory where the **host docker socket** will live (standard: `/var/run/docker.sock`).
+- The host's Docker socket (standard: `/var/run/docker.sock`) — mounted into
+  the `socket-proxy` service ONLY; the worker never sees it (D-011). Keep the
+  socket's default owner-only access.
 - ~2 GB free disk for sandbox images (python / gcc / temurin / rust / golang) plus your data.
 - 4 GB+ RAM recommended (sandbox limits are per-run, not host-sized).
 - **x86_64 host**: the worker image ships a static **x86_64** Docker CLI. On
@@ -102,8 +105,9 @@ JWT_SECRET=<generated>          # generate: openssl rand -base64 48
 make deploy-up
 ```
 
-What this does, in order: builds the two production images (api = frontend
-build + Rust binaries; worker = Rust binary + static docker CLI), applies all
+What this does, in order: builds the production images (api = frontend
+build + Rust binaries; worker = Rust binary + static docker CLI; socket-proxy
+= the pinned Tecnativa base + the vendored ACL template), applies all
 SQL migrations (the one-shot `migrate` service), then starts `postgres`,
 `redis`, `api` and `worker`. The first build takes a few minutes; later runs
 reuse cached layers. If anything looks wrong, the logs are the first stop:
@@ -291,11 +295,19 @@ CSP headers only apply to responses the API itself serves. In dev the
 frontend comes from the Vite server (which proxies `/api` to the API); in
 production the API serves the built SPA with the hashed CSP above.
 
-**The ONE host-bound mount**: `/var/run/docker.sock`, mounted into the worker
-so it can spawn sandbox containers on the host daemon. This is irreducible for a
-Docker-sandboxed judge — the worker has to reach the host daemon. Run the host
-with the Docker socket's owner-only access (default); the worker container runs
-as root inside itself ONLY because of the socket. Dev never needs this mount.
+**The ONE host-bound mount**: `/var/run/docker.sock`, mounted into
+`socket-proxy` ONLY — the worker has no socket mount. The proxy (D-011
+Option A) ACLs the Docker API down to what the worker needs (container
+lifecycle, image pull/inspect, volume inspect, info; build/commit/swarm/
+secrets/networks/plugins/system/auth and the rest stay denied — the grant
+set is explicit in `deploy/docker-compose.yml`). The worker reaches the
+daemon through it over the internal compose network (`DOCKER_HOST`), runs
+**non-root** (uid 1000 — same convention as the api container and the
+sandbox user), and carries the full hardening set: `cap_drop: ALL`,
+`no-new-privileges`, `read_only` rootfs + tmpfs `/tmp`, resource limits,
+log rotation. Run the host with the Docker socket's owner-only access
+(default); never publish the proxy's 2375 beyond the internal network. Dev
+never needs this mount.
 
 **No host paths are mounted**: sources and staging live in named volumes
 (`prepass-sources`, `prepass-staging`). Source storage is **local disk now; an
@@ -304,6 +316,21 @@ S3-compatible driver is planned** — the abstraction is in place (Phase 16: the
 relative in the schema so a driver swap never migrates data). `STORAGE_DRIVER`
 accepts only `local` until the S3 driver lands (fail-fast at startup
 otherwise).
+
+**Upgrade note — from ≤ 0.2.x to this version (socket proxy, D-011)**: the
+worker container switched from root + raw socket to uid 1000 via the scoped
+`socket-proxy`. Pre-existing deployments have a **root-owned**
+`prepass-staging` volume (the old worker ran as root) — a uid-1000 worker
+cannot write it, so remove it before the first `make deploy-up` of this
+version:
+
+```sh
+docker volume rm prepass-staging   # ephemeral scratch — per-run dirs, nothing persistent
+```
+
+The `prepass-sources` volume needs NO action (uid-1000-owned since the api
+container moved to uid 1000 in phase 8). Fresh deployments need nothing —
+fresh named volumes are seeded with the image's uid-1000 ownership.
 
 ## 5. Sandbox image pinning
 
@@ -323,7 +350,10 @@ provides `g++` and `gcc`). Env overrides: `SANDBOX_IMAGE_PYTHON/_CPP/_JAVA/
 _RUST/_GO` (worker config defaults in `apps/worker/src/config.rs`).
 
 Postgres/Redis images are digest-pinned in the same file (`postgres:16-alpine`,
-`redis:7-alpine`).
+`redis:7-alpine`). The socket-proxy's base (`tecnativa/docker-socket-proxy:lts`)
+is digest-pinned in `docker/socket-proxy.Dockerfile` — the proxy image itself
+is built locally, like api/worker (the build vendors the ACL template with the
+raised `docker wait` timeouts; re-diff it against upstream on any base bump).
 
 **How to bump** (quarterly or when a base image changes for security reasons):
 
@@ -788,6 +818,9 @@ git pull
 make deploy-up        # rebuilds changed images, starts everything
 make smoke            # verify the new version before opening the door
 ```
+
+**Upgrading from ≤ 0.2.x?** Remove the old root-owned staging volume first —
+see the upgrade note in §4 (one `docker volume rm`, then the commands above).
 
 Migrations are linear (`migrations/NNNN_*.sql`) applied at deploy time by the
 `migrate` service — a rollback means "redeploy an older commit" together with

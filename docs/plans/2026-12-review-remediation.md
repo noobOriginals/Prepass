@@ -94,9 +94,9 @@ Conventions for every phase:
 
 ## Phase 2 — H1: worker container hardening + socket scoping (R1, D-011)
 
-- [ ] Goal: the worker container stops being host-root-equivalent (report §H1
+- [x] Goal: the worker container stops being host-root-equivalent (report §H1
   — the docker-socket amplifier that turns C1 into host compromise).
-- [ ] Deliverables: **the worker service receives the full M9 hardening set
+- [x] Deliverables: **the worker service receives the full M9 hardening set
   regardless of the D-011 choice** (`cap_drop: [ALL]`,
   `no-new-privileges:true`, memory/pids limits, `logging: max-size` rotation,
   `read_only` where feasible) — the most security-sensitive container must
@@ -106,26 +106,65 @@ Conventions for every phase:
     needs (container create/start/kill/rm/inspect/wait, image pull/inspect,
     volume inspect); worker reaches the Docker API through it; **no
     `/var/run/docker.sock` mount on the worker**; worker runs non-root.
+    (Landed as the `socket-proxy` service: digest-pinned Tecnativa base; ACL
+    env explicit grants AND denies — POST/CONTAINERS/IMAGES/VOLUMES/INFO/
+    PING/VERSION = 1, everything else = 0 incl. EVENTS (the image defaults it
+    to 1); haproxy template vendored with the 10m→2h client/server timeouts —
+    the worker's `docker wait` long-poll spans subtask limits up to 1h
+    (`MAX_TIME_MS`) and at 10m the proxy would sever it, making the worker
+    misclassify a running container. Worker: `DOCKER_HOST=tcp://socket-proxy:
+    2375`, uid **and gid** 1000 (chown-to-own-uid/gid succeeds unprivileged —
+    keeps R-phase 1's TIGHT staging modes the production path; a gid-999
+    worker would EPERM on the group change and silently drop every per-run dir
+    to 0777), `read_only` + tmpfs `/tmp`, 2 CPU/1g/512 pids, log rotation.
+    Granularity note, honestly: the proxy ACLs are section-prefix-wide —
+    CONTAINERS=1 grants the full container lifecycle (incl. attach/logs/cp/
+    exec-create); that ceiling + the compensating controls are SECURITY.md
+    §7.1's revised residual. The dangerous non-container surfaces (build/
+    commit/swarm/secrets/networks/plugins/system/auth/…) stay denied; EXEC=0
+    keeps exec-create inert (never startable).)
   - **Option C (harden-only):** keep the raw socket; worker non-root mapped to
     the socket gid where feasible; the irreducible socket exposure stays
-    documented as accepted residual risk.
+    documented as accepted residual risk. (Not chosen — D-011 = Option A.)
   - Either way: `docs/SECURITY.md` §7.1 and `docs/DEPLOY.md` updated to the
-    final topology.
-- [ ] Acceptance criteria:
+    final topology. (SECURITY.md: trust boundary + §1.2 mode line + §7 risk 1
+    + operator checklist; DEPLOY.md: §1/§2/§3/§4/§5/§12 + the ≤0.2.x upgrade
+    note (root-owned staging volume); CHANGELOG Unreleased/Security.)
+- [x] Acceptance criteria:
   - D-011 seeded into DECISIONS.md with the chosen option stated as the
-    Decision.
+    Decision. (Seeded at approval — verified.)
   - `docker compose -f deploy/docker-compose.yml config` renders with the
     chosen topology + the worker's hardening present (one-off recorded demo;
     the standing render gate is CI's existing `compose` job — no new make
-    target).
-  - Engine-level: `make test-judging` green.
+    target). (Renders clean with the real .env AND the CI placeholder env;
+    recorded demo 2026-12-11: stack up 5/5 healthy, socket-proxy Healthy
+    BEFORE the worker starts (depends_on gating works); `docker inspect`
+    proves the hardening applies for real — uid 1000, read_only, CapDrop ALL,
+    no-new-privileges, 1g/512pids/2cpu, tmpfs /tmp, NO socket mount on the
+    worker; proxy: socket only, internal-network-only, no published ports. The
+    standing `compose` job additionally gained the H1 boundary guard:
+    docker.sock on socket-proxy only + the exact ACL grant/deny set pinned.)
+  - Engine-level: `make test-judging` green. (160 passed / 0 failed —
+    2026-12-11.)
   - Topology-level end-to-end: bring the production stack up (`make deploy-up`
     — `deploy/.env` exists on the dev machine), drive **one real submission to
     a terminal verdict** through the API (recorded commands + output in the
-    phase's PROGRESS entry).
+    phase's PROGRESS entry). (`make deploy-up` + `make smoke`, 2026-12-11:
+    submission 3d9b692d → **scored, 100%, 0 wrong** — API → Redis → worker
+    (via proxy) → sandbox → verdict, 1207 ms; ACL probes from inside the
+    worker: /_ping + /containers 200, /networks + POST /build + /secrets 403,
+    no socket file in the worker. Recorded in PROGRESS → Recent sessions.
+    OrbStack gotcha: the daemon can't see container-written volume files at
+    their `_data` path, so the explicit seccomp profile takes the documented
+    intentional fallback on this machine (the judging suite has always run
+    so here; CI's Linux jobs verify the explicit-profile path).)
   - Security re-review (`prepass-security` ritual) of phases 1–2: findings →
-    fix queue, none blocking.
-- [ ] Gates: `make check`, `make test-judging`.
+    fix queue, none blocking. (`docs/reviews/2026-12-post-r2-security-
+    review.md` — verdict FINDINGS, none blocking: 3 LOW (R2-NEW-1/2/3) → fix
+    queue; C1+H1 closure positively verified, incl. ACL traversal/encoding/
+    smuggling/EXEC probes against the real stack components.)
+- [x] Gates: `make check`, `make test-judging`. (`make check`: 595 rust + 177
+  web, 0 warnings; `make test-judging`: 160 — 2026-12-11.)
 
 ## Phase 3 — M1: curation race backstop (R2)
 

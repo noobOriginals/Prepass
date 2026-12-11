@@ -6,9 +6,11 @@
 #   make deploy-migrate                  # one-shot migration (also runs via depends_on)
 #
 # Services: postgres + redis (data in named volumes) + api (serves the JSON API
-# and the built SPA at /) + worker (judge jobs; needs the host docker socket).
+# and the built SPA at /) + socket-proxy (scoped front for the docker socket,
+# D-011) + worker (judge jobs; talks to the daemon through the proxy).
 # No host paths are mounted — the only host-bound anything is the docker
-# socket itself (required for sandbox spawning; documented in docs/DEPLOY.md).
+# socket itself: mounted on socket-proxy ONLY, ACL-scoped there (required for
+# sandbox spawning; documented in docs/DEPLOY.md §4).
 
 name: prepass-prod
 
@@ -139,6 +141,115 @@ services:
     networks: [internal]
     restart: "no"
 
+  socket-proxy:
+    # Scoped front for the Docker socket (D-011 Option A) — the ONLY
+    # container that mounts /var/run/docker.sock. Tecnativa/docker-socket-proxy
+    # = haproxy with path-prefix ACLs, one env flag per API section (the ACL
+    # template is vendored in docker/ — 2h timeouts for `docker wait`
+    # long-polls; see docker/socket-proxy.Dockerfile). The worker reaches the
+    # Docker API through this container over the internal network.
+    image: ${PREPASS_SOCKET_PROXY_IMAGE:-prepass-socket-proxy:latest}
+    build:
+      context: ..
+      dockerfile: docker/socket-proxy.Dockerfile
+    volumes:
+      # The ONE host-bound mount in the stack — scoped by the ACL env below
+      # (docs/DEPLOY.md §4). Never mount the socket on any other service.
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      # --- ACL grant set — audit-critical: this env IS the security
+      # boundary. Keep it explicit (grants AND denies) on every bump. ---
+      # POST=1 is the precondition for every non-GET method: the template's
+      # catch-all `deny unless METH_GET || env(POST)` gates writes before
+      # the per-section ACLs are evaluated — create/start/kill/rm/wait/pull
+      # are POST/DELETE, so all of them need this.
+      POST: "1"
+      # The worker's whole Docker surface, section by section:
+      # CONTAINERS is prefix-wide: ALL of /containers/* — create, start,
+      # kill, rm, inspect, wait, attach, logs, cp/archive, stats, ... That
+      # granularity is the proxy's limit; see the EXEC note below.
+      CONTAINERS: "1"
+      # Implicit image pull on `docker run` (POST /images/create) + inspect.
+      IMAGES: "1"
+      # `docker volume inspect` — resolves the staging volume's host
+      # mountpoint for the sandbox -v args + the seccomp profile host path.
+      VOLUMES: "1"
+      # `docker info` — startup fail-fast probe + runtime probe.
+      INFO: "1"
+      # The docker CLI probes both on connect; harmless.
+      PING: "1"
+      VERSION: "1"
+      # EVENTS: the image default is 1 — the worker NEVER uses the events
+      # stream; override to 0 (deny).
+      EVENTS: "0"
+      # --- Explicit 0 for every other section flag (auditability: the deny
+      # list is visible here, not inherited silently from image defaults).
+      # These stay denied: build, commit, swarm, secrets, networks, plugins,
+      # system, auth, services, configs, tasks, nodes, distribution, session,
+      # grpc — the surfaces a full-socket worker could abuse. ---
+      AUTH: "0"
+      BUILD: "0"
+      COMMIT: "0"
+      CONFIGS: "0"
+      DISTRIBUTION: "0"
+      GRPC: "0"
+      NETWORKS: "0"
+      NODES: "0"
+      PLUGINS: "0"
+      SECRETS: "0"
+      SERVICES: "0"
+      SESSION: "0"
+      SWARM: "0"
+      SYSTEM: "0"
+      TASKS: "0"
+      # EXEC=0 keeps exec inert: exec-create rides the /containers prefix
+      # (above), but starting an exec instance (POST /exec/{id}/start) is
+      # denied — a created exec can never run.
+      EXEC: "0"
+      # CONTAINERS sub-flags — only consulted when CONTAINERS=0; set 0 for
+      # auditability (the container-lifecycle surface comes via CONTAINERS=1).
+      ALLOW_START: "0"
+      ALLOW_STOP: "0"
+      ALLOW_RESTARTS: "0"
+      ALLOW_PAUSE: "0"
+      ALLOW_UNPAUSE: "0"
+    networks: [internal]
+    # No ports: reachable ONLY from the internal network (the worker).
+    # Never publish 2375 beyond it.
+    restart: unless-stopped
+    # Hardening. The base runs haproxy as root (it must read the socket) but
+    # needs no capabilities: file writes go through uid-0 DAC checks, nothing
+    # binds <1024 (2375), no setuid path — cap_drop ALL is safe.
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # Conservative limits: haproxy is a lightweight TCP proxy with one client
+    # (the worker) — 1 CPU / 256 MB / 128 pids is generous headroom.
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256m
+          pids: 128
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # NO read_only here (deliberate — the plan's "read_only where feasible"
+    # judgment): haproxy writes /tmp/haproxy.cfg (entrypoint), the pidfile
+    # /run/haproxy.pid and the server-state file /var/lib/haproxy/server-state
+    # into the rootfs; tmpfs-covering those would hide the build-time
+    # server-state. The crown-jewel surface (the socket) is ACL-scoped above
+    # and the image is minimal alpine+haproxy — the writable rootfs is
+    # accepted, documented here so it is never "fixed" by accident.
+    healthcheck:
+      # PING=1 lets GET /_ping through; busybox wget ships in the base.
+      # The worker gates on this (depends_on: service_healthy).
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:2375/_ping"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+
   worker:
     image: ${PREPASS_WORKER_IMAGE:-prepass-worker:latest}
     build:
@@ -152,7 +263,17 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      socket-proxy:
+        condition: service_healthy
     environment:
+      # D-011: the worker talks to the Docker daemon through the scoped
+      # socket-proxy over the internal network — it has NO socket mount.
+      # The docker CLI honors DOCKER_HOST; no worker-code change needed.
+      DOCKER_HOST: tcp://socket-proxy:2375
+      # read_only rootfs below: keep the CLI's config/cache off the
+      # read-only fs — HOME + DOCKER_CONFIG point at the tmpfs /tmp.
+      HOME: /tmp
+      DOCKER_CONFIG: /tmp/.docker
       DATABASE_URL: postgres://prepass:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/prepass
       REDIS_URL: redis://redis:6379
       REDIS_QUEUE: ${REDIS_QUEUE:-prepass:judge}
@@ -185,13 +306,38 @@ services:
       SANDBOX_DISK_MAX_MB: ${SANDBOX_DISK_MAX_MB:-256}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
+      # No docker socket here — the daemon is reached through socket-proxy
+      # (DOCKER_HOST above; D-011). Data stays in named volumes.
       - staging:/data/staging
       - sources:/data/sources
-      # Host docker socket — required for spawning sandbox containers.
-      # This is the ONE host-bound mount and it is irreducible (see docs/DEPLOY.md §4).
-      - /var/run/docker.sock:/var/run/docker.sock
     networks: [internal]
     restart: unless-stopped
+    # Hardening set (review H1/M9): the most security-sensitive container is
+    # never weaker than the rest. The image runs the worker as uid 1000 /
+    # gid 1000 (docker/worker.Dockerfile — the uid matches the api container
+    # + the sandbox user; the gid is what keeps safepath's tight staging
+    # modes working: chown-to-(1000,1000) succeeds for the process's own
+    # uid/gid without capabilities).
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # Read-only rootfs; the only writable path is the tmpfs /tmp (the
+    # heartbeat file lives there: WORKER_HEARTBEAT_FILE). Data lands in the
+    # named volumes above, which stay writable under a read-only rootfs.
+    read_only: true
+    tmpfs: [/tmp]
+    # The worker is light: untrusted code runs in THEIR OWN containers with
+    # their own limits — the worker process itself only orchestrates. 2 CPU /
+    # 1 GB / 512 pids is generous headroom for that.
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1g
+          pids: 512
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   pgdata:

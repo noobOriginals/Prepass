@@ -13,6 +13,23 @@ established the app; **0.2.0 = the v2 roadmap (phases 9–34**, recorded in
 `docs/PLAN.md` §9**)** — reliable judging infrastructure, problem-setting,
 better curation, community, competitive programming, and the security track.
 
+## [Unreleased]
+
+### Security
+
+- **The worker container is no longer host-root-equivalent** (D-011 Option A;
+  review finding H1): the Docker socket now lives on a new scoped
+  `socket-proxy` service ONLY (haproxy ACLs — container lifecycle, image
+  pull/inspect, volume inspect, info; build/commit/swarm/secrets/networks/
+  plugins/system/auth/... stay denied). The worker reaches the daemon
+  through it over the internal network (`DOCKER_HOST`), runs **non-root**
+  (uid 1000) and carries the full hardening set (`cap_drop: ALL`,
+  `no-new-privileges`, `read_only` rootfs + tmpfs `/tmp`, resource limits,
+  log rotation). **Operators — upgrade note**: deployments ≤ 0.2.x must
+  remove the old root-owned staging volume before upgrading
+  (`docker volume rm prepass-staging` — ephemeral scratch, nothing
+  persistent; the sources volume needs no action). See `docs/DEPLOY.md` §4.
+
 ## [0.2.0] — 2026-12-10
 
 The v2 roadmap (phases 9–34), organised by the six roadmap categories of

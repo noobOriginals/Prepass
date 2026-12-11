@@ -23,26 +23,36 @@ blockers, recent sessions. Per-phase operational history is archived in
   complete; per-phase records: `docs/history/`.
 - **Open security backlog**: the 2026-12-10 deep code review
   (`docs/reviews/2026-12-full-code-review.md`) found 38 findings (C1, H1,
-  M1–M9, L1–L27). M3 fixed doc-side (`cbb1933`); L19 + L20 recorded as
-  accepted decisions (D-001 / D-002); **C1 fixed in R-phase 1** — 34 remain
-  open, and **H1 still blocks any public deployment**. The R-phase 1 review
-  added 3 follow-ups (M-NEW-1, L-NEW-2, L-NEW-4 —
-  `docs/reviews/2026-12-r-phase-1-review.md`). All are the fix queue below.
+  M1–M9, L1–L27). M3 fixed doc-side (`cbb1933`, `.env.example` completed in
+  R-phase 2); L19 + L20 recorded as accepted decisions (D-001 / D-002);
+  **C1 fixed in R-phase 1, H1 fixed in R-phase 2** — 33 remain open, and
+  **no finding blocks public deployment anymore** (the two blockers are
+  closed). The R-phase 1 review added 3 follow-ups (M-NEW-1, L-NEW-2, L-NEW-4
+  — `docs/reviews/2026-12-r-phase-1-review.md`) and the post-R2 security
+  re-review added 3 more (R2-NEW-1/2/3 —
+  `docs/reviews/2026-12-post-r2-security-review.md`). All are the fix queue
+  below.
 - **Active track**: post-review remediation. The plan
   (`docs/plans/2026-12-review-remediation.md`) is **in-progress**
   (approved 2026-12-11, D-008): 12 phases covering all 35 open findings +
   carry-overs F1–F3. **R-phase 1 (C1) done 2026-12-11**: symlink-safe worker
-  staging writes — guarded write path (`apps/worker/src/safepath.rs`:
-  symlink walk + `O_NOFOLLOW`, permanent `Staging` on violation), per-run dir
-  resets, per-run `/work` isolation (each container mounts its OWN staging
-  dir), worker-private 0700 run root (the 0777 + no-sticky pattern is gone);
-  SECURITY.md §1.2 carries the write-side inventory; +20 pin tests
-  (test-judging 160 ✓, check ✓). Next step: R-phase 2 (H1 — worker
-  container hardening + scoped socket proxy, D-011).
-- **Last gate run** (R-phase 1, 2026-12-11, reviewer re-ran): lint ✓,
-  test ✓ (595), test-judging ✓ (160), web-test ✓ (177), svelte-check ✓.
-  Last FULL run: phase 34 — e2e ✓ (23/23), smoke ✓, audit ✓ (0 vulns; the
-  tracked chrono warning); e2e/smoke/audit not re-run per unit.
+  staging writes (`apps/worker/src/safepath.rs` guarded write path, per-run
+  dir resets + `/work` isolation, worker-private 0700 run root; +20 pins).
+  **R-phase 2 (H1) done 2026-12-11**: worker container hardening + scoped
+  socket proxy (D-011 Option A) — the docker socket lives on the new
+  `socket-proxy` service ONLY (digest-pinned Tecnativa base, explicit ACL
+  grant/deny env, vendored haproxy template with 10m→2h wait timeouts);
+  worker non-root uid/gid 1000, `read_only` + tmpfs `/tmp`, cap_drop ALL,
+  no-new-privileges, resource limits; CI `compose` job gained the H1 boundary
+  guard. Live demo recorded in Recent sessions below. Post-R2 security
+  re-review: findings, none blocking (3 LOW queued). Next step: R-phase 3
+  (M1 — curation race backstop).
+- **Last gate run** (R-phase 2, 2026-12-11): lint ✓, test ✓ (595),
+  test-judging ✓ (160), web-test ✓ (177), svelte-check ✓ — plus the recorded
+  topology demo (deploy-up 5/5 healthy + smoke: submission scored 100% via
+  the socket proxy; details in Recent sessions). Last FULL run: phase 34 —
+  e2e ✓ (23/23), smoke ✓, audit ✓ (0 vulns; the tracked chrono warning);
+  e2e/smoke/audit not re-run per unit.
 - **Docs & workflow restructured** 2026-12-11: three-layer doc model (AGENTS.md
   / `.agents/skills/` / `docs/`), two work tracks, implementer/reviewer
   delegation loop — decisions D-005…D-010.
@@ -59,11 +69,11 @@ keep this section short.
 | ID | Item | Source | Batch | Status |
 |---|---|---|---|---|
 | C1 | Sandbox symlink-following write paths → arbitrary-path, arbitrary-content write as root (worker) | review C1 | R1 | fixed — R-phase 1 (`7b091f8`) |
-| H1 | Worker container is host-root-equivalent (docker socket, no compensating restrictions) | review H1 | R1 | open |
+| H1 | Worker container is host-root-equivalent (docker socket, no compensating restrictions) | review H1 | R1 | fixed — R-phase 2 |
 | M1 | Concurrent curation submissions race → statement permanently locked out of curation | review M1 | R2 | open |
 | M2 | Submitted program can forge `.etime`/`.peakmem` → timing-score fraud / TLE bypass | review M2 | R2 | open |
 | M7 | Worker judges with the statement's current language/io_mode, not the submission's recorded one | review M7 | R2 | open |
-| M3 | Documented `openssl rand -base64 32` breaks `DATABASE_URL` ~50% of the time | review M3 | — | fixed doc-side (`cbb1933`: hex) |
+| M3 | Documented `openssl rand -base64 32` breaks `DATABASE_URL` ~50% of the time | review M3 | — | fixed doc-side (`cbb1933`: hex; `.env.example` completed in R-phase 2) |
 | M4 | `make e2e` seeds a publicly-known ADMIN into the production stack; persists across `deploy-down` | review M4 | R3 | open |
 | M5 | `backup.sh` writes backup artifacts world-readable (644) | review M5 | R3 | open |
 | M6 | `.dockerignore` does not exclude `backups/` — real DB dumps enter the build context | review M6 | R3 | open |
@@ -75,6 +85,9 @@ keep this section short.
 | L-NEW-2 | `safepath::chown_sandbox` comment claims chown doesn't follow symlinks (it does; lchown doesn't) — switch to `lchown` or correct the comment | R-phase 1 review | — | open |
 | L-NEW-4 | Heartbeat write (`queue.rs`) unguarded — pre-existing, outside staging scope; low exploitability | R-phase 1 review | — | open — triage (fix vs won't-fix) |
 | L-NEW-3 | PROGRESS gate-run line stale (tracker drift) | R-phase 1 review | — | fixed in R-phase 1 record |
+| R2-NEW-1 | CI boundary guard pins the ACL env + socket-mount location, but not the vendored template / worker hardening set / host-equivalence escapes (current state verified clean — drift protection) | post-R2 re-review | — | open — extend the CI `compose` guard + pin the template hash |
+| R2-NEW-2 | SECURITY.md §1/§7.1 describe IMAGES/VOLUMES grants ("pull/inspect", "inspect") narrower than the prefix-wide ACL actually grants (CONTAINERS ceiling already disclosed/accepted) | post-R2 re-review | — | open — one-sentence security-model precision fix |
+| R2-NEW-3 | Upgrade note's `docker volume rm prepass-staging` fails verbatim on a running ≤0.2.x stack (volume in use) — the down → rm → up sequence is not spelled out | post-R2 re-review | — | open — doc sequence fix |
 | L19 | Reference-solution endpoint public (UI spoiler gate is UX, not access control) | review L19 | — | by design — D-001 (SECURITY.md risk 9) |
 | L20 | Access token in localStorage (XSS-impact amplifier) | review L20 | — | accepted trade-off — D-002 (SECURITY.md risk 10) |
 | F1 | `PATCH /api/me` current-password throttling (needs a design decision first: failure-only counting, rate-limit key, lockout-DoS) | phase 22 carry-over | R5 | open |
@@ -82,11 +95,12 @@ keep this section short.
 | F3 | Seed exists-check → insert non-atomic; apps/e2e package version 0.0.0 | phase 33 polish | R5 | open |
 
 Batches R1–R5 refer to the review-remediation wave (plan file in-progress —
-see Current state): R1 = C1+H1 · R2 = M1,M2,M7 · R3 = M4–M6,M8,M9 · R4 =
-L-triage · R5 = carry-overs. Batch "—" items come from the R-phase 1 review
-(`docs/reviews/2026-12-r-phase-1-review.md`) and await triage. Tick items +
-note the fix commit in the same commit; a "won't fix" becomes a DECISIONS.md
-entry, not silence.
+see Current state): R1 = C1+H1 (both done) · R2 = M1,M2,M7 · R3 = M4–M6,M8,
+M9 · R4 = L-triage · R5 = carry-overs. Batch "—" items come from the R-phase
+1 review (`docs/reviews/2026-12-r-phase-1-review.md`) and the post-R2
+security re-review (`docs/reviews/2026-12-post-r2-security-review.md`) and
+await triage. Tick items + note the fix commit in the same commit; a
+"won't fix" becomes a DECISIONS.md entry, not silence.
 
 ## Blockers
 
@@ -96,6 +110,25 @@ entry, not silence.
 
 Newest first, 1–3 lines each.
 
+- 2026-12-11 — R-phase 2 (H1): worker container hardening + scoped socket
+  proxy (D-011 Option A) — `socket-proxy` service holds the socket (pinned
+  Tecnativa base; explicit ACL grant/deny; vendored template 10m→2h wait
+  timeouts for the 1h subtask cap); worker non-root uid/gid 1000 +
+  read_only/tmpfs/cap_drop ALL/limits; CI `compose` job: H1 boundary guard.
+  Recorded demo: `make deploy-up` (5/5 healthy; proxy Healthy before worker)
+  → `make smoke`: submission 3d9b692d → **scored 100%, 0 wrong** (1207 ms,
+  API → Redis → worker-via-proxy → sandbox → verdict); ACL probes from
+  inside the worker: /_ping + /containers 200, /networks + POST /build +
+  /secrets 403; no socket file in the worker; `docker inspect` confirms the
+  hardening applies (uid 1000, read_only, CapDrop ALL, 1g/512pids/2cpu).
+  Post-R2 security re-review (`docs/reviews/2026-12-post-r2-security-
+  review.md`): findings, none blocking — 3 LOW queued (R2-NEW-1/2/3); C1+H1
+  both closed. Gates: check ✓ (595 rust + 177 web), test-judging ✓ (160).
+  Gotcha: on OrbStack the daemon can't see container-written volume files at
+  their `_data` path → the explicit seccomp profile takes the documented
+  intentional fallback on this machine (CI's Linux jobs verify the
+  explicit-profile path). Next: R3 (M1). Drive-by: `.env.example` M3 drift
+  (hex) + stale safepath root comments corrected.
 - 2026-12-11 — Split the orchestrator skill into role-pure skills
   (D-013 refinement): `prepass-orchestrator` = whole-plan driving only; new
   `prepass-workflow-agent` = one-phase execution only (return contract lives
