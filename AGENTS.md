@@ -40,6 +40,7 @@ I/O modes: **stdin/stdout and file-based**.
 ├── docs/PLAN.md              # product design (source of truth)
 ├── apps/
 │   ├── api/                  # Rust + axum API server
+│   ├── e2e/                  # Playwright browser E2E suite (phase 15)
 │   ├── web/                  # SvelteKit frontend
 │   └── worker/               # judge workers
 ├── packages/                 # shared types (Rust crates / TS types if needed)

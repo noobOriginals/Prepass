@@ -332,6 +332,22 @@ Honest list — what this design does **not** protect against:
    unadvisored dependency can still be malicious). The Phase 34 security
    review ran the full gate suite (audit green — only the tracked
    chrono-unmaintained warning, §8) and the authz/leak-scan artifacts above.
+9. **The reference-solution endpoint is PUBLIC by design.**
+   `GET /api/statements/{slug}/reference-solution` requires no authentication
+   and has no rate limit — the results-page spoiler (explicit prompt +
+   warning) is a **UX gate, not an access boundary** (the documented Phase 5
+   product decision). Anyone can script-fetch the reference solutions of all
+   published statements. Recorded so this is not re-litigated as a bug: if
+   gating is ever wanted, require auth + rate limiting — a `confirm()` dialog
+   is not one.
+10. **The access token lives in `localStorage`.** A future XSS would yield
+    the token until expiry or revocation. Accepted trade-off (recorded
+    decision): the token travels header-only — never in URLs, no cookies, so
+    no CSRF surface — the XSS blast radius is bounded by the verified
+    sanitizer + the hash-based CSP (`docs/DEPLOY.md` §4), and sessions are
+    revocable per user (`users.auth_version`: password change / admin reset
+    invalidates every outstanding token). An httpOnly-cookie + CSRF-token
+    session is the upgrade path if the threat model changes.
 
 ## 8. Dependency audits & supply chain
 

@@ -5,9 +5,10 @@ upload a single-file program, Prepass compiles/runs it against the hidden
 subtasks, and returns an aggregate score based on output correctness, time
 performance, and memory usage.
 
-> Status: v2 roadmap shipped (phases 0–33; the phase-34 security review is the
-> last step). See `docs/PLAN.md` for the product design (§9: the v2 roadmap),
-> `AGENTS.md` for the implementation plan, and `CHANGELOG.md` for releases.
+> Status: **v0.2.0** — the full roadmap (phases 0–34) is complete, including
+> the phase-34 security review & final verification. See `docs/PLAN.md` for
+> the product design (§9: the v2 roadmap), `AGENTS.md` for the implementation
+> plan, and `CHANGELOG.md` for releases.
 
 ## Stack
 
@@ -43,6 +44,7 @@ The UI foundation (Phase 13) lives in the web app:
 ```
 apps/
   api/      # Rust + axum API server   (crate: prepass-api)
+  e2e/      # Playwright browser tests (against the production stack)
   web/      # SvelteKit frontend        (package: web)
   worker/   # Judge worker              (crate: prepass-worker)
 docs/       # product design (PLAN.md — source of truth), deployment guide,

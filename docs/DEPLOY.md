@@ -4,6 +4,28 @@ This guide covers deploying Prepass to a fresh self-hosted VM (single-node,
 Docker Compose). It is written for a single Docker host — the sandbox does not
 support remote daemons.
 
+**New here?** [§3 First deployment](#3-first-deployment) walks you through a
+complete first deploy end to end in seven steps: configure → start → verify →
+first admin → optional starter content → smoke test. Everything from §4 on is
+reference material and day-2 operations — consult it when you need it, not
+before.
+
+## Contents
+
+1. [What you get](#1-what-you-get)
+2. [Prerequisites](#2-prerequisites)
+3. [First deployment](#3-first-deployment) — **start here**
+4. [Configuration](#4-configuration)
+5. [Sandbox image pinning](#5-sandbox-image-pinning)
+6. [Health checks & graceful degradation](#6-health-checks--graceful-degradation)
+7. [Verifying the deployment](#7-verifying-the-deployment)
+8. [Backups & restore](#8-backups--restore)
+9. [Going public: reverse proxy](#9-going-public-reverse-proxy)
+10. [Rotating the JWT secret](#10-rotating-the-jwt-secret)
+11. [Resource planning](#11-resource-planning)
+12. [Upgrade & rollback](#12-upgrade--rollback)
+13. [Operations cheat sheet](#13-operations-cheat-sheet)
+
 ## 1. What you get
 
 | Service | Role |
@@ -11,7 +33,7 @@ support remote daemons.
 | `postgres` | Metadata store (users, statements, submissions, results). Named volume. |
 | `redis` | Judging queue (list). Named volume. |
 | `api` | Rust+axum API — serves the JSON API **and** the built SvelteKit SPA at `/`. Published on `${WEB_PORT:-8080}` on `127.0.0.1` (loopback) by default. |
-| `worker` | Rust judge worker — BRPOPs jobs, runs each subtask in a pinned sandbox container. Needs the host docker socket. |
+| `worker` | Rust judge worker — claims jobs from the queue with `BLMOVE` (into a processing list), runs each subtask in a pinned sandbox container. Needs the host docker socket. |
 | `migrate` | One-shot SQL migrations (runs automatically before `api`/`worker` start). |
 
 The frontend is **not** served by a separate container — the API serves the
@@ -23,56 +45,99 @@ built SPA, so the public origin is the API itself (one port, no gateway).
 - One host-side directory where the **host docker socket** will live (standard: `/var/run/docker.sock`).
 - ~2 GB free disk for sandbox images (python / gcc / temurin / rust / golang) plus your data.
 - 4 GB+ RAM recommended (sandbox limits are per-run, not host-sized).
+- **x86_64 host**: the worker image ships a static **x86_64** Docker CLI. On
+  arm64 (e.g. Apple Silicon VMs) download the matching CLI tgz or install it
+  from the daemon's package manager (the note in `docker/worker.Dockerfile`
+  marks the spot); the sandbox images themselves are multi-arch.
 
-## 3. Deploy
+## 3. First deployment
+
+The straight path, in order: **configure → start → verify → first admin →
+(optional) starter content → smoke test.** On a fresh VM this takes about
+15–30 minutes; most of it is the first image build.
+
+The whole path in five commands — every one is explained in the steps below,
+so don't run them blind (step 2 in particular):
 
 ```sh
-git clone <repo> && cd Prepass
+git clone https://github.com/noobOriginals/Prepass.git && cd Prepass
 cp deploy/.env.example deploy/.env
-$EDITOR deploy/.env   # set JWT_SECRET + POSTGRES_PASSWORD (required)
-make deploy-up        # or: docker compose -f deploy/docker-compose.yml up -d --build
+$EDITOR deploy/.env                                        # the two required secrets — step 2
+make deploy-up                                             # build + start the whole stack
+SEED_ADMIN_PASSWORD='<strong-password>' make deploy-seed   # the first admin
 ```
 
-`make deploy-up` builds both production images (api = frontend build + Rust binaries;
-worker = Rust binary + static docker CLI) and starts everything. The `migrate`
-service applies SQL migrations before the API and worker start. To re-run it
-manually: `make deploy-migrate`.
+### Step 1 — Get the code
 
-Check the stack:
+```sh
+git clone https://github.com/noobOriginals/Prepass.git && cd Prepass
+```
+
+### Step 2 — Create the configuration
+
+```sh
+cp deploy/.env.example deploy/.env
+$EDITOR deploy/.env
+```
+
+Two variables are **required**; everything else in the file has a working
+default (the full reference is §4):
+
+```sh
+POSTGRES_PASSWORD=<generated>   # generate: openssl rand -hex 32
+JWT_SECRET=<generated>          # generate: openssl rand -base64 48
+```
+
+- Use **hex** for `POSTGRES_PASSWORD`, not base64: compose interpolates it
+  raw into the database connection string (no URL-encoding anywhere), and a
+  base64 secret contains `/` roughly half the time — which breaks the
+  connection string. That single character choice is ~50% of all first-deploy
+  failures (§4 has the detail).
+- `deploy/.env` is gitignored — never commit it. On a multi-user host keep it
+  owner-only: `chmod 600 deploy/.env`.
+
+### Step 3 — Start the stack
+
+```sh
+make deploy-up
+```
+
+What this does, in order: builds the two production images (api = frontend
+build + Rust binaries; worker = Rust binary + static docker CLI), applies all
+SQL migrations (the one-shot `migrate` service), then starts `postgres`,
+`redis`, `api` and `worker`. The first build takes a few minutes; later runs
+reuse cached layers. If anything looks wrong, the logs are the first stop:
+`make deploy-logs`. (To re-run the migrations manually later:
+`make deploy-migrate`.)
+
+No-make equivalent: `docker compose -f deploy/docker-compose.yml up -d --build`.
+
+### Step 4 — Verify it is up
 
 ```sh
 docker compose -f deploy/docker-compose.yml ps
 curl -fsS http://127.0.0.1:8080/health/ready
 ```
 
-`/health/ready` returns `{"status":"ok","checks":{"database":"ok","redis":"ok"}}`.
+`ps` should show `postgres` and `redis` healthy, `migrate` exited (0 — it
+already ran), `api` healthy (it may say "starting" for up to ~30 s after a
+fresh start) and `worker` running. The `curl` must return:
 
-### Expose it
-
-The API publishes on `127.0.0.1:${WEB_PORT:-8080}` by default. To put it behind a
-reverse proxy (recommended — TLS termination, real rate limiting, auth for /admin):
-
-- Point your proxy at `127.0.0.1:${WEB_PORT}`; or
-- change the port mapping in `deploy/docker-compose.yml` and add the host binding.
-
-Do **not** expose the API directly without a proxy. The app is designed for
-private/self-hosted use; a public deployment needs a proxy (TLS + rate limiting).
-
-Sample reverse-proxy configs live in `deploy/examples/` — a Caddyfile
-(automatic HTTPS) and an nginx server block (certbot TLS paths, upload-cap
-matching). They are documented samples, not wired into compose — see §9.
-
-### First admin
-
-Create the seed admin once the stack is up (run against the DEPLOYED database —
-**not** the dev one):
-
-```sh
-docker compose -f deploy/docker-compose.yml exec postgres psql -U prepass -d prepass -c \
-  "SELECT count(*) FROM users"
+```json
+{"status":"ok","checks":{"database":"ok","redis":"ok"}}
 ```
 
-Then seed the first admin **inside the deployed stack**:
+Then open the app. The API serves the web UI at `/` — but only on the VM's
+loopback interface, by design:
+
+- **On the VM itself:** open <http://127.0.0.1:8080/>.
+- **From your own machine:** tunnel it — `ssh -L 8080:127.0.0.1:8080 <user>@<vm>`
+  — then open <http://127.0.0.1:8080/>.
+
+To make the site reachable from the internet (TLS, a real domain) put a
+reverse proxy in front — §9. Do **not** expose the API directly without one.
+
+### Step 5 — Create the first admin
 
 ```sh
 SEED_ADMIN_PASSWORD='<strong-password>' make deploy-seed
@@ -80,30 +145,39 @@ SEED_ADMIN_PASSWORD='<strong-password>' make deploy-seed
 SEED_ADMIN_EMAIL='you@example.com' SEED_ADMIN_PASSWORD='<strong-password>' make deploy-seed
 ```
 
-`make deploy-seed` runs the `seed` binary in a one-shot container on the
-production network against the deployed Postgres — the same image, same
-`DATABASE_URL` as the api service. It refuses to run without
-`SEED_ADMIN_PASSWORD` (production fail-fast guard), and it overwrites any
-existing admin's password, so run it once and keep the password strong.
+Sign in at `/login` with that email + password. This account is the instance
+admin — user management, rate limits, the curation inbox (`/admin`).
 
-Do **not** seed from the host with `cargo run ... --bin seed`: the production
-Postgres does not publish a host port (loopback-only design — the API is the
-only exposed service), so `127.0.0.1:5432` on the host is nothing (or worse,
-the *dev* stack's database, if you have both running). Host-side seeding
-against the deployed database is not supported — use `make deploy-seed`.
+How it works and what to watch:
 
-(The seeded admin handle/role gives you a curator/admin for the admin UI. Keep
-`SEED_ADMIN_PASSWORD` strong and change it after first sign-in.)
+- `make deploy-seed` runs the `seed` binary as a one-shot container on the
+  production network against the **deployed** Postgres — the same image, same
+  `DATABASE_URL` as the api service. It refuses to run without
+  `SEED_ADMIN_PASSWORD` (production fail-fast guard).
+- **It overwrites any existing admin's password** — so run it once, on your
+  fresh stack, and keep the password strong. If you suspect the deployed
+  database is not the fresh one you think (e.g. a dev stack is also running
+  on this host), check first:
+  `docker compose -f deploy/docker-compose.yml exec postgres psql -U prepass -d prepass -c "SELECT count(*) FROM users"`
+  — a count above 0 on a "fresh" deploy means something already seeded it.
+- Change the seed password after your first sign-in (account settings); the
+  change invalidates every outstanding session, which is the point.
+- Do **not** seed from the host with `cargo run ... --bin seed`: the
+  production Postgres does not publish a host port (loopback-only design —
+  the API is the only exposed service), so `127.0.0.1:5432` on the host is
+  nothing (or worse, the *dev* stack's database, if you have both running).
+  Host-side seeding against the deployed database is not supported — use
+  `make deploy-seed`.
 
-### Optional: first-run content
+### Step 6 (optional, recommended) — Seed starter content
 
-A fresh deploy is an empty site. The optional content seed populates it so it
-**feels complete** the moment you open it — eight published starter statements
-covering every comparison mode (exact, numeric tolerance, unordered lines,
-file diff, custom evaluator), both I/O modes (stdin + files) and all six
-supported languages, each with an example + hidden subtasks, a verified
-reference solution, tags and a difficulty — plus the official **"Starter
-pack"** collection (public, admin-owned) linking them in learning order:
+A fresh deploy is an empty site. The content seed makes it **feel complete**
+the moment you open it: eight published starter statements covering every
+comparison mode (exact, numeric tolerance, unordered lines, file diff, custom
+evaluator), both I/O modes (stdin + files) and all six supported languages —
+each with an example + hidden subtasks, a verified reference solution, tags
+and a difficulty — plus the official **"Starter pack"** collection (public,
+admin-owned) linking them in learning order:
 
 ```sh
 make deploy-seed-content
@@ -113,10 +187,9 @@ SEED_ADMIN_EMAIL='you@example.com' make deploy-seed-content
 
 Requirements + behavior:
 
-- **Run `make deploy-seed` first** — the content is authored by the seeded
-  admin (looked up by `SEED_ADMIN_EMAIL`, default `admin@prepass.local`).
-  Without that user the seed refuses with a clear error (never a fallback
-  author).
+- **Run step 5 first** — the content is authored by the seeded admin (looked
+  up by `SEED_ADMIN_EMAIL`, default `admin@prepass.local`). Without that user
+  the seed refuses with a clear error (never a fallback author).
 - **Idempotent by slug (skip-if-exists)** — re-running never duplicates and
   never overwrites: statements whose slug already exists are left alone (so
   owner edits to seeded content survive a re-seed), the collection is reused
@@ -126,10 +199,41 @@ Requirements + behavior:
   curator-verified) and pass the same authoring validation + quality lint the
   publish gate runs; their reference solutions were verified against the
   judge's exact pinned toolchains.
-- Same execution shape as `deploy-seed`: a one-shot container on the
-  production network against the deployed Postgres — do NOT run it from the
-  host against the deployed database (the production Postgres does not publish
-  a host port; see the warning above).
+- Same execution shape as step 5: a one-shot container on the production
+  network against the deployed Postgres — do NOT run it from the host against
+  the deployed database (see the step-5 warning).
+
+### Step 7 (recommended) — Smoke-test the deployment
+
+```sh
+make smoke
+```
+
+Exercises the full loop against the deployed stack — register → create
+statement → publish → upload a trivial solution → judge → results must reach
+100%. The first run pulls the pinned Python sandbox image on demand, so give
+it a minute. What the run leaves behind (a test user + statement, no
+cleanup): §7.
+
+### Done — the checklist
+
+- [ ] `curl -fsS http://127.0.0.1:8080/health/ready` returns `"status":"ok"`.
+- [ ] You can sign in at `/login` with the step-5 admin.
+- [ ] (If you seeded content) the starter statements show under `/statements`.
+- [ ] `make smoke` passes.
+- [ ] The seed admin password was changed after first sign-in.
+
+### Where next
+
+| You want to… | Go to |
+|---|---|
+| understand/tune every setting | §4 Configuration |
+| make the site public (TLS + proxy) | §9 Going public |
+| verify like CI does (browser suite) | §7 Verifying the deployment |
+| set up backups before real use | §8 Backups & restore |
+| plan host sizing | §11 Resource planning |
+| upgrade later | §12 Upgrade & rollback |
+| day-2 commands at a glance | §13 Operations cheat sheet |
 
 ## 4. Configuration
 
@@ -138,7 +242,7 @@ Key decisions:
 
 | Variable | What it does |
 |---|---|
-| `POSTGRES_PASSWORD` / `JWT_SECRET` | **Required.** Database password + JWT signing secret. Generate with `openssl rand -base64 48`. |
+| `POSTGRES_PASSWORD` / `JWT_SECRET` | **Required.** Database password + JWT signing secret. Generate with `openssl rand -hex 32` (password) / `openssl rand -base64 48` (JWT secret). The password is interpolated raw into `DATABASE_URL` (no URL-encoding anywhere), so it must stay URL-safe — a base64 password contains `/` roughly half the time and makes the stack fail to parse its connection string. `JWT_SECRET` is not a URL component; base64 is fine there. |
 | `WEB_PORT` | Loopback port the API is published on (default 8080). |
 | `ENVIRONMENT=production` | Set by the compose file. Turns on fail-fast guards: weak/default JWT secrets abort startup. |
 | `STAGING_VOLUME` | `prepass-staging` (compose-managed). The host mountpoint is resolved via `docker volume inspect` — no host path is baked into the image or compose file. |
@@ -166,11 +270,15 @@ The CSP's `script-src` is **hash-based** when the API serves a built SPA: at
 startup, every inline `<script>` in `STATIC_DIR/index.html` (the theme
 bootstrap + the SvelteKit boot script — two scripts as of Phase 13) is hashed
 and served as `script-src 'self' 'sha256-…' …` — `'unsafe-inline'` is dropped.
-Hashes cover the entity-decoded script text (what browsers actually parse);
-the decoder handles the five common named entities plus numeric references —
-everything the current inline scripts contain (the boot script is
-machine-generated; the theme bootstrap is hand-written but entity-free). Rebuild the frontend and restart the API after any change to the
-built app; the hashes are recomputed at startup.
+Hashes cover the entity-decoded script text (the decoder handles the five
+common named entities plus numeric references — everything the current inline
+scripts could contain). Per the HTML spec `<script>` is a raw-text element —
+browsers do **not** decode character references inside it — and the current
+inline scripts (the machine-generated boot script, the hand-written but
+entity-free theme bootstrap) contain none, so for every script that ships the
+decoded text is byte-identical to the raw text. Rebuild the frontend and
+restart the API after any change to the built app; the hashes are recomputed
+at startup.
 
 Fallback (deliberate, logged as a warning): when `STATIC_DIR` is unset,
 `index.html` is missing/unreadable, or no inline script can be extracted, the
@@ -273,11 +381,14 @@ visible consequences:
 
 ## 6. Health checks & graceful degradation
 
-- `GET /health` — liveness (process up). Used by the API's compose healthcheck.
+- `GET /health` — liveness (process up). Used by the API image's Dockerfile
+  `HEALTHCHECK`.
 - `GET /health/ready` — readiness: database reachable (Redis is reported, not
-  gated). Used by `deploy-up` healthchecks.
-- Worker liveness — the worker writes a heartbeat file (~1s); the compose
-  healthcheck fails the worker if the heartbeat is stale (>120s).
+  gated). Used by the `api` service's compose healthcheck — the gate
+  `deploy-up` effectively waits on.
+- Worker liveness — the worker writes a heartbeat file (~1s); the worker
+  image's `HEALTHCHECK` (`docker/healthcheck-worker.sh`) fails the container
+  if the heartbeat is stale (>120s).
 - **API stays up and browsable without Redis**: submissions 503 with a clear
   reason and the submission is marked `failed` with a reason (never stuck in `queued`).
 - **Worker restart (Phase 11)**: jobs are claimed with `BLMOVE` into a
@@ -305,11 +416,12 @@ operation) and the processing-list recovery above covers crashes.
   processes) pointed at the same Redis + Postgres + staging volume. All
   workers must share the same `REDIS_QUEUE`.
 - **Prefer graceful restarts**: `SIGTERM`/`SIGINT` stop claiming, finish and
-  ack in-flight jobs (bounded by the worker's drain timeout), then exit —
-  nothing is left to recover. Compose's default stop grace is 10 s; raise
-  `stop_grace_period` on the worker service if your typical job runs longer,
-  or accept that a longer job gets SIGKILLed and recovered at the next
-  startup (correct, but it burns an attempt).
+  ack in-flight jobs (bounded by the worker's drain timeout — 30 s), then
+  exit — nothing is left to recover. The compose file already raises the
+  worker's `stop_grace_period` to 35 s (drain + margin) over Docker's 10 s
+  default; raise it further if your typical job runs longer, or accept that
+  a longer job gets SIGKILLed and recovered at the next startup (correct,
+  but it burns an attempt).
 - **After a crash**: the next worker startup recovers the processing list —
   orphans are requeued (attempt+1) until `JUDGE_MAX_ATTEMPTS`, then failed
   with a reason. No manual re-enqueue is needed.
@@ -333,10 +445,13 @@ operation) and the processing-list recovery above covers crashes.
   (`TLE_TOLERANCE_MS` in `apps/worker/src/runner.rs`): a program sleeping
   *exactly* at its limit is not TLE; clearly-beyond runs are.
 
-## 7. Smoke test
+## 7. Verifying the deployment
 
-The deployment is verified by an end-to-end test. Before first use on a real VM
-(and after any upgrade):
+Two layers verify a deployment — the API-level smoke test (below) and the
+browser-level E2E suite (§7.1). Run the smoke test before first use on a real
+VM (and after any upgrade); the E2E suite adds full-UI regression coverage
+(its own stack-lifecycle caveats apply — read §7.1 before running it on a
+long-lived stack):
 
 ```sh
 make deploy-up
@@ -345,7 +460,11 @@ make smoke
 
 `scripts/smoke.sh` exercises register → create statement → publish → upload a
 trivial solution → judge → results: must reach 100% with all verdicts correct.
-It registers a fresh random user each run, so it is safe to re-run.
+It registers a fresh random user each run, so it is safe to re-run — but note
+the run leaves its test user + statement on the stack (no cleanup; they carry
+the plain `user` role and their own data only), so repeated runs accumulate
+harmless junk on a long-lived deployment. `down -v` resets if you want a clean
+slate.
 
 CI (`.github/workflows/ci.yml`) runs the same test on the main branch
 (`smoke` job) after build.
@@ -378,10 +497,16 @@ make e2e            # local + CI use the same entry point
 
 Details:
 
-- **Seeded admin** — the suite seeds a *dedicated* e2e admin
+- **Seeded admin — read this before running `make e2e` on a long-lived
+  stack.** The suite seeds a *dedicated* e2e admin
   (`e2e-admin@prepass.local`, throwaway password by default) so it never
-  touches a "real" admin account on a long-lived stack. Override with
-  `E2E_ADMIN_EMAIL` / `E2E_ADMIN_PASSWORD` (the specs read the same vars).
+  touches a "real" admin account. Both values are **public in this repo**, and
+  teardown keeps the named volumes — so the e2e admin **persists on any stack
+  where `make e2e` has run**, across restarts and `deploy-down`. Anyone who
+  has read the repo knows those credentials. On a stack with data you care
+  about: either override with `E2E_ADMIN_EMAIL` / `E2E_ADMIN_PASSWORD` (the
+  specs read the same vars), or reset the volumes (`down -v`) after the run.
+  Never run `make e2e` against a production stack without one of the two.
 - **Isolation** — every run registers its own users and creates
   run-unique statements/slugs; nothing shared is mutated. Re-runs are safe
   (the registration throttle is per-email, and every email is new).
@@ -531,10 +656,25 @@ redis is started explicitly — neither api nor worker declares `depends_on` on
 it). If the fresh stack should run the *same code version* as the backup,
 check out that commit before `deploy-up`.
 
-## 9. Reverse proxy examples
+## 9. Going public: reverse proxy
 
-`deploy/examples/` carries two **documented samples** (not wired into compose
-— adapt and run them yourself):
+The API publishes on `127.0.0.1:${WEB_PORT:-8080}` — reachable from the VM
+itself (and from SSH tunnels), nowhere else. That is deliberate: the app is
+designed for private/self-hosted use, and a public deployment needs a proxy
+in front for TLS termination, real rate limiting, and optionally an extra
+auth layer for `/admin`. Do **not** expose the API directly without one.
+
+Two ways to front it:
+
+- **Keep the loopback binding and point a proxy at it** (recommended —
+  nothing else changes): proxy `https://your-domain/` → `127.0.0.1:${WEB_PORT}`.
+- **Or change the binding** in `deploy/docker-compose.yml`: the `127.0.0.1:`
+  prefix on the api service's port mapping is what keeps it loopback-only —
+  change it (e.g. `"443:8080"`) or drop the prefix when behind a trusted
+  network.
+
+Sample configs live in `deploy/examples/` — two **documented samples** (not
+wired into compose — adapt and run them yourself):
 
 | File | What it is |
 |---|---|
@@ -655,8 +795,8 @@ its schema. Data persists in the named volumes; nothing in the compose file
 wipes it.
 
 **Do NOT run the dev stack and production stack against the same Postgres** —
-the dev compose (`docker/compose` at the repo root) uses its own database and
-volumes (project `prepass`); the production stack uses
+the dev compose (`docker-compose.yml` at the repo root) uses its own database
+and volumes (project `prepass`); the production stack uses
 `prepass-prod` with its own volumes. The two share nothing.
 
 ## 13. Operations cheat sheet
@@ -669,7 +809,7 @@ make backup DEST=./backups           # pg_dump + sources tar + manifest (§8.1)
 make restore DEST=./backups          # restore — explicit confirmation, never silent (§8.3)
 make verify-backup-roundtrip         # safe backup→restore fidelity proof (§8.4)
 docker compose -f deploy/docker-compose.yml logs api worker
-docker compose -f deploy/docker-compose.yml restart worker   # restart the judge (reaper marks in-flight failed)
+docker compose -f deploy/docker-compose.yml restart worker   # restart the judge (startup recovery requeues or fails in-flight jobs — §6)
 docker compose -f deploy/docker-compose.yml down              # stop (keeps data)
 docker compose -f deploy/docker-compose.yml down -v          # STOP + RESET (deletes all data — destructive)
 ```

@@ -83,12 +83,12 @@ documented audit ignores — libsqlite3-sys / rsa, optional backends never
 enabled); (3) the Phase 33 polish items (the non-atomic seed exists-check →
 insert, the apps/e2e package version).
 
-> **v2 roadmap (approved 2026-12-08):** phases 9–34 are planned and recorded in
+> **v2 roadmap (approved 2026-12-08):** phases 9–34 are recorded in
 > `docs/PLAN.md` §9 + `AGENTS.md` §4 — security & reliable judging infrastructure
 > (9–12), foundations/design/E2E/ops (13–16), content integrity & authoring
 > (17–23), curation v2 (24), community (25–27), competitive features (28–32),
-> release (33–34). Work them strictly in order; each phase is one commit with
-> its acceptance criteria verified via the make gates.
+> release (33–34). All are complete (see the table above); each phase was one
+> commit with its acceptance criteria verified via the make gates.
 
 ## Phase details
 
@@ -4179,8 +4179,8 @@ templates; the final docs pass.
 - **Wiring** — `make db-seed-content` (local) + `make deploy-seed-content`
   (the profile-gated `tools` `seed-content` compose service, same shape as
   `seed`; `SEED_ADMIN_EMAIL` passthrough; the api Dockerfile copies the
-  binary). Documented in the Makefile + DEPLOY.md §3 "Optional: first-run
-  content" (+ the §13 cheat sheet + the prerequisites image list) + the
+  binary). Documented in the Makefile + DEPLOY.md §3 (step 6 — first-run
+  content) (+ the §13 cheat sheet + the prerequisites image list) + the
   README quickstart/deployment sections.
 - **Release hygiene** — `CHANGELOG.md` (Keep a Changelog 1.1.0 — the
   DECISION, documented in the header: 0.1.0 = phases 0–8 per-phase entries;
