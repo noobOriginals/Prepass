@@ -52,13 +52,25 @@ blockers, recent sessions. Per-phase operational history is archived in
   23505 → the existing 409, statement `curation_status` flip guarded in the
   tx (`AND <> 'pending'` + rows_affected → rollback + 409). Race + drift +
   schema pins; `make check` ✓ (598 rust + 177 web); D-007 reviewer verdict
-  GOOD (independent re-run). Next step: R-phase 4 (M2 + M7 — unforgeable
-  timing captures; judge by submission language).
-- **Last gate run** (R-phase 3, 2026-12-11): lint ✓, test ✓ (598),
-  web-test ✓ (177), svelte-check ✓ — `make check` is the phase gate
-  (API/DB-only change; test-judging not run — R-phase 2's 160 ✓ stands).
-  Last FULL run: phase 34 — e2e ✓ (23/23), smoke ✓, audit ✓ (0 vulns; the
-  tracked chrono warning); e2e/smoke/audit not re-run per unit.
+  GOOD (independent re-run). **R-phase 4 (M2 + M7) done 2026-12-11**:
+  unforgeable timing captures + judge-by-submission-language. M2 landed as a
+  two-half guarantee after the D-007 reviewer showed `rm -f` alone is defeatable
+  (the program owns its run dir in production → `chmod . 0555` → both rm and
+  the write fail, so a planted 444 capture survives): wrapper-side UNCONDITIONAL
+  `rm -f` before each capture write + a reader-side owner-write tampering guard
+  (`capture_is_trusted` — symlink OR missing owner-write → `None` → fallback),
+  wrappers pin `umask 022` so fresh captures are always owner-writable. M7
+  stages/compiles/runs the submission against `submission.language` (io_mode
+  resolution untouched; check/generation keep `statement.language` — author-alone
+  pipelines). D-007 loop: 2 implement rounds (reviewer findings R4-1..R4-4 all
+  fixed), verdict GOOD; gates `make check` ✓ (605 rust + 177 web) +
+  `make test-judging` ✓ (167). Next step: R-phase 5 (M4 + M5 — e2e admin
+  opt-in; backup artifact permissions).
+- **Last gate run** (R-phase 4, 2026-12-11): `make check` ✓ (lint, test 605,
+  web-test 177, svelte-check 0 errors) + `make test-judging` ✓ (167 — the
+  worker/sandbox gate this phase changes; re-run independently by the D-007
+  reviewer). Last FULL run: phase 34 — e2e ✓ (23/23), smoke ✓, audit ✓
+  (0 vulns; the tracked chrono warning); e2e/smoke/audit not re-run per unit.
 - **Docs & workflow restructured** 2026-12-11: three-layer doc model (AGENTS.md
   / `.agents/skills/` / `docs/`), two work tracks, implementer/reviewer
   delegation loop — decisions D-005…D-010.
@@ -77,8 +89,8 @@ keep this section short.
 | C1 | Sandbox symlink-following write paths → arbitrary-path, arbitrary-content write as root (worker) | review C1 | R1 | fixed — R-phase 1 (`7b091f8`) |
 | H1 | Worker container is host-root-equivalent (docker socket, no compensating restrictions) | review H1 | R1 | fixed — R-phase 2 (`529335b`) |
 | M1 | Concurrent curation submissions race → statement permanently locked out of curation | review M1 | R2 | fixed — R-phase 3 (`1e740cb`) |
-| M2 | Submitted program can forge `.etime`/`.peakmem` → timing-score fraud / TLE bypass | review M2 | R2 | open |
-| M7 | Worker judges with the statement's current language/io_mode, not the submission's recorded one | review M7 | R2 | open |
+| M2 | Submitted program can forge `.etime`/`.peakmem` → timing-score fraud / TLE bypass | review M2 | R2 | fixed — R-phase 4 |
+| M7 | Worker judges with the statement's current language/io_mode, not the submission's recorded one | review M7 | R2 | fixed — R-phase 4 |
 | M3 | Documented `openssl rand -base64 32` breaks `DATABASE_URL` ~50% of the time | review M3 | — | fixed doc-side (`cbb1933`: hex; `.env.example` completed in R-phase 2) |
 | M4 | `make e2e` seeds a publicly-known ADMIN into the production stack; persists across `deploy-down` | review M4 | R3 | open |
 | M5 | `backup.sh` writes backup artifacts world-readable (644) | review M5 | R3 | open |
@@ -94,6 +106,7 @@ keep this section short.
 | R2-NEW-1 | CI boundary guard pins the ACL env + socket-mount location, but not the vendored template / worker hardening set / host-equivalence escapes (current state verified clean — drift protection) | post-R2 re-review | — | open — extend the CI `compose` guard + pin the template hash |
 | R2-NEW-2 | SECURITY.md §1/§7.1 describe IMAGES/VOLUMES grants ("pull/inspect", "inspect") narrower than the prefix-wide ACL actually grants (CONTAINERS ceiling already disclosed/accepted) | post-R2 re-review | — | open — one-sentence security-model precision fix |
 | R2-NEW-3 | Upgrade note's `docker volume rm prepass-staging` fails verbatim on a running ≤0.2.x stack (volume in use) — the down → rm → up sequence is not spelled out | post-R2 re-review | — | open — doc sequence fix |
+| R4-NEW-1 | `capture_is_trusted` accepts non-regular files — a FIFO planted as `.etime`/`.peakmem` (dir-locked run, production only) blocks `read_to_string` → judging-thread hang (availability, not forgery) | R-phase 4 review | — | open — one-liner: add `meta.is_file()` to `capture_is_trusted` (reviewer-suggested; pre-existing sliver, narrowed — not introduced — by R-phase 4) |
 | L19 | Reference-solution endpoint public (UI spoiler gate is UX, not access control) | review L19 | — | by design — D-001 (SECURITY.md risk 9) |
 | L20 | Access token in localStorage (XSS-impact amplifier) | review L20 | — | accepted trade-off — D-002 (SECURITY.md risk 10) |
 | F1 | `PATCH /api/me` current-password throttling (needs a design decision first: failure-only counting, rate-limit key, lockout-DoS) | phase 22 carry-over | R5 | open |
@@ -101,13 +114,13 @@ keep this section short.
 | F3 | Seed exists-check → insert non-atomic; apps/e2e package version 0.0.0 | phase 33 polish | R5 | open |
 
 Batches R1–R5 refer to the review-remediation wave (plan file in-progress —
-see Current state): R1 = C1+H1 (both done) · R2 = M1,M2,M7 (M1 done) ·
+see Current state): R1 = C1+H1 (both done) · R2 = M1,M2,M7 (all done) ·
 R3 = M4–M6,M8,M9 · R4 = L-triage · R5 = carry-overs. Batch "—" items come
-from the R-phase 1 review (`docs/reviews/2026-12-r-phase-1-review.md`) and
+from the R-phase 1 review (`docs/reviews/2026-12-r-phase-1-review.md`),
 the post-R2 security re-review
-(`docs/reviews/2026-12-post-r2-security-review.md`) and await triage. Tick
-items + note the fix commit in the same commit; a "won't fix" becomes a
-DECISIONS.md entry, not silence.
+(`docs/reviews/2026-12-post-r2-security-review.md`), and the R-phase 4 D-007
+review (R4-NEW-1) and await triage. Tick items + note the fix commit in the
+same commit; a "won't fix" becomes a DECISIONS.md entry, not silence.
 
 ## Blockers
 
@@ -117,6 +130,24 @@ DECISIONS.md entry, not silence.
 
 Newest first, 1–3 lines each.
 
+- 2026-12-11 — R-phase 4 (M2 + M7): unforgeable timing captures +
+  judge-by-submission-language. M2 is a two-half guarantee: wrapper-side
+  UNCONDITIONAL `rm -f` before each capture write (`.etime` at the front of
+  the timing line, outside the `_t0/_t1` guard; `.peakmem` before the probe
+  loop, NOT inside the cgroup-readable branch — under runsc no cgroup file is
+  readable at all) + a reader-side owner-write tampering guard
+  `capture_is_trusted` (symlink OR missing owner-write → `None` → fallback),
+  wrappers pin `umask 022`. The D-007 reviewer caught a dir-lock bypass
+  (`rm -f` alone is defeatable — the program owns its run dir in production →
+  `chmod . 0555`) and a runsc `.peakmem` hole; both fixed (findings
+  R4-1..R4-4, 2 implement rounds, verdict GOOD). M7: the submission path
+  stages/compiles/runs against `submission.language` (io_mode resolution
+  untouched; check/generation keep `statement.language` — author-alone). Pins:
+  `forged_captures.rs` (3) + `submission_language.rs` (1) + 3 unit pins;
+  hard-kill TLE preserved (timing.rs 3/3). Gates: `make check` ✓ (605 rust +
+  177 web) + `make test-judging` ✓ (167) — reviewer re-ran both. Follow-up
+  queued: R4-NEW-1 (`capture_is_trusted` `meta.is_file()` FIFO-sliver
+  one-liner). Next: R5 (M4+M5).
 - 2026-12-11 — R-phase 3 (M1): curation race backstop — partial unique index
   `curation_requests_one_pending_per_statement_uniq` (migration 0019;
   defensive pre-check fails loudly on legacy duplicate pendings — no

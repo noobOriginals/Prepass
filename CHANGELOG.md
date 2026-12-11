@@ -37,6 +37,16 @@ better curation, community, competitive programming, and the security track.
   requests — a new partial unique index (`WHERE decision = 'pending'`)
   makes the loser of the race get the usual 409 — and a statement can no
   longer be permanently locked out of curation by a double-click.
+- **Timing-score fraud is closed** (review finding M2): a submission can no
+  longer forge its measured runtime or peak memory — by pre-creating a
+  read-only capture file — to score as instant or under-report memory. The
+  judge now guarantees a forged capture is never read, so timing and
+  time-limit verdicts always reflect the real measured run. (The hard memory
+  gate was already enforced by the sandbox cgroup.)
+- **Submissions are judged in the language they were written in** (review
+  finding M7): editing a statement's language while its submissions sit in the
+  queue no longer corrupts those results — each submission is staged, compiled,
+  and run under the language recorded on the submission itself.
 
 ## [0.2.0] — 2026-12-10
 

@@ -739,8 +739,24 @@ pub async fn process_submission_with_attempt(
     )
     .await?;
     // ---- stage + compile phase (skip for python) ----
-    let (prepared, compile_failure) =
-        prepare_and_compile(config, &staging, statement.language, &source, submission_id).await?;
+    // M7: stage/compile against the language RECORDED ON THE SUBMISSION, not
+    // the statement's CURRENT language. The statement's language is
+    // author-editable via PUT while submissions sit in the queue (realistic
+    // with a backlog), and judging a queued submission under the NEW
+    // language's pipeline (e.g. a `.py` source staged as `solution.cpp` and
+    // compiled with g++) silently corrupts the result. `submission.language`
+    // is the language the source was actually written in. (The author-alone
+    // pipelines — check.rs / generation.rs — validate/generate the
+    // statement's OWN solutions, where `statement.language` is correct and
+    // stays.)
+    let (prepared, compile_failure) = prepare_and_compile(
+        config,
+        &staging,
+        submission.language,
+        &source,
+        submission_id,
+    )
+    .await?;
     // R-phase 1: the ctx carries the prepared payload — every per-subtask
     // run dir receives the source + artifacts through guarded writes.
     let ctx = RunCtx {
@@ -774,6 +790,9 @@ pub async fn process_submission_with_attempt(
 
     let mut parts: Vec<(f64, f64)> = Vec::new(); // (weight, score 0..100)
     for st in &graded {
+        // io_mode stays resolved per-subtask/statement EXACTLY as before —
+        // the worker's SubmissionRecord carries no io_mode and the M7 fix
+        // is language-only (do not invent an io_mode field on submissions).
         let effective_io = st.io_mode.unwrap_or(statement.io_mode);
         let score_pct = run_subtask(
             &ctx,
@@ -781,7 +800,10 @@ pub async fn process_submission_with_attempt(
             run_id,
             st,
             effective_io,
-            statement.language,
+            // M7: run with the submission's recorded language (same reasoning
+            // as the compile call above) — the launch command/toolchain must
+            // match the source that was actually written.
+            submission.language,
             java_class.as_deref(),
         )
         .await?;
@@ -1428,9 +1450,12 @@ async fn run_custom_evaluator(
     let wrapper = {
         let peak_probe = peak_probe();
         // R-phase 1: /work IS the evaluator's staging dir — the submission/
-        // expected trees and the captures sit at its root.
+        // expected trees and the captures sit at its root. `umask 022` —
+        // the same R4-3 pin as the run wrapper: the shared probe's fresh
+        // `.peakmem` stays owner-writable (0644) for the reader-side mode
+        // guard.
         format!(
-        "set +e\nulimit -f 16384\ncd /work\npython3 ./evaluator.py /work/submission /work/expected > ./stdout.txt 2> ./stderr.txt\nrc=$?\n{peak_probe}\nexit $rc"
+        "set +e\numask 022\nulimit -f 16384\ncd /work\npython3 ./evaluator.py /work/submission /work/expected > ./stdout.txt 2> ./stderr.txt\nrc=$?\n{peak_probe}\nexit $rc"
         )
     };
     let eval_name = container_name(ctx.name_seed, "eval", pos);
@@ -1502,13 +1527,42 @@ fn run_wrapper(io: IoMode, launch: &str) -> String {
     // isolation) — the wrapper works at its root; there is no shared
     // `/work/sub/<pos>` tree for the program to rename aside anymore.
     let up = uptime_ms_fn();
-    let timing = "if [ -n \"$_t0\" ] && [ -n \"$_t1\" ]; then echo $(( _t1 - _t0 )) > ./.etime; fi";
+    // M2/R4-2: `rm -f` is UNCONDITIONAL — the FRONT of the timing line,
+    // OUTSIDE the `_t0/_t1` guard, so it runs even when the measurement
+    // failed (`up_ms` error) and the write is skipped: a planted `.etime`
+    // must not survive a skipped write either (the capture then stays
+    // absent → `None` → wall-time fallback). Why `rm -f` ALONE still does
+    // not achieve "a forged value is never read" (R4-3): the program runs
+    // as uid 1000 AND — in production — OWNS its run dir (chown 1000:1000
+    // — safepath::prepare_run_dir; `--user 1000:1000` — docker), so it can
+    // revoke its own write permission (`chmod . 0555`; owner chmod always
+    // succeeds and chmod is seccomp-allowed). Unlink needs `w` on the
+    // DIRECTORY regardless of the file's mode/ownership — under a locked
+    // dir the wrapper's `rm -f` fails with EACCES and a planted capture
+    // SURVIVES. The guarantee is therefore closed READER-SIDE: captures
+    // without OWNER-WRITE are rejected as tampering (docker's
+    // `capture_is_trusted` — M2/R4-3), so every plant-mode × dir-lock
+    // combination lands on a real value or the fallback, never a forged
+    // one: 444 plant + locked dir → rejected → `None` → wall-time fallback
+    // (never favors the program); 0644/0600 plant + locked dir → the
+    // wrapper's O_TRUNC write still succeeds (an existing owner-writable
+    // file truncates without dir `w`) → the real value; no plant → fresh
+    // 0644 (below: the wrapper pins `umask 022`, so the mode guard can
+    // never reject a legitimate measurement). Residual (out of scope, plan
+    // phase 4): a same-uid background child could in principle rewrite a
+    // capture after this write but before container exit — neither `rm -f`
+    // nor a per-run nonce closes that.
+    let timing = "rm -f ./.etime 2>/dev/null; if [ -n \"$_t0\" ] && [ -n \"$_t1\" ]; then echo $(( _t1 - _t0 )) > ./.etime; fi";
+    // R4-3 (M2): pin `umask 022` so every capture the wrapper creates fresh
+    // is 0644 — OWNER-WRITABLE — and the reader-side mode guard can never
+    // reject a legitimate measurement. POSIX sh — busybox-ash safe. (The
+    // evaluator wrapper carries the same pin; it shares the peak probe.)
     match io {
         IoMode::Stdin => format!(
-            "set +e\nulimit -f 16384\ncd /work\n{up}\n_t0=$(up_ms)\n{launch} < ./input.txt > ./stdout.txt 2> ./stderr.txt\nrc=$?\n_t1=$(up_ms)\n{timing}\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
+            "set +e\numask 022\nulimit -f 16384\ncd /work\n{up}\n_t0=$(up_ms)\n{launch} < ./input.txt > ./stdout.txt 2> ./stderr.txt\nrc=$?\n_t1=$(up_ms)\n{timing}\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
         ),
         IoMode::Files => format!(
-            "set +e\nulimit -f 16384\ncd /work\n{up}\n_t0=$(up_ms)\n{launch} > ./stdout.txt 2> ./stderr.txt\nrc=$?\n_t1=$(up_ms)\n{timing}\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
+            "set +e\numask 022\nulimit -f 16384\ncd /work\n{up}\n_t0=$(up_ms)\n{launch} > ./stdout.txt 2> ./stderr.txt\nrc=$?\n_t1=$(up_ms)\n{timing}\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
         ),
         IoMode::Both => unreachable!("both mode is rejected by execute_subtask"),
     }
@@ -1553,7 +1607,31 @@ fn uptime_ms_fn() -> &'static str {
 /// then relies on the exit-137 fallback. The `memory_kb` column is simply
 /// NULL for such runs.
 fn peak_probe() -> String {
-    "for f in /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory/memory.usage_in_bytes; do if [ -r \"$f\" ]; then cat \"$f\" > ./.peakmem 2>/dev/null && break; fi; done"
+    // M2/R4-1: `rm -f` is UNCONDITIONAL — BEFORE the probe loop, NOT inside
+    // the `[ -r "$f" ]` branch. Under gVisor/runsc the peak probe finds NO
+    // cgroup files at all (docs/SECURITY.md §5 — CI-observed, pin
+    // 20261207.0: `memory_kb=None` on every runsc run): with the rm inside
+    // the readable branch it would NEVER run there, and a program-planted
+    // read-only `.peakmem` would survive for `read_peak_memory_bytes` to
+    // trust — a live forgery path on the runtime SECURITY.md recommends for
+    // public deploys. Unconditional: a pre-created capture is ALWAYS
+    // removed — when no counter is readable, `.peakmem` stays absent →
+    // `None` → the documented memory_kb-NULL fallback, which never favors
+    // the program. As for `.etime` (R4-3), `rm -f` alone does NOT achieve
+    // "a forged value is never read": the program can lock the run dir
+    // (`chmod . 0555` — it owns the dir in production) and the rm then
+    // fails with EACCES; the reader-side owner-write guard closes that
+    // (docker's `capture_is_trusted`). Honest residual: under a runtime
+    // WITHOUT cgroup counters AND a dir-locked run, an owner-WRITABLE
+    // planted `.peakmem` (0644) survives the failed rm and is read — it
+    // affects only the REPORTED `memory_kb` (memory feeds no score); a
+    // planted huge value could still flip the verdict to
+    // memory_limit_exceeded via `peak_over_limit`, but that is self-harm
+    // only (a low plant cannot raise any score). The hard gate stays
+    // cgroup-enforced (OOM kill / exit-137 fallback).
+    // Shared by the run wrapper AND the evaluator wrapper — both call sites
+    // get the guard (both pin `umask 022`, so fresh captures are 0644).
+    "rm -f ./.peakmem 2>/dev/null; for f in /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory/memory.usage_in_bytes; do if [ -r \"$f\" ]; then cat \"$f\" > ./.peakmem 2>/dev/null && break; fi; done"
         .to_string()
 }
 
@@ -1632,6 +1710,174 @@ mod tests {
                 "the shared /work/sub tree must be gone (C1): {wrapper}"
             );
         }
+    }
+
+    /// M2 pin (string-level): every capture write must be preceded by an
+    /// UNCONDITIONAL `rm -f` on the SAME capture file:
+    /// - `.etime` (R4-2): the rm sits at the FRONT of the timing line,
+    ///   OUTSIDE the `_t0/_t1` guard — it runs even when the measurement
+    ///   failed and the write is skipped (a planted `.etime` must not
+    ///   survive a skipped write);
+    /// - `.peakmem` (R4-1): the rm sits BEFORE the probe loop, NOT inside
+    ///   the `[ -r "$f" ]` branch — under runsc NO cgroup file is readable
+    ///   (SECURITY.md §5), so an rm inside the readable branch would never
+    ///   run there and a planted read-only `.peakmem` would survive;
+    /// - the wrappers pin `umask 022` (R4-3): fresh captures are 0644 =
+    ///   owner-writable, so the reader-side mode guard can never reject a
+    ///   legitimate measurement. (`rm -f` alone is NOT the whole guarantee —
+    ///   a dir-locked run defeats it; the reader-side owner-write guard in
+    ///   docker is pinned separately by
+    ///   `peak_and_etime_readers_reject_non_owner_writable_captures`.)
+    #[test]
+    fn run_wrapper_removes_precreated_captures_before_writing() {
+        for io in [IoMode::Stdin, IoMode::Files] {
+            let wrapper = run_wrapper(io, "true");
+            // R4-3 determinism: fresh captures are owner-writable (0644).
+            assert!(
+                wrapper.contains("umask 022"),
+                "the wrapper must pin umask 022 so fresh captures are owner-writable: {wrapper}"
+            );
+            // .etime: the timing line carries the rm OUTSIDE the guard.
+            let timing_line = wrapper
+                .lines()
+                .find(|l| l.contains("./.etime"))
+                .expect("the wrapper must have a timing line");
+            assert!(
+                timing_line.starts_with("rm -f ./.etime 2>/dev/null;"),
+                "the .etime rm must be UNCONDITIONAL — the front of the timing line, outside the _t0/_t1 guard (R4-2): {timing_line}"
+            );
+            let rm = timing_line.find("rm -f ./.etime").unwrap();
+            let write = timing_line
+                .find("echo $(( _t1 - _t0 )) > ./.etime")
+                .expect("the .etime write must exist");
+            assert!(
+                rm < write,
+                "rm -f must come BEFORE the .etime write: {timing_line}"
+            );
+            // .peakmem: the rm precedes the write (the probe-level pin below
+            // checks it sits before the loop itself).
+            let prm = wrapper
+                .find("rm -f ./.peakmem")
+                .expect("the .peakmem write must be preceded by rm -f (M2)");
+            let pwrite = wrapper
+                .find("cat \"$f\" > ./.peakmem")
+                .expect("the .peakmem write must exist");
+            assert!(
+                prm < pwrite,
+                "rm -f must come BEFORE the .peakmem write: {wrapper}"
+            );
+        }
+        // The evaluator wrapper reuses the SAME guarded probe — pin it at the
+        // source so both call sites can never drift apart. R4-1: the rm is
+        // UNCONDITIONAL and BEFORE the loop (runsc exposes no cgroup files,
+        // so the readable branch may never fire).
+        let probe = peak_probe();
+        assert!(
+            probe.starts_with("rm -f ./.peakmem 2>/dev/null;"),
+            "the probe's rm must be UNCONDITIONAL — before the for loop, not inside the readable branch (R4-1): {probe}"
+        );
+        let prm = probe
+            .find("rm -f ./.peakmem")
+            .expect("the probe must rm -f .peakmem before writing (M2)");
+        let pwrite = probe
+            .find("cat \"$f\" > ./.peakmem")
+            .expect("the probe must write .peakmem");
+        assert!(
+            prm < pwrite,
+            "rm -f must come BEFORE the .peakmem write: {probe}"
+        );
+        let loop_at = probe.find("for f in").expect("the probe must iterate");
+        assert!(
+            prm < loop_at,
+            "rm -f must come BEFORE the probe loop (R4-1): {probe}"
+        );
+    }
+
+    /// M2 pin (mechanism, host-side): run the wrapper's `.etime` timing
+    /// snippet through a real POSIX shell against a pre-created READ-ONLY
+    /// `.etime` (value `0`, mode 444 — exactly the review's forgery) and
+    /// assert the REAL measured value replaces it. Before the fix (plain
+    /// `echo … > ./.etime`), the redirect fails with EACCES on the 444 file
+    /// and the forged `0` survives for `read_program_time_ms` to trust.
+    /// The snippet now leads with the UNCONDITIONAL `rm -f` (R4-2): the
+    /// second case pins that the rm ALSO runs when the `_t0/_t1` guard
+    /// skips the write (a failed `up_ms`) — the planted file is removed and
+    /// the capture stays absent → the reader answers None → wall-time
+    /// fallback, never the forged value.
+    #[cfg(unix)]
+    #[test]
+    fn timing_snippet_replaces_precreated_readonly_etime() {
+        use std::os::unix::fs::PermissionsExt;
+        // The timing snippet is one line of the generated wrapper — the rm
+        // leads it, OUTSIDE the `_t0/_t1` guard (R4-2).
+        let wrapper = run_wrapper(IoMode::Stdin, "true");
+        let snippet = wrapper
+            .lines()
+            .find(|l| l.starts_with("rm -f ./.etime"))
+            .expect("the timing snippet must be a wrapper line");
+
+        // Case 1 — measurement present: the REAL value replaces the forgery.
+        let dir = std::env::temp_dir().join(format!("prepass-m2-etime-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        // The forgery: `.etime` = `0`, mode 444, owned by the run uid.
+        let forged = dir.join(".etime");
+        std::fs::write(&forged, b"0\n").unwrap();
+        std::fs::set_permissions(&forged, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Fixed timestamps in a shell, cwd = the run dir — the forged file
+        // sits exactly where the container's program planted it.
+        let script = format!("_t0=1000\n_t1=3500\n{snippet}\n");
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(&dir)
+            .output()
+            .expect("run sh");
+        assert!(
+            out.status.success(),
+            "the timing snippet must run clean: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let content = std::fs::read_to_string(&forged).expect(".etime must exist after the write");
+        assert_eq!(
+            content.trim(),
+            "2500",
+            "the REAL measured value must replace the forged one: {content:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Case 2 (R4-2) — measurement FAILED (guard skips the write): the
+        // unconditional rm still removes the planted capture, so it stays
+        // ABSENT → `read_program_time_ms` → None → wall-time fallback.
+        let dir2 =
+            std::env::temp_dir().join(format!("prepass-m2-etime-skip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir2).unwrap();
+        let forged2 = dir2.join(".etime");
+        std::fs::write(&forged2, b"0\n").unwrap();
+        std::fs::set_permissions(&forged2, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Only `_t0` — `_t1` unset, exactly the `up_ms`-failure shape.
+        let script2 = format!("_t0=1000\n{snippet}\n");
+        let out2 = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script2)
+            .current_dir(&dir2)
+            .output()
+            .expect("run sh");
+        assert!(
+            out2.status.success(),
+            "the timing snippet must run clean with a skipped write: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        assert!(
+            !forged2.exists(),
+            "the unconditional rm must remove the planted .etime even when the write is skipped (R4-2)"
+        );
+        assert_eq!(
+            crate::docker::read_program_time_ms(&dir2),
+            None,
+            "a skipped write must leave the capture absent → None → wall-time fallback"
+        );
+        std::fs::remove_dir_all(&dir2).ok();
     }
 
     /// Phase 12 (reviewer-added): the RUN wrapper keeps the 8 MiB per-file
@@ -1795,6 +2041,59 @@ mod tests {
             );
             std::fs::remove_dir_all(&host_root).ok();
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// M2/R4-3 pin: the capture readers REJECT a planted capture that lacks
+    /// OWNER-WRITE (mode 444 — the forgery that survives a dir-locked run's
+    /// `rm -f`, because unlink needs `w` on the DIRECTORY and the program
+    /// owns its run dir in production): the reader treats it as ABSENT
+    /// (None → the documented wall-time/OOM fallbacks, which never favor the
+    /// program) instead of trusting the forged value. An owner-writable
+    /// capture (0644 — what the wrapper writes under its pinned `umask 022`)
+    /// still reads: the mode guard can never reject a legitimate
+    /// measurement. (This is the reader-side half of the M2 guarantee — the
+    /// wrapper's unconditional `rm -f` is pinned in
+    /// `run_wrapper_removes_precreated_captures_before_writing`.)
+    #[cfg(unix)]
+    #[test]
+    fn peak_and_etime_readers_reject_non_owner_writable_captures() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("prepass-mode-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 0644 (owner-writable) — a wrapper-written capture: must read.
+        std::fs::write(dir.join(".peakmem"), b"4096\n").unwrap();
+        std::fs::set_permissions(dir.join(".peakmem"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert_eq!(crate::docker::read_peak_memory_bytes(&dir), Some(4096));
+        std::fs::write(dir.join(".etime"), b"1500\n").unwrap();
+        std::fs::set_permissions(dir.join(".etime"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert_eq!(crate::docker::read_program_time_ms(&dir), Some(1500));
+
+        // 0444 (NO owner-write) — the R4-3 plant: must be rejected (None),
+        // never read. (Rewrite via unlink first — the DIR stays writable for
+        // the test; the guard checks the FILE's mode bits, not access.)
+        std::fs::remove_file(dir.join(".peakmem")).unwrap();
+        std::fs::write(dir.join(".peakmem"), b"2048\n").unwrap();
+        std::fs::set_permissions(dir.join(".peakmem"), std::fs::Permissions::from_mode(0o444))
+            .unwrap();
+        assert_eq!(
+            crate::docker::read_peak_memory_bytes(&dir),
+            None,
+            "a planted 444 .peakmem must be treated as absent (R4-3)"
+        );
+        std::fs::remove_file(dir.join(".etime")).unwrap();
+        std::fs::write(dir.join(".etime"), b"0\n").unwrap();
+        std::fs::set_permissions(dir.join(".etime"), std::fs::Permissions::from_mode(0o444))
+            .unwrap();
+        assert_eq!(
+            crate::docker::read_program_time_ms(&dir),
+            None,
+            "a planted 444 .etime must be treated as absent (R4-3)"
+        );
+
         std::fs::remove_dir_all(&dir).ok();
     }
 

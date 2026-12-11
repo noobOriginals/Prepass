@@ -507,13 +507,11 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
 /// `.peakmem`; bytes, plain decimal).
 pub fn read_peak_memory_bytes(capture_dir: &Path) -> Option<u64> {
     let path = capture_dir.join(".peakmem");
-    // Phase 34 (the Phase 9 deferred finding): never follow symlinks — the
-    // capture dir is a HOST path and a sandbox program can pre-create
-    // `.peakmem` as a symlink whose absolute target resolves against the HOST
-    // filesystem at read-back time. A symlinked capture is tampering: treat
-    // it as ABSENT (the documented OOM fallback — OOMKilled/exit-137 — still
-    // enforces the gate) instead of reading host files.
-    if is_symlink(&path) {
+    // M2/R4-3 + Phase 34: symlinked OR non-owner-writable captures are
+    // tampering — treat them as ABSENT (the documented OOM fallback —
+    // OOMKilled/exit-137 — still enforces the gate) instead of reading a
+    // planted value. Full rationale: `capture_is_trusted`.
+    if !capture_is_trusted(&path) {
         return None;
     }
     let content = std::fs::read_to_string(path).ok()?;
@@ -522,27 +520,86 @@ pub fn read_peak_memory_bytes(capture_dir: &Path) -> Option<u64> {
 
 /// Read the in-container program time (Phase 11) from the capture dir —
 /// written by the run wrapper as `.etime` (milliseconds, plain decimal).
-/// None when the wrapper was killed before it could write the file or the
-/// runtime exposes no usable clock (see `runner::uptime_ms_fn`).
+/// None when the wrapper was killed before it could write the file, the
+/// capture is tampered (see `capture_is_trusted`), or the runtime exposes
+/// no usable clock (see `runner::uptime_ms_fn`).
 pub fn read_program_time_ms(capture_dir: &Path) -> Option<u64> {
     let path = capture_dir.join(".etime");
-    // Phase 34: the symlink guard, as in `read_peak_memory_bytes` — a
-    // symlinked capture is tampering: treat it as ABSENT (the wall-time
-    // fallback applies) instead of reading host files.
-    if is_symlink(&path) {
+    // M2/R4-3 + Phase 34: the guard from `read_peak_memory_bytes` — a
+    // tampered capture is treated as ABSENT (the wall-time fallback
+    // applies, which never favors the program) instead of trusting a
+    // planted value.
+    if !capture_is_trusted(&path) {
         return None;
     }
     let content = std::fs::read_to_string(path).ok()?;
     content.trim().parse().ok()
 }
 
-/// True when `path` exists AND is a symlink (a stat error — including
-/// "does not exist" — is simply "not a symlink"; the caller's own read then
-/// answers the absent-file case).
-fn is_symlink(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
+/// M2/R4-3 capture-read guard: `true` only for a REGULAR, owner-WRITABLE
+/// file at `path`. A stat error (missing file, races with deletion) answers
+/// false — the callers' absent-file behavior is unchanged.
+///
+/// Two tampering modes, one lstat:
+///
+/// - **Symlinks (Phase 34, the Phase 9 deferred finding):** the capture dir
+///   is a HOST path and a sandbox program can pre-create `.peakmem`/`.etime`
+///   as a symlink whose absolute target resolves against the HOST filesystem
+///   at read-back time. A symlinked capture is tampering: treat as ABSENT
+///   (the documented wall-time/OOM fallbacks still apply) instead of
+///   reading host files.
+/// - **Missing owner-write (M2/R4-3):** the wrapper's own capture writes are
+///   ALWAYS owner-writable — fresh 0644 under the wrappers' pinned
+///   `umask 022` (`runner::run_wrapper` / the evaluator wrapper). A capture
+///   WITHOUT the owner-write bit was not written by the wrapper: the program
+///   planted it read-only (444) and — because it OWNS its run dir in
+///   production (chown 1000:1000 — `safepath::prepare_run_dir`;
+///   `--user 1000:1000` — docker) — can lock the dir (`chmod . 0555`; owner
+///   chmod always succeeds, chmod is seccomp-allowed). Unlink needs `w` on
+///   the DIRECTORY regardless of the file's mode or ownership, so the
+///   wrapper's `rm -f` then fails with EACCES and the planted capture
+///   SURVIVES — `rm -f` alone therefore cannot achieve "a forged value is
+///   never read" (R4-3). Rejecting non-owner-writable captures closes every
+///   plant-mode × dir-lock combination:
+///   - 444 plant + locked dir → rejected here → None → wall-time/OOM
+///     fallback (never favors the program);
+///   - 0644/0600 plant + locked dir → the wrapper's O_TRUNC write still
+///     succeeds (an existing owner-writable file truncates without dir `w`)
+///     → the REAL value;
+///   - no plant → fresh 0644 → the real value.
+///
+/// Honest residuals (documented, plan phase 4): a same-uid background child
+/// could rewrite a capture AFTER the wrapper's write and before container
+/// exit — out of scope (neither `rm -f` nor a per-run nonce closes that);
+/// and under a runtime WITHOUT cgroup counters (runsc), a dir-locked run
+/// with an owner-writable plant keeps the planted value for `.peakmem` —
+/// it affects only the REPORTED `memory_kb` (memory feeds no score; a huge
+/// plant could flip the verdict to memory_limit_exceeded via
+/// `peak_over_limit`, self-harm only), and the hard gate stays
+/// cgroup-enforced (see `runner::peak_probe`).
+///
+/// Unix-only project (Linux/Docker): the mode check follows the same
+/// `#[cfg(unix)]` gating as the libc primitives in `safepath`.
+fn capture_is_trusted(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o200 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        // The sandbox exists only on unix (Linux/Docker) — off-platform
+        // there are no capture dirs to mode-guard; the Phase 34 symlink
+        // rule above still applies.
+        let _ = meta;
+        true
+    }
 }
 
 async fn inspect_state(

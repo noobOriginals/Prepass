@@ -209,32 +209,68 @@ Conventions for every phase:
 
 ## Phase 4 — M2 + M7: unforgeable timing captures; judge by submission language (R2)
 
-- [ ] Goal: submitted programs cannot forge `.etime`/`.peakmem` (report §M2,
+- [x] Goal: submitted programs cannot forge `.etime`/`.peakmem` (report §M2,
   timing-score fraud / TLE bypass), and queued submissions are judged with the
   language **recorded on the submission**, not the statement's current editable
-  value (report §M7, silent result corruption).
-- [ ] Deliverables:
+  value (report §M7, silent result corruption). (Landed as a two-half M2 fix —
+  wrapper-side unconditional `rm -f` + a reader-side owner-write tampering
+  guard — after the D-007 reviewer showed `rm -f` alone is defeatable; M7 via
+  `submission.language` in the submission path.)
+- [x] Deliverables:
   - M2: the wrapper's capture writes guarantee a forged value is **never
     read**: `rm -f` the capture immediately before the write, or use a
     per-run nonce capture name. Note: `set -o noclobber` alone is NOT
     sufficient — a pre-created read-only `.etime` survives the failed
     redirect and stays readable. A missing/failed capture yields `None` →
-    wall-time fallback, which never favors the program.
+    wall-time fallback, which never favors the program. (Landed the `rm -f`
+    option, made UNCONDITIONAL by the reviewer: `rm -f ./.etime` leads the
+    timing line (outside the `_t0/_t1` guard) and `rm -f ./.peakmem` precedes
+    the probe loop (NOT inside the cgroup-readable branch — under runsc no
+    cgroup file is readable, SECURITY.md §5). The reviewer also caught that
+    `rm -f` alone is defeatable — the program owns its run dir in production
+    and can `chmod . 0555`, failing both rm and the write so a planted 444
+    capture survives — closed by a reader-side guard `capture_is_trusted`
+    (docker.rs), Phase 34 symlink-guard style: symlink OR missing owner-write
+    (`mode & 0o200 == 0`) → `None` → fallback. Wrappers pin `umask 022` so
+    fresh captures are always owner-writable (the guard never rejects a real
+    measurement).)
   - M7: the runner stages/compiles/runs against `submission.language` instead
     of `statement.language`. **io_mode stays resolved per-subtask/statement as
     today** (`st.io_mode.unwrap_or(statement.io_mode)`) — the worker's
     `SubmissionRecord` carries no io_mode and the review's M7 fix is
-    language-only; do not invent an io_mode field on submissions.
-- [ ] Acceptance criteria:
+    language-only; do not invent an io_mode field on submissions. (Landed: the
+    submission path's two sites — `prepare_and_compile` + `run_subtask` — take
+    `submission.language`; io_mode resolution byte-identical; `check.rs` /
+    `generation.rs` keep `statement.language` — author-alone pipelines where
+    it is correct; no io_mode field added.)
+- [x] Acceptance criteria:
   - M2 pin test (judging suite): a program that pre-creates a read-only
     `.etime` (value `0`, mode 444) is still scored with the wall-time
     fallback (the forged value is never read); a hard-kill program still
-    classifies as TLE (existing behavior preserved).
+    classifies as TLE (existing behavior preserved). (`tests/forged_captures.rs`:
+    `forged_readonly_etime_cannot_bypass_tle` — sleeps past the limit AND
+    forges 444 `.etime`=0 → still `time_limit_exceeded`/score 0, where pre-fix
+    the forged 0 scored ~100; `forged_readonly_etime_is_never_read_for_a_fast_program`
+    — recorded `time_ms` is the real run, never 0;
+    `forged_readonly_peakmem_is_never_read` — a KB-scale plant is never read.
+    Unit pins: `timing_snippet_replaces_precreated_readonly_etime` (incl. the
+    guard-skip case), `peak_and_etime_readers_reject_non_owner_writable_captures`,
+    `run_wrapper_removes_precreated_captures_before_writing`. Hard-kill TLE
+    preserved — timing.rs 3/3.)
   - M7 test: a statement whose language is edited while a submission is
     queued → the judge uses the submission's recorded language (staged
     filename + compile toolchain match the source).
-  - `make test-judging` green; `make check` green.
-- [ ] Gates: `make check`, `make test-judging`.
+    (`tests/submission_language.rs::statement_language_edited_while_queued_is_not_used_for_judging`
+    — a python submission whose statement is edited to cpp while queued is
+    scored `correct` under python; pre-fix it would stage as `solution.cpp`
+    and fail g++.)
+  - `make test-judging` green; `make check` green. (check ✓ 605 rust + 177 web,
+    0 warnings; test-judging ✓ 167 — 2026-12-11; both re-run independently by
+    the D-007 reviewer.)
+- [x] Gates: `make check`, `make test-judging`. (Both ✓ above. The reviewer
+  also reasoned the peakmem pin passes under runsc — CI's `judging-runsc` job
+  is the final arbiter on push. Non-blocking follow-up queued: a `meta.is_file()`
+  tightening in `capture_is_trusted` closes a pre-existing FIFO-hang sliver.)
 
 ## Phase 5 — M4 + M5: e2e admin opt-in; backup artifact permissions (R3)
 
