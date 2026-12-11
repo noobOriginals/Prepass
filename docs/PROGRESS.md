@@ -27,9 +27,11 @@ blockers, recent sessions. Per-phase operational history is archived in
   accepted decisions (D-001 / D-002); **the rest are open — C1 + H1 block any
   public deployment.** They are the fix queue below, batched R1–R5.
 - **Active track**: post-review remediation. The R1–R5 batching was approved
-  in principle 2026-12-11; next step: create the plan file
-  (`docs/plans/2026-12-review-remediation.md`), get it approved, and run it as
-  the first wave under the new workflow.
+  in principle 2026-12-11; the plan file
+  (`docs/plans/2026-12-review-remediation.md`) is **drafted 2026-12-11** —
+  12 phases covering all 35 open findings + carry-overs F1–F3, with decisions
+  D-011 (H1 socket strategy) + D-012 (F1 throttling) drafted for approval.
+  **Awaiting user approval** (D-008). Next step: approve → phase 1 (C1).
 - **Last full gate run** (phase 34, reviewer re-ran): lint ✓, test ✓ (575),
   web-check ✓, web-test ✓ (177), test-judging ✓ (140), e2e ✓ (23/23),
   smoke ✓, audit ✓ (0 vulns; the tracked chrono warning).

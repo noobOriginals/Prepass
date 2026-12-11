@@ -94,7 +94,10 @@ Every session must end with the tracker cold-start resumable (step 6).
    queue items (Track B); update `docs/PROGRESS.md` (Current state, Recent
    sessions, gotchas worth keeping); add `docs/DECISIONS.md` entries if
    applicable; `CHANGELOG.md` if user-visible. Commit forms:
-   `phase N: <title>` (Track A) or `fix: <theme> — <ids>` (Track B). Stage
+   `phase N: <title>` (Track A) or `fix: <theme> — <ids>` (Track B). A
+   plan-file wave carrying its own phase numbering prefixes it so
+   git-log greps stay unambiguous — the 2026-12 review-remediation
+   wave uses `R-phase N: <title> — <ids>`. Stage
    only files belonging to the unit. Never rewrite or delete prior-phase code
    to "make progress" without a clear reason in the commit message.
 6. **HANDOFF** — a fresh agent reading this file + `docs/PROGRESS.md` + the
