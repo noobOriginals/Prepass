@@ -85,7 +85,8 @@ Newest first, 1–3 lines each.
 - 2026-12-11 — Review-remediation plan drafted + approved (D-008): 12 phases
   over all 35 open findings + F1–F3, red-teamed pre-approval; D-011 (socket
   proxy) + D-012 (password-change throttling) seeded; L21–L27 folded into the
-  queue, count corrected 31→38 (`bb096ae`, `ab6adbd`). Next: R-phase 1 (C1).
+  queue, count corrected 31→38 (`bb096ae`, `ab6adbd`, approved `ab49f5c`).
+  Next: R-phase 1 (C1).
 - 2026-12-11 — Docs & workflow restructure: three-layer doc model, two work
   tracks, implementer/reviewer delegation loop (max 3 rounds → escalate),
   history archive (`docs/history/`), DECISIONS.md, review report →
