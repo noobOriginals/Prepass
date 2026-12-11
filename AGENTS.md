@@ -44,7 +44,7 @@ Full stack and architecture: `docs/PLAN.md` §4.
 | `deploy/`, `docker/` | Production compose profile; Dockerfiles + sandbox base images |
 | `scripts/` | dev / e2e / smoke / backup helper scripts |
 | `docs/` | See §7 |
-| `.agents/skills/` | Task guides: `prepass-dev`, `prepass-gates`, `prepass-judge`, `prepass-security`, `prepass-roadmap`, `prepass-orchestrator` |
+| `.agents/skills/` | Task guides: `prepass-dev`, `prepass-gates`, `prepass-judge`, `prepass-security`, `prepass-roadmap`, `prepass-orchestrator` (whole plan), `prepass-workflow-agent` (one phase) |
 
 Work on `main` unless told otherwise. Adjust the layout sparingly; if you
 restructure, update this section and the README in the same commit.
@@ -109,10 +109,10 @@ Every session must end with the tracker cold-start resumable (step 6).
 and stop. Never improvise around a blocker.
 
 **Autonomous execution** — an approved plan can be run end-to-end by saying
-**Go**: the `prepass-orchestrator` skill drives this loop phase-by-phase (one
-fresh workflow agent per phase executing steps 1–6; structured returns; push +
-core-CI green per phase; checkpoint guard; stop on user input or plan
-completion). Track A only.
+**Go**: the `prepass-orchestrator` skill drives this loop phase-by-phase by
+delegating one fresh `prepass-workflow-agent` per phase (each executes steps
+1–6; structured returns; push + core-CI green per phase; checkpoint guard;
+stop on user input or plan completion). Track A only.
 
 ## 4. Work tracks
 
@@ -195,5 +195,5 @@ raw underlying commands, so local dev, CI and the git hooks stay identical.
 | Production deployment, backups, reverse proxy | `docs/DEPLOY.md` |
 | Custom evaluator contract | `docs/EVALUATORS.md` |
 | Test generators, stress testing, authoring tooling | `docs/TEST-TOOLING.md` |
-| Task-specific how-to guides | `.agents/skills/` — incl. `prepass-orchestrator` ("Go" runs an approved plan end-to-end) |
+| Task-specific how-to guides | `.agents/skills/` — incl. `prepass-orchestrator` ("Go" runs a whole approved plan) and `prepass-workflow-agent` (executes one phase) |
 | User-visible changes | `CHANGELOG.md` |

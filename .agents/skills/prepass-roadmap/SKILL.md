@@ -95,6 +95,7 @@ release policy.
 ## Related
 
 - `prepass-orchestrator` — the automated variant: one "Go" (optional
-  checkpoint-after-N, default 20) drives this ceremony phase-by-phase — a
-  fresh workflow agent per phase, structured returns, push + core-CI green per
-  phase, stop on user input or plan completion (D-013). Track A only.
+  checkpoint-after-N, default 20) drives this ceremony phase-by-phase (D-013).
+  Track A only. It delegates `prepass-workflow-agent` — the skill that
+  executes a single phase of this ceremony end-to-end (structured return,
+  push + core-CI green per phase, stop conditions).

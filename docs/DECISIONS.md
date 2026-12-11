@@ -249,17 +249,18 @@ without a deploy.
 human to start and supervise each phase; the R-phase 1 run showed the pattern
 is fully mechanical up to the decision points.
 
-**Decision**: A `prepass-orchestrator` skill lets the user say **Go** (with an
-optional checkpoint length, default 20 delegations) to one agent, which
-orchestrates the active approved plan (Track A only): one fresh workflow agent
-per phase — self-orienting, running the D-007 implementer/reviewer loop,
-recording, committing, pushing, and watching CI — plus a strict structured
-return contract, sequential single-writer execution, progress lines without
-waiting, a soft checkpoint guard, and stops on user input or plan completion.
-CI policy: core jobs (`rust`, `test`, `web`, `judging`, `audit`, `compose`)
-green per phase; slow jobs (`judging-runsc`, `smoke`, `e2e`) reported per
-phase and blocking at wave end. Harness-neutral (DSH: fresh-context
-`subagent`, never fork; sequential-pass fallback).
+**Decision**: Two role-pure skills — `prepass-orchestrator` (receives
+**Go**, optional checkpoint length, default 20 delegations; drives the active
+approved plan, Track A only: sequential single-writer delegation, progress
+lines without waiting, soft checkpoint guard, stops on user input or plan
+completion; never writes code) and `prepass-workflow-agent` (executes exactly
+one phase per fresh context: self-orienting, D-007 implementer/reviewer loop,
+record, commit, push, CI watch, strict structured return contract) — so each
+agent loads exactly one role and cannot confuse the two. CI policy: core jobs
+(`rust`, `test`, `web`, `judging`, `audit`, `compose`) green per phase; slow
+jobs (`judging-runsc`, `smoke`, `e2e`) reported per phase and blocking at wave
+end. Harness-neutral (DSH: fresh-context `subagent`, never fork;
+sequential-pass fallback).
 
 **Consequences**: A multi-phase wave (e.g. the 12-phase remediation plan) can
 run unattended; human touchpoints reduce to the plan-review gate (D-008),
