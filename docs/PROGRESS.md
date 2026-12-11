@@ -69,7 +69,7 @@ keep this section short.
 | ID | Item | Source | Batch | Status |
 |---|---|---|---|---|
 | C1 | Sandbox symlink-following write paths → arbitrary-path, arbitrary-content write as root (worker) | review C1 | R1 | fixed — R-phase 1 (`7b091f8`) |
-| H1 | Worker container is host-root-equivalent (docker socket, no compensating restrictions) | review H1 | R1 | fixed — R-phase 2 |
+| H1 | Worker container is host-root-equivalent (docker socket, no compensating restrictions) | review H1 | R1 | fixed — R-phase 2 (`529335b`) |
 | M1 | Concurrent curation submissions race → statement permanently locked out of curation | review M1 | R2 | open |
 | M2 | Submitted program can forge `.etime`/`.peakmem` → timing-score fraud / TLE bypass | review M2 | R2 | open |
 | M7 | Worker judges with the statement's current language/io_mode, not the submission's recorded one | review M7 | R2 | open |
