@@ -29,6 +29,17 @@ better curation, community, competitive programming, and the security track.
   remove the old root-owned staging volume before upgrading
   (`docker volume rm prepass-staging` — ephemeral scratch, nothing
   persistent; the sources volume needs no action). See `docs/DEPLOY.md` §4.
+- **`make e2e` no longer seeds a publicly-known admin by default** (review
+  finding M4): the script fails fast — before any stack activity — unless
+  `E2E_ALLOW_DEFAULT_ADMIN=1` is set (throwaway/CI stacks only) or BOTH
+  `E2E_ADMIN_EMAIL` and `E2E_ADMIN_PASSWORD` are overridden with private
+  values. CI's e2e job opts in (its stack is throwaway; volumes are reset
+  every run). See `docs/DEPLOY.md` §7.1.
+- **Backup artifacts are no longer world-readable** (review finding M5):
+  `backup.sh` runs under `umask 077` and tightens the dest directory to
+  `700` and every artifact to `600` — the dump holds Argon2 hashes, emails
+  and handles; the sources tar holds user code. DEST must be private
+  (`docs/DEPLOY.md` §8).
 
 ### Fixed
 

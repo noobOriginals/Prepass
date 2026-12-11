@@ -27,6 +27,14 @@
 #   E2E_ADMIN_PASSWORD  seeded e2e admin password (default: a throwaway
 #                       value — fine for the throwaway local/CI stack; the
 #                       spec and this script share the defaults)
+#   E2E_ALLOW_DEFAULT_ADMIN
+#                       1 = opt in to seeding the DEFAULT e2e admin
+#                       credentials. Both defaults are public in this repo and
+#                       persist across restarts on any stack where e2e ran —
+#                       without this var the script REFUSES to run unless BOTH
+#                       E2E_ADMIN_EMAIL and E2E_ADMIN_PASSWORD are overridden
+#                       with private values (review M4; DEPLOY.md §7.1). Use
+#                       for throwaway/CI stacks only.
 #
 # Requires: docker, pnpm, curl, openssl. The production stack must NOT be
 # sharing its Postgres with anything you care about — this is the
@@ -38,12 +46,36 @@ cd "$ROOT"
 
 BASE_URL="${E2E_BASE_URL:-http://127.0.0.1:8080}"
 KEEP_STACK="${E2E_KEEP_STACK:-0}"
-ADMIN_EMAIL="${E2E_ADMIN_EMAIL:-e2e-admin@prepass.local}"
-ADMIN_PASSWORD="${E2E_ADMIN_PASSWORD:-e2e-admin-throwaway-password}"
+# The suite's default e2e admin identity — PUBLIC in this repo. Named
+# constants so the opt-in guard below can never drift from the defaults here.
+DEFAULT_ADMIN_EMAIL="e2e-admin@prepass.local"
+DEFAULT_ADMIN_PASSWORD="e2e-admin-throwaway-password"
+ADMIN_EMAIL="${E2E_ADMIN_EMAIL:-$DEFAULT_ADMIN_EMAIL}"
+ADMIN_PASSWORD="${E2E_ADMIN_PASSWORD:-$DEFAULT_ADMIN_PASSWORD}"
 BROWSERS_DIR="$ROOT/apps/e2e/.playwright-browsers"
 
 step() { printf '\n→ %s\n' "$*"; }
 fail() { printf '\n✗ %s\n' "$*" >&2; exit 1; }
+
+# --- opt-in guard for the default e2e admin (review M4) ------------------------
+# The default admin credentials are public in this repo, and teardown keeps the
+# named volumes — an un-overridden run would plant a known admin login on ANY
+# deployment where e2e has run, surviving every restart. Refuse to seed them
+# unless the operator opts in explicitly: E2E_ALLOW_DEFAULT_ADMIN=1 (for
+# throwaway/CI stacks), or private overrides for BOTH E2E_ADMIN_EMAIL and
+# E2E_ADMIN_PASSWORD. Placement matters: this runs BEFORE `trap teardown EXIT`
+# on purpose — a guard failure must NOT trigger teardown, which would
+# `make deploy-down` a stack this script never started.
+if [ "${E2E_ALLOW_DEFAULT_ADMIN:-}" != "1" ] \
+  && { [ "$ADMIN_EMAIL" = "$DEFAULT_ADMIN_EMAIL" ] || [ "$ADMIN_PASSWORD" = "$DEFAULT_ADMIN_PASSWORD" ]; }; then
+  fail "refusing to seed the publicly-known default e2e admin (review M4).
+  These credentials are public in this repo and would persist on this stack
+  across restarts on any deployment where e2e has run. Two escape hatches:
+    1. throwaway/CI stack you don't care about: set E2E_ALLOW_DEFAULT_ADMIN=1
+    2. long-lived stack: override BOTH E2E_ADMIN_EMAIL and E2E_ADMIN_PASSWORD
+       with private values (the suite reads the same vars).
+  See docs/DEPLOY.md §7.1."
+fi
 
 # Teardown runs on every exit path (pass OR fail) unless explicitly kept —
 # `make e2e` is then idempotent: the next run brings the stack straight back.

@@ -25,9 +25,10 @@ blockers, recent sessions. Per-phase operational history is archived in
   (`docs/reviews/2026-12-full-code-review.md`) found 38 findings (C1, H1,
   M1–M9, L1–L27). M3 fixed doc-side (`cbb1933`, `.env.example` completed in
   R-phase 2); L19 + L20 recorded as accepted decisions (D-001 / D-002);
-  **C1 fixed in R-phase 1, H1 fixed in R-phase 2, M1 fixed in R-phase 3** —
-  32 remain open, and **no finding blocks public deployment anymore** (the
-  two blockers are closed). The R-phase 1 review added 3 follow-ups
+  **C1 fixed in R-phase 1, H1 in R-phase 2, M1 in R-phase 3, M2+M7 in
+  R-phase 4, M4+M5 in R-phase 5** — 28 remain open (M6, M8, M9 + the two L
+  batches), and **no finding blocks public deployment anymore** (the two
+  blockers are closed). The R-phase 1 review added 3 follow-ups
   (M-NEW-1, L-NEW-2, L-NEW-4 — `docs/reviews/2026-12-r-phase-1-review.md`)
   and the post-R2 security re-review added 3 more (R2-NEW-1/2/3 —
   `docs/reviews/2026-12-post-r2-security-review.md`). All are the fix queue
@@ -64,13 +65,24 @@ blockers, recent sessions. Per-phase operational history is archived in
   resolution untouched; check/generation keep `statement.language` — author-alone
   pipelines). D-007 loop: 2 implement rounds (reviewer findings R4-1..R4-4 all
   fixed), verdict GOOD; gates `make check` ✓ (605 rust + 177 web) +
-  `make test-judging` ✓ (167). Next step: R-phase 5 (M4 + M5 — e2e admin
-  opt-in; backup artifact permissions).
-- **Last gate run** (R-phase 4, 2026-12-11): `make check` ✓ (lint, test 605,
-  web-test 177, svelte-check 0 errors) + `make test-judging` ✓ (167 — the
-  worker/sandbox gate this phase changes; re-run independently by the D-007
-  reviewer). Last FULL run: phase 34 — e2e ✓ (23/23), smoke ✓, audit ✓
-  (0 vulns; the tracked chrono warning); e2e/smoke/audit not re-run per unit.
+  `make test-judging` ✓ (167). **R-phase 5 (M4 + M5) done 2026-12-12**:
+  e2e admin opt-in + backup artifact permissions — `scripts/e2e.sh` fails
+  fast (before any docker/pnpm activity, and before the teardown trap is
+  armed) when either resolved admin credential is still the public repo
+  default, unless `E2E_ALLOW_DEFAULT_ADMIN=1` or BOTH credentials are
+  overridden; defaults moved to named constants so the guard can't drift
+  fail-open; CI's `e2e` job sets the opt-in (throwaway stack); warning in
+  DEPLOY.md §7.1 + `make help`. `backup.sh` runs under `umask 077` +
+  explicit `chmod 700` dest / `600` artifacts; DEPLOY.md §8 notes DEST must
+  be private. D-007 loop: 1 implement round, reviewer verdict GOOD (8
+  fail-closed probes + both passage paths + perms demo re-run independently).
+  Next step: R-phase 6 (M6 + M8 — build context + CI token scope).
+- **Last gate run** (R-phase 5, 2026-12-12): `make check` ✓ exit 0 (lint,
+  test 605, web-test 177, svelte-check 0 errors) + the recorded script demos
+  in the session entry below + the §8.4 backup round-trip (scripts-only blast
+  radius — no worker/sandbox change, so `make test-judging` not required).
+  Last FULL run: phase 34 — e2e ✓ (23/23), smoke ✓, audit ✓ (0 vulns; the
+  tracked chrono warning); e2e/smoke/audit not re-run per unit.
 - **Docs & workflow restructured** 2026-12-11: three-layer doc model (AGENTS.md
   / `.agents/skills/` / `docs/`), two work tracks, implementer/reviewer
   delegation loop — decisions D-005…D-010.
@@ -92,8 +104,8 @@ keep this section short.
 | M2 | Submitted program can forge `.etime`/`.peakmem` → timing-score fraud / TLE bypass | review M2 | R2 | fixed — R-phase 4 (`7277026`) |
 | M7 | Worker judges with the statement's current language/io_mode, not the submission's recorded one | review M7 | R2 | fixed — R-phase 4 (`7277026`) |
 | M3 | Documented `openssl rand -base64 32` breaks `DATABASE_URL` ~50% of the time | review M3 | — | fixed doc-side (`cbb1933`: hex; `.env.example` completed in R-phase 2) |
-| M4 | `make e2e` seeds a publicly-known ADMIN into the production stack; persists across `deploy-down` | review M4 | R3 | open |
-| M5 | `backup.sh` writes backup artifacts world-readable (644) | review M5 | R3 | open |
+| M4 | `make e2e` seeds a publicly-known ADMIN into the production stack; persists across `deploy-down` | review M4 | R3 | fixed — R-phase 5 |
+| M5 | `backup.sh` writes backup artifacts world-readable (644) | review M5 | R3 | fixed — R-phase 5 |
 | M6 | `.dockerignore` does not exclude `backups/` — real DB dumps enter the build context | review M6 | R3 | open |
 | M8 | CI: no `permissions:` block; actions tag-pinned, not SHA-pinned | review M8 | R3 | open |
 | M9 | Production compose services lack resource limits + container hardening | review M9 | R3 | open |
@@ -130,6 +142,27 @@ same commit; a "won't fix" becomes a DECISIONS.md entry, not silence.
 
 Newest first, 1–3 lines each.
 
+- 2026-12-12 — R-phase 5 (M4 + M5): e2e admin opt-in + backup artifact
+  permissions. M4: `scripts/e2e.sh` now fails fast — before any docker/pnpm
+  activity and before the teardown trap is armed — when either resolved admin
+  credential is still the public repo default, unless `E2E_ALLOW_DEFAULT_ADMIN=1`
+  (throwaway/CI stacks) or BOTH `E2E_ADMIN_EMAIL`/`E2E_ADMIN_PASSWORD` are
+  overridden; defaults moved to named constants so the guard can't drift
+  fail-open. CI's e2e job sets the opt-in (volumes reset every run); warning
+  surfaced in DEPLOY.md §7.1 + `make help`. M5: `backup.sh` runs under
+  `umask 077` + explicit `chmod 700` dest / `600` artifacts (pre-existing
+  loose dirs included); DEPLOY.md §8 notes DEST must be private. D-007 loop:
+  1 implement round; reviewer verdict GOOD — 8 fail-closed probes (opt-in
+  `0`/`true`/empty/whitespace; single-credential overrides) all refuse, both
+  passage paths proceed past the guard (killed pre-deploy-up), perms demo
+  re-run independently (755→700 dir, 600 artifacts). Gates: `make check` ✓
+  exit 0 (605 rust + 177 web, svelte-check 0 errors) + `bash -n` ✓ both +
+  §8.4 round-trip ✓ (row counts + users checksum identical, marker survived
+  — the standing acceptance bar for backup-script changes). Gotcha: five
+  local files had drifted to mode 0600 (umask-077 sessions on Dec 11) —
+  migration 0019 + socket-proxy.Dockerfile broke the local prod image build
+  (COPY preserves modes; git mode was 100644 all along, CI unaffected) —
+  chmod 644 locally + image rebuilt. Next: R-phase 6 (M6+M8).
 - 2026-12-11 — R-phase 4 (M2 + M7): unforgeable timing captures +
   judge-by-submission-language. M2 is a two-half guarantee: wrapper-side
   UNCONDITIONAL `rm -f` before each capture write (`.etime` at the front of

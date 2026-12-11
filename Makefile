@@ -162,7 +162,7 @@ E2E_BROWSERS_DIR := $(CURDIR)/apps/e2e/.playwright-browsers
 e2e-browser: ## Install the chromium browser for `make e2e` (idempotent)
 	PLAYWRIGHT_BROWSERS_PATH="$(E2E_BROWSERS_DIR)" pnpm --dir apps/e2e exec playwright install chromium
 
-e2e: ## Browser E2E suite vs the production stack — full lifecycle: scripts/e2e.sh (env → deploy-up → seed → Playwright → teardown)
+e2e: ## Browser E2E suite vs the production stack — full lifecycle: scripts/e2e.sh (env → deploy-up → seed → Playwright → teardown); refuses the public default e2e admin unless E2E_ALLOW_DEFAULT_ADMIN=1 or both E2E_ADMIN_EMAIL + E2E_ADMIN_PASSWORD are overridden
 	./scripts/e2e.sh
 
 # --- backups (Phase 16) -------------------------------------------------------------

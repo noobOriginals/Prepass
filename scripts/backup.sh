@@ -6,6 +6,11 @@
 #   prepass-sources-<UTC stamp>.tar.gz   tar of the sources named volume
 #   prepass-manifest-<UTC stamp>.txt     versions, row counts, sha256s, sizes
 #
+# Permissions (review M5): DEST must be private — the dump contains Argon2
+# hashes, emails and handles; the sources tar contains user code. The script
+# runs under `umask 077` and additionally chmods the dest dir to 700 and every
+# artifact to 600, so even pre-existing loose dirs/files end up tight.
+#
 # How it works — no host-bound paths (AGENTS.md §1):
 #   - pg_dump runs INSIDE the compose postgres container (credentials from
 #     deploy/.env, the same file the stack reads). The stack's postgres is
@@ -21,6 +26,11 @@
 #
 # Usage: ./scripts/backup.sh [DEST]        (or: make backup DEST=./backups)
 set -euo pipefail
+
+# Permissions guarantee (review M5): everything created from here on is
+# private by default (dest dir 700, artifacts 600 — see the header). The
+# explicit chmods below additionally tighten pre-existing loose dirs/files.
+umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -70,6 +80,7 @@ $COMPOSE exec -T postgres pg_isready -U prepass -d prepass >/dev/null 2>&1 \
 
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$DEST"
+chmod 700 "$DEST"
 DUMP="$DEST/prepass-dump-$TS.sql.gz"
 SOURCES="$DEST/prepass-sources-$TS.tar.gz"
 MANIFEST="$DEST/prepass-manifest-$TS.txt"
@@ -88,6 +99,7 @@ if [ ! -s "$DUMP" ]; then
   rm -f "$DUMP"
   fail "pg_dump produced an empty dump — aborting (partial artifact removed)"
 fi
+chmod 600 "$DUMP"
 
 step "tar of the sources volume ($SOURCES_VOLUME) → $SOURCES"
 if ! docker run --rm -v "$SOURCES_VOLUME:/data:ro" --entrypoint tar "$TAR_IMAGE" \
@@ -99,6 +111,7 @@ if [ ! -s "$SOURCES" ]; then
   rm -f "$SOURCES"
   fail "the sources tar is empty — aborting (partial artifact removed)"
 fi
+chmod 600 "$SOURCES"
 
 step "collecting versions, row counts and checksums"
 GIT_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -136,6 +149,7 @@ SOURCES_BYTES="$(wc -c < "$SOURCES" | tr -d ' ')"
   # shellcheck disable=SC2086 # intentional multi-line expansion
   echo "$ROW_COUNTS" | sed '/^$/d'
 } > "$MANIFEST"
+chmod 600 "$MANIFEST"
 
 step "✓ backup complete"
 cat "$MANIFEST"

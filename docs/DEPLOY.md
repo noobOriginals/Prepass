@@ -533,10 +533,13 @@ Details:
   touches a "real" admin account. Both values are **public in this repo**, and
   teardown keeps the named volumes — so the e2e admin **persists on any stack
   where `make e2e` has run**, across restarts and `deploy-down`. Anyone who
-  has read the repo knows those credentials. On a stack with data you care
-  about: either override with `E2E_ADMIN_EMAIL` / `E2E_ADMIN_PASSWORD` (the
-  specs read the same vars), or reset the volumes (`down -v`) after the run.
-  Never run `make e2e` against a production stack without one of the two.
+  has read the repo knows those credentials — so `make e2e` now **refuses to
+  seed the defaults**: it fails fast before any stack activity unless you opt
+  in with `E2E_ALLOW_DEFAULT_ADMIN=1` (throwaway/CI stacks only), or override
+  BOTH `E2E_ADMIN_EMAIL` and `E2E_ADMIN_PASSWORD` with private values (the
+  specs read the same vars). On a stack with data you care about: either
+  override, or reset the volumes (`down -v`) after the run. Never run
+  `make e2e` against a production stack without one of the two.
 - **Isolation** — every run registers its own users and creates
   run-unique statements/slugs; nothing shared is mutated. Re-runs are safe
   (the registration throttle is per-email, and every email is new).
@@ -553,8 +556,9 @@ Details:
   against an already-running stack (`make deploy-up` first; `E2E_BASE_URL`
   overrides the default `http://127.0.0.1:8080` — match `WEB_PORT`).
 - **CI** — the `e2e` job (main branch + manual dispatch, mirroring `smoke`)
-  installs chromium with `--with-deps`, renders the throwaway env, runs
-  `make e2e`, and resets the volumes (`down -v`).
+  installs chromium with `--with-deps`, renders the throwaway env, sets
+  `E2E_ALLOW_DEFAULT_ADMIN=1` (the stack is throwaway — volumes are reset
+  with `down -v`), runs `make e2e`, and resets the volumes (`down -v`).
 
 ## 8. Backups & restore
 
@@ -567,7 +571,10 @@ make restore DEST=./backups    # scripts/restore.sh — explicit confirmation, n
 make verify-backup-roundtrip   # scripts/verify-backup-roundtrip.sh — safe fidelity proof (§8.4)
 ```
 
-`backups/` is gitignored — artifacts contain user data.
+`backups/` is gitignored — artifacts contain user data. DEST must be private:
+`backup.sh` runs under `umask 077` and creates the dest dir `700` with every
+artifact `600` (the dump holds Argon2 hashes, emails and handles; the sources
+tar holds user code).
 
 ### 8.1 What a backup contains
 

@@ -274,10 +274,10 @@ Conventions for every phase:
 
 ## Phase 5 — M4 + M5: e2e admin opt-in; backup artifact permissions (R3)
 
-- [ ] Goal: `make e2e` no longer plants a publicly-known admin into the
+- [x] Goal: `make e2e` no longer plants a publicly-known admin into the
   production stack by default (report §M4); `backup.sh` no longer writes DB
   dumps world-readable (report §M5).
-- [ ] Deliverables:
+- [x] Deliverables:
   - M4: a guard at the **top** of `scripts/e2e.sh` (before deploy-up/deploy-
     seed): refuse to run with the default admin credentials unless
     `E2E_ALLOW_DEFAULT_ADMIN=1` is set — fail fast with a clear message.
@@ -287,18 +287,43 @@ Conventions for every phase:
     guard would turn CI red on the first push). Warning surfaced in
     `docs/DEPLOY.md` §7.1 and the `make e2e` help text. Post-run cleanup of
     the e2e admin is optional within the phase (if done, extend the ACs).
+    (Landed: the guard sits after the credential resolution + `fail()` and —
+    critically — BEFORE `trap teardown EXIT`, so a refusal never tears down a
+    stack it never started. It refuses when EITHER resolved credential is at
+    its public default — a strict superset of the literal reading: without the
+    opt-in, BOTH must be overridden with private values. The defaults live in
+    named `DEFAULT_ADMIN_EMAIL`/`DEFAULT_ADMIN_PASSWORD` constants so the
+    guard can never drift fail-open; the fail message lists both escape hatches
+    + the persistence risk. Post-run admin cleanup: skipped — explicitly
+    optional; the override/reset-volumes guidance stays in DEPLOY.md §7.1.)
   - M5: `scripts/backup.sh` runs under `umask 077` (or explicit `chmod`):
     dest dir `700`, every artifact `600`; DEPLOY.md notes DEST must be
-    private.
-- [ ] Acceptance criteria:
+    private. (Landed: `umask 077` right after `set -euo pipefail` — before ANY
+    file/dir creation — plus explicit `chmod 700 "$DEST"` after mkdir and
+    `chmod 600` after each artifact's non-empty check (dump/sources/manifest),
+    so pre-existing loose dirs/files end up tight too; header comment +
+    DEPLOY.md §8 note.)
+- [x] Acceptance criteria:
   - M4: running `./scripts/e2e.sh` without the opt-in exits non-zero with a
     clear message **before** stack bring-up/seed (recorded output); with the
     opt-in it proceeds past the guard. CI's `e2e` job stays green with the env
-    addition.
+    addition. (Recorded 2026-12-11/12: refusal exits 1 with the actionable
+    message, zero docker/pnpm activity, trap not yet armed; `E2E_ALLOW_DEFAULT_ADMIN=1`
+    AND the both-overridden path both proceed past the guard into the normal
+    flow (killed before deploy-up — CI's e2e job is the full-suite arbiter);
+    fail-closed probes: opt-in `=0`/`=true`/empty/whitespace-padded and
+    single-credential overrides all refuse. CI: env added to the `e2e` job —
+    the job runs on this push.)
   - M5: `make backup DEST=<tmpdir>` → `stat` shows dir `700`, artifacts `600`
-    (recorded output).
-  - `bash -n` clean on both scripts; `make check` green.
-- [ ] Gates: `make check` + the recorded script demonstrations above.
+    (recorded output). (Recorded 2026-12-11: a pre-created 755 dest comes out
+    700 and all three artifacts 600; `make backup` exit 0, manifest + sha256s
+    intact; re-run independently by the D-007 reviewer.)
+  - `bash -n` clean on both scripts; `make check` green. (`bash -n` ✓ both;
+    `make check` ✓ exit 0 — 605 rust + 177 web, svelte-check 0 errors.)
+- [x] Gates: `make check` + the recorded script demonstrations above. (Both ✓;
+    demos recorded in the phase's PROGRESS entry. §8.4 round-trip run as the
+    standing acceptance bar for backup-script changes — result in the PROGRESS
+    entry.)
 
 ## Phase 6 — M6 + M8: build context + CI token scope (R3)
 

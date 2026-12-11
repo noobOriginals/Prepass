@@ -202,6 +202,11 @@ jobs:
       # Same workspace-local browser dir the Makefile target and
       # scripts/e2e.sh use (apps/e2e/playwright.config.ts defaults to it).
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/apps/e2e/.playwright-browsers
+      # Opt in to the default e2e admin (scripts/e2e.sh's M4 guard refuses the
+      # publicly-known defaults otherwise). The CI stack is throwaway — volumes
+      # are reset with `down -v` — and the job deliberately seeds the suite's
+      # default e2e admin.
+      E2E_ALLOW_DEFAULT_ADMIN: 1
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
