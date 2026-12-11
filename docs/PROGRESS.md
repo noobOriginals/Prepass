@@ -25,11 +25,11 @@ blockers, recent sessions. Per-phase operational history is archived in
   (`docs/reviews/2026-12-full-code-review.md`) found 38 findings (C1, H1,
   M1–M9, L1–L27). M3 fixed doc-side (`cbb1933`, `.env.example` completed in
   R-phase 2); L19 + L20 recorded as accepted decisions (D-001 / D-002);
-  **C1 fixed in R-phase 1, H1 fixed in R-phase 2** — 33 remain open, and
-  **no finding blocks public deployment anymore** (the two blockers are
-  closed). The R-phase 1 review added 3 follow-ups (M-NEW-1, L-NEW-2, L-NEW-4
-  — `docs/reviews/2026-12-r-phase-1-review.md`) and the post-R2 security
-  re-review added 3 more (R2-NEW-1/2/3 —
+  **C1 fixed in R-phase 1, H1 fixed in R-phase 2, M1 fixed in R-phase 3** —
+  32 remain open, and **no finding blocks public deployment anymore** (the
+  two blockers are closed). The R-phase 1 review added 3 follow-ups
+  (M-NEW-1, L-NEW-2, L-NEW-4 — `docs/reviews/2026-12-r-phase-1-review.md`)
+  and the post-R2 security re-review added 3 more (R2-NEW-1/2/3 —
   `docs/reviews/2026-12-post-r2-security-review.md`). All are the fix queue
   below.
 - **Active track**: post-review remediation. The plan
@@ -45,14 +45,20 @@ blockers, recent sessions. Per-phase operational history is archived in
   worker non-root uid/gid 1000, `read_only` + tmpfs `/tmp`, cap_drop ALL,
   no-new-privileges, resource limits; CI `compose` job gained the H1 boundary
   guard. Live demo recorded in Recent sessions below. Post-R2 security
-  re-review: findings, none blocking (3 LOW queued). Next step: R-phase 3
-  (M1 — curation race backstop).
-- **Last gate run** (R-phase 2, 2026-12-11): lint ✓, test ✓ (595),
-  test-judging ✓ (160), web-test ✓ (177), svelte-check ✓ — plus the recorded
-  topology demo (deploy-up 5/5 healthy + smoke: submission scored 100% via
-  the socket proxy; details in Recent sessions). Last FULL run: phase 34 —
-  e2e ✓ (23/23), smoke ✓, audit ✓ (0 vulns; the tracked chrono warning);
-  e2e/smoke/audit not re-run per unit.
+  re-review: findings, none blocking (3 LOW queued).
+  **R-phase 3 (M1) done 2026-12-11**: curation race backstop — partial unique
+  index `curation_requests_one_pending_per_statement_uniq` (migration 0019;
+  defensive pre-check fails loudly on legacy duplicate pendings), SQLSTATE
+  23505 → the existing 409, statement `curation_status` flip guarded in the
+  tx (`AND <> 'pending'` + rows_affected → rollback + 409). Race + drift +
+  schema pins; `make check` ✓ (598 rust + 177 web); D-007 reviewer verdict
+  GOOD (independent re-run). Next step: R-phase 4 (M2 + M7 — unforgeable
+  timing captures; judge by submission language).
+- **Last gate run** (R-phase 3, 2026-12-11): lint ✓, test ✓ (598),
+  web-test ✓ (177), svelte-check ✓ — `make check` is the phase gate
+  (API/DB-only change; test-judging not run — R-phase 2's 160 ✓ stands).
+  Last FULL run: phase 34 — e2e ✓ (23/23), smoke ✓, audit ✓ (0 vulns; the
+  tracked chrono warning); e2e/smoke/audit not re-run per unit.
 - **Docs & workflow restructured** 2026-12-11: three-layer doc model (AGENTS.md
   / `.agents/skills/` / `docs/`), two work tracks, implementer/reviewer
   delegation loop — decisions D-005…D-010.
@@ -70,7 +76,7 @@ keep this section short.
 |---|---|---|---|---|
 | C1 | Sandbox symlink-following write paths → arbitrary-path, arbitrary-content write as root (worker) | review C1 | R1 | fixed — R-phase 1 (`7b091f8`) |
 | H1 | Worker container is host-root-equivalent (docker socket, no compensating restrictions) | review H1 | R1 | fixed — R-phase 2 (`529335b`) |
-| M1 | Concurrent curation submissions race → statement permanently locked out of curation | review M1 | R2 | open |
+| M1 | Concurrent curation submissions race → statement permanently locked out of curation | review M1 | R2 | fixed — R-phase 3 |
 | M2 | Submitted program can forge `.etime`/`.peakmem` → timing-score fraud / TLE bypass | review M2 | R2 | open |
 | M7 | Worker judges with the statement's current language/io_mode, not the submission's recorded one | review M7 | R2 | open |
 | M3 | Documented `openssl rand -base64 32` breaks `DATABASE_URL` ~50% of the time | review M3 | — | fixed doc-side (`cbb1933`: hex; `.env.example` completed in R-phase 2) |
@@ -95,12 +101,13 @@ keep this section short.
 | F3 | Seed exists-check → insert non-atomic; apps/e2e package version 0.0.0 | phase 33 polish | R5 | open |
 
 Batches R1–R5 refer to the review-remediation wave (plan file in-progress —
-see Current state): R1 = C1+H1 (both done) · R2 = M1,M2,M7 · R3 = M4–M6,M8,
-M9 · R4 = L-triage · R5 = carry-overs. Batch "—" items come from the R-phase
-1 review (`docs/reviews/2026-12-r-phase-1-review.md`) and the post-R2
-security re-review (`docs/reviews/2026-12-post-r2-security-review.md`) and
-await triage. Tick items + note the fix commit in the same commit; a
-"won't fix" becomes a DECISIONS.md entry, not silence.
+see Current state): R1 = C1+H1 (both done) · R2 = M1,M2,M7 (M1 done) ·
+R3 = M4–M6,M8,M9 · R4 = L-triage · R5 = carry-overs. Batch "—" items come
+from the R-phase 1 review (`docs/reviews/2026-12-r-phase-1-review.md`) and
+the post-R2 security re-review
+(`docs/reviews/2026-12-post-r2-security-review.md`) and await triage. Tick
+items + note the fix commit in the same commit; a "won't fix" becomes a
+DECISIONS.md entry, not silence.
 
 ## Blockers
 
@@ -110,6 +117,17 @@ await triage. Tick items + note the fix commit in the same commit; a
 
 Newest first, 1–3 lines each.
 
+- 2026-12-11 — R-phase 3 (M1): curation race backstop — partial unique index
+  `curation_requests_one_pending_per_statement_uniq` (migration 0019;
+  defensive pre-check fails loudly on legacy duplicate pendings — no
+  auto-dedup; `_uniq` suffix per sibling convention, noted in the migration
+  comment), SQLSTATE 23505 → the existing 409, statement flip guarded in the
+  tx (`AND curation_status <> 'pending'` + rows_affected → rollback + 409).
+  Pins: concurrent double-submit → strict one-201/one-409 + no zombie +
+  reject→resubmit→approve end-to-end; drift guard; schema indexdef. Gates:
+  `make check` ✓ (598 rust + 177 web). D-007 reviewer (fresh context): GOOD
+  — all ACs demonstrated, gate independently re-run twice; non-blocking
+  notes only (index-name suffix recorded here). Next: R-phase 4 (M2+M7).
 - 2026-12-11 — R-phase 2 (H1): worker container hardening + scoped socket
   proxy (D-011 Option A) — `socket-proxy` service holds the socket (pinned
   Tecnativa base; explicit ACL grant/deny; vendored template 10m→2h wait

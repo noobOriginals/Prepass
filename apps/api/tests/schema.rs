@@ -4742,3 +4742,80 @@ async fn migration_0018_applies_on_a_database_with_data_and_enforces_its_rules()
         .await;
     }
 }
+
+// ---------------------------------------------------------------- R-phase 3 (migration 0019)
+
+/// R-phase 3 (review M1): the one-pending-curation-request backstop — the
+/// partial unique index must exist with the pending predicate, reject a
+/// SECOND pending request per statement (the concurrent-submission race the
+/// API pre-check cannot cover), and leave terminal decisions unconstrained
+/// (resubmission after a decision).
+#[tokio::test]
+async fn migration_0019_pending_curation_requests_are_unique_per_statement() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+
+    db.exec(
+        "INSERT INTO users (email, password_hash, handle)
+         VALUES ('v19@example.com', 'hash', 'v19-user')",
+    )
+    .await;
+    db.exec(
+        "INSERT INTO statements (slug, title, statement_md, language, io_mode, author_id)
+         VALUES ('v19-stmt', 't', '# t', 'python', 'stdin',
+                 (SELECT id FROM users WHERE email = 'v19@example.com'))",
+    )
+    .await;
+
+    // The first pending request is fine.
+    db.exec(
+        "INSERT INTO curation_requests (statement_id, submitter_id, decision)
+         VALUES ((SELECT id FROM statements WHERE slug = 'v19-stmt'),
+                 (SELECT id FROM users WHERE email = 'v19@example.com'),
+                 'pending')",
+    )
+    .await;
+
+    // The backstop: a SECOND pending request for the same statement is
+    // rejected — the race the API's 409 pre-check cannot cover (§M1).
+    db.expect_reject(
+        "INSERT INTO curation_requests (statement_id, submitter_id, decision)
+         VALUES ((SELECT id FROM statements WHERE slug = 'v19-stmt'),
+                 (SELECT id FROM users WHERE email = 'v19@example.com'),
+                 'pending')",
+    )
+    .await;
+
+    // ...while a terminal decision for the same statement is unconstrained
+    // (the predicate covers 'pending' only — resubmission after a decision).
+    db.exec(
+        "INSERT INTO curation_requests (statement_id, submitter_id, decision)
+         VALUES ((SELECT id FROM statements WHERE slug = 'v19-stmt'),
+                 (SELECT id FROM users WHERE email = 'v19@example.com'),
+                 'rejected')",
+    )
+    .await;
+
+    // The index exists with the documented shape (the schema pin): UNIQUE on
+    // (statement_id) with the decision = 'pending' predicate.
+    let index: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes \
+         WHERE tablename = 'curation_requests' \
+           AND indexname = 'curation_requests_one_pending_per_statement_uniq'",
+    )
+    .fetch_optional(&db.pool)
+    .await
+    .expect("read indexes");
+    let indexdef = index.expect("the partial unique index must exist");
+    assert!(
+        indexdef.contains("UNIQUE")
+            && indexdef.contains("statement_id")
+            && indexdef.contains("decision")
+            && indexdef.contains("pending"),
+        "the index must be UNIQUE on (statement_id) WHERE decision = 'pending': {indexdef}"
+    );
+
+    db.cleanup().await;
+}

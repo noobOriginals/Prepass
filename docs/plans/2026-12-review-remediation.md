@@ -1,6 +1,6 @@
 # Plan: Review remediation — waves R1–R5 (2026-12)
 
-Status: in-progress (approved 2026-12-11, by the user; R-phase 1 done 2026-12-11)
+Status: in-progress (approved 2026-12-11, by the user; R-phases 1–3 done 2026-12-11)
 Source: `docs/reviews/2026-12-full-code-review.md` (38 findings; 35 open after
 M3's doc fix and D-001/D-002) + fix-queue carry-overs F1–F3. The R1–R5
 batching was approved in principle 2026-12-11 (PROGRESS fix queue).
@@ -168,21 +168,44 @@ Conventions for every phase:
 
 ## Phase 3 — M1: curation race backstop (R2)
 
-- [ ] Goal: concurrent curation submissions can no longer permanently lock a
-  statement out of curation (report §M1).
-- [ ] Deliverables: migration creating partial unique index
+- [x] Goal: concurrent curation submissions can no longer permanently lock a
+  statement out of curation (report §M1). (Landed: index backstop + 23505 →
+  the existing 409 + guarded flip; the double-click race now 409s the loser
+  instead of committing a second pending request.)
+- [x] Deliverables: migration creating partial unique index
   `curation_requests_one_pending_per_statement ON curation_requests
   (statement_id) WHERE decision='pending'`; SQLSTATE 23505 → the existing
   409; the statement `curation_status` flip guarded inside the tx
-  (`AND curation_status <> 'pending'` + `rows_affected()` check).
-- [ ] Acceptance criteria:
+  (`AND curation_status <> 'pending'` + `rows_affected()` check). (Migration
+  `0019_curation_pending_uniq.sql`: the partial unique index — named
+  `curation_requests_one_pending_per_statement_uniq`, the `_uniq` suffix per
+  the sibling-index convention (0009/0010/0012), rationale in the migration
+  comment — plus a defensive pre-check that fails loudly with an actionable
+  message on legacy duplicate pendings (no auto-dedup: deciding which row
+  wins is an editorial call, not a migration's). Handler
+  `submit_curation_request`: 23505 → the SAME 409 message the pre-check
+  returns (validation.rs pattern); flip guarded in the tx → 0 rows = rollback
+  + 409 "this statement is already awaiting curation" (drift fails safe).
+  Enqueue/rollback path + rate limiter untouched.)
+- [x] Acceptance criteria:
   - Concurrency test: two simultaneous curation submissions for one statement
     → exactly one succeeds, the other 409s; no zombie pending request; after
     a decision, approve/reject still works and resubmission is possible (no
-    permanent lockout).
-  - The new migration applies cleanly on a fresh database.
-  - `make check` green.
-- [ ] Gates: `make check`.
+    permanent lockout). (`submit_concurrent_race_yields_exactly_one_pending_request`
+    — strict one-201/one-409 (loser message pinned), exactly one pending row,
+    then reject → resubmit 201 → approve 200 end-to-end; drift pin
+    `submit_409_when_statement_pending_without_request`; schema pin
+    `migration_0019_pending_curation_requests_are_unique_per_statement` incl.
+    indexdef.)
+  - The new migration applies cleanly on a fresh database. (Every TestDb in
+    the 598-test suite migrates a fresh DB with 0019 included; independent
+    probe DB verified the clean apply + the defensive path firing on seeded
+    duplicates.)
+  - `make check` green. (598 rust + 177 web, 0 warnings — 2026-12-11; the
+    D-007 reviewer re-ran it independently, twice.)
+- [x] Gates: `make check`. (check ✓ — fmt + clippy clean, 598 rust / 177 web
+  tests, svelte-check 0 errors. D-007 reviewer (fresh context): verdict GOOD,
+  all ACs demonstrated, no blocking findings.)
 
 ## Phase 4 — M2 + M7: unforgeable timing captures; judge by submission language (R2)
 

@@ -289,6 +289,9 @@ pub async fn submit_curation_request(
     }
 
     // One pending request per statement (a rejected one may be resubmitted).
+    // The friendly 409 path — the partial unique index (migration 0019) is
+    // the race backstop for submissions that slip past this check
+    // concurrently (23505 → the same 409; the statement_validations stance).
     let pending: Option<(Uuid,)> = sqlx::query_as(
         "SELECT id FROM curation_requests WHERE statement_id = $1 AND decision = 'pending'",
     )
@@ -324,6 +327,15 @@ pub async fn submit_curation_request(
     // the statement has no revisions at all, which the migration-0008
     // backfill + create-baseline invariant rules out; the nullable column
     // absorbs it defensively.)
+    //
+    // R-phase 3 (review M1): the pre-check above is check-then-insert — two
+    // concurrent submissions (a double-click) can BOTH pass it. The partial
+    // unique index (migration 0019) is the backstop: the loser's INSERT gets
+    // SQLSTATE 23505, mapped to the SAME 409 the pre-check returns. The
+    // flip is guarded (`AND curation_status <> 'pending'` + the
+    // affected-row check) so it fails safe on data drift — a statement
+    // marked pending while no pending request exists — instead of silently
+    // re-flipping (the INSERT rolls back with the tx).
     let request_id = {
         let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
         let request_id = sqlx::query_scalar::<_, Uuid>(
@@ -336,13 +348,37 @@ pub async fn submit_curation_request(
         .bind(caller.id())
         .fetch_one(&mut *tx)
         .await
+        .map_err(|e| {
+            // Race with a concurrent submit: the partial unique index
+            // (migration 0019) rejects the second pending row — the same
+            // 409 as the pre-check (the validation.rs pattern).
+            if let sqlx::Error::Database(db) = &e {
+                if db.code().as_deref() == Some("23505") {
+                    return ApiError::Conflict(
+                        "a curation request is already pending for this statement".to_string(),
+                    );
+                }
+            }
+            ApiError::internal(e)
+        })?;
+
+        let flipped = sqlx::query(
+            "UPDATE statements SET curation_status = 'pending' \
+             WHERE id = $1 AND curation_status <> 'pending'",
+        )
+        .bind(row.id)
+        .execute(&mut *tx)
+        .await
         .map_err(ApiError::internal)?;
 
-        sqlx::query("UPDATE statements SET curation_status = 'pending' WHERE id = $1")
-            .bind(row.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(ApiError::internal)?;
+        // No row back == the guard matched nothing (the race backstop for
+        // the flip — the same stance as approve/reject): drift, fail safe.
+        if flipped.rows_affected() == 0 {
+            tx.rollback().await.map_err(ApiError::internal)?;
+            return Err(ApiError::Conflict(
+                "this statement is already awaiting curation".to_string(),
+            ));
+        }
 
         tx.commit().await.map_err(ApiError::internal)?;
         request_id

@@ -5,10 +5,11 @@
 //! and the curator approve/reject pipeline end to end. The auto-check itself
 //! runs in the worker (Docker) and is covered by the worker's own tests;
 //! these tests cover the API contract: visibility rules, one-pending-per-
-//! statement, approve flips the statement to Curated, rejection requires at
-//! least one FAILED editorial-checklist item (Phase 24 — the free-text note
-//! is optional; the failed items are the structured author feedback), and
-//! the submit path rolls back when the queue is unavailable.
+//! statement (including the concurrent-submission race backstop — R-phase 3,
+//! migration 0019), approve flips the statement to Curated, rejection
+//! requires at least one FAILED editorial-checklist item (Phase 24 — the
+//! free-text note is optional; the failed items are the structured author
+//! feedback), and the submit path rolls back when the queue is unavailable.
 
 use axum::{
     body::Body,
@@ -624,6 +625,240 @@ async fn submit_409_when_one_pending_request_exists() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+    db.cleanup().await;
+}
+
+/// R-phase 3 (review M1): the CONCURRENT race the sequential tests cannot
+/// reach — two curation submissions for one statement fire simultaneously
+/// (a double-click past the pre-check). The partial unique index
+/// (migration 0019) makes the outcome strict: exactly ONE 201 + ONE 409
+/// (the loser loses on the index or re-reads the pending row — either way a
+/// 409), exactly ONE pending row (no zombie), and — the point of the fix —
+/// after a decision the approve/reject paths still work and the author can
+/// resubmit (the pre-fix handler locked the statement out permanently).
+#[tokio::test]
+async fn submit_concurrent_race_yields_exactly_one_pending_request() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let Some(redis_url) = std::env::var("REDIS_URL").ok().filter(|s| !s.is_empty()) else {
+        eprintln!("skipping: REDIS_URL is not set");
+        return;
+    };
+
+    let (token, _) = register_user(&db).await;
+    let (slug, id) = create_published_statement(&db, &token).await;
+
+    // Start from a clean dedicated queue (the happy-path test's pattern).
+    let h = app(&db, &redis_url);
+    let client = redis::Client::open(redis_url.clone()).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    {
+        use redis::AsyncCommands;
+        let _: () = conn.del(&h.redis_queue).await.unwrap();
+    }
+
+    // Fire both submissions CONCURRENTLY (one router, cloned per call —
+    // shared state/pool, exactly like two real requests; the phase25
+    // double-publish pattern).
+    let url = format!("/api/author/statements/{slug}/curation-requests");
+    let (first, second) = tokio::join!(
+        request(h.router.clone(), Method::POST, &url, None, Some(&token)),
+        request(h.router.clone(), Method::POST, &url, None, Some(&token)),
+    );
+    let statuses = [first.0, second.0];
+    eprintln!("race outcomes: {} / {}", first.0, second.0);
+
+    // The outcome is STRICT with the index: one 201, one 409. Two 201s is
+    // the M1 race itself; anything else is a bug.
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CREATED)
+            .count(),
+        1,
+        "exactly one submission must win the race: {statuses:?}"
+    );
+    let loser = if first.0 == StatusCode::CREATED {
+        &second
+    } else {
+        &first
+    };
+    assert_eq!(
+        loser.0,
+        StatusCode::CONFLICT,
+        "the loser must 409: {statuses:?}"
+    );
+    // The race 409 reuses the pre-check's message (both 409 paths — the
+    // pre-check and the 23505 mapping — carry the same wording).
+    let message = loser.1["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("already pending"),
+        "the race 409 must reuse the pre-check message: {loser:?}"
+    );
+
+    // No zombie: exactly ONE pending row for the statement.
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM curation_requests \
+         WHERE statement_id = $1 AND decision = 'pending'",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        pending_count, 1,
+        "the race must not leave a zombie pending request"
+    );
+
+    // The lockout is gone end to end — decide the winning request through
+    // the real endpoints, then prove resubmission works.
+    let winning_request_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM curation_requests \
+         WHERE statement_id = $1 AND decision = 'pending'",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    // Reject (Phase 24: a rejection needs ≥1 failed checklist item).
+    let (curator_token, _) = register_curator(&db).await;
+    let (status, body) = request(
+        app_no_redis(&db).router,
+        Method::POST,
+        &format!("/api/curation/requests/{winning_request_id}/reject"),
+        Some(json!({
+            "note": "hidden subtask is too easy — tighten it up",
+            "checklist": {
+                "clarity": { "passed": true, "note": null },
+                "example_quality": { "passed": false, "note": "the example does not show the negative case" },
+                "scorer_correctness": { "passed": null, "note": null },
+                "test_coverage": { "passed": null, "note": null },
+                "difficulty_fit": { "passed": null, "note": null }
+            }
+        })),
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["request"]["decision"], "rejected");
+
+    let (category, curation_status): (String, String) = sqlx::query_as(
+        "SELECT category::text, curation_status::text FROM statements WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(category, "user_uploaded");
+    assert_eq!(curation_status, "rejected");
+
+    // The AUTHOR resubmits — the pre-fix handler 409'd here forever (the
+    // stuck zombie request). A fresh pending request must come back.
+    let (status, body) = request(h.router.clone(), Method::POST, &url, None, Some(&token)).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "resubmission after a decision must work: {body}"
+    );
+    let resubmitted_request_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+
+    // The approve side still works too: seed the auto-check outcome (the
+    // worker's job in production) and approve as the curator.
+    sqlx::query("UPDATE curation_requests SET reference_solution_passed = TRUE WHERE id = $1")
+        .bind(resubmitted_request_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (status, body) = request(
+        app_no_redis(&db).router,
+        Method::POST,
+        &format!("/api/curation/requests/{resubmitted_request_id}/approve"),
+        Some(json!({ "note": "well-formed and fair" })),
+        Some(&curator_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["request"]["decision"], "approved");
+
+    // Final state: the statement is curated, no request is pending anymore.
+    let (category, curation_status): (String, String) = sqlx::query_as(
+        "SELECT category::text, curation_status::text FROM statements WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(category, "curated");
+    assert_eq!(curation_status, "approved");
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM curation_requests \
+         WHERE statement_id = $1 AND decision = 'pending'",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_count, 0);
+
+    // Clean the dedicated test queue (the resubmission enqueued one more
+    // job) so it cannot pile up.
+    {
+        use redis::AsyncCommands;
+        let _: () = conn.del(&h.redis_queue).await.unwrap();
+    }
+
+    db.cleanup().await;
+}
+
+/// R-phase 3 (review M1) drift guard: the statement is marked 'pending'
+/// while NO pending request exists (data drift — e.g. a partial write from
+/// the pre-fix handler). The submit path's guarded flip must FAIL SAFE:
+/// 409, the INSERT rolls back with the tx (zero request rows for the
+/// statement), and the statement stays 'pending'. Pins the new
+/// `rows_affected()` guard directly.
+#[tokio::test]
+async fn submit_409_when_statement_pending_without_request() {
+    let Some(db) = TestDb::new().await else {
+        eprintln!("skipping: DATABASE_URL is not set or unreachable");
+        return;
+    };
+    let (token, _) = register_user(&db).await;
+    let (slug, id) = create_published_statement(&db, &token).await;
+
+    // The drift: statement 'pending', no request row at all.
+    set_pending(&db, id).await;
+
+    let (status, _body) = request(
+        app_no_redis(&db).router,
+        Method::POST,
+        &format!("/api/author/statements/{slug}/curation-requests"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The INSERT rolled back with the tx: zero request rows for the
+    // statement, and the statement is STILL pending (untouched).
+    let request_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM curation_requests WHERE statement_id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(request_count, 0, "the flip guard must roll the INSERT back");
+
+    let status: (String,) =
+        sqlx::query_as("SELECT curation_status::text FROM statements WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(status.0, "pending");
+
     db.cleanup().await;
 }
 

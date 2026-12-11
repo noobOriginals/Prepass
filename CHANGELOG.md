@@ -30,6 +30,14 @@ better curation, community, competitive programming, and the security track.
   (`docker volume rm prepass-staging` — ephemeral scratch, nothing
   persistent; the sources volume needs no action). See `docs/DEPLOY.md` §4.
 
+### Fixed
+
+- **Curation submissions are race-safe** (review finding M1): concurrent
+  double-submissions of one statement can no longer create two pending
+  requests — a new partial unique index (`WHERE decision = 'pending'`)
+  makes the loser of the race get the usual 409 — and a statement can no
+  longer be permanently locked out of curation by a double-click.
+
 ## [0.2.0] — 2026-12-10
 
 The v2 roadmap (phases 9–34), organised by the six roadmap categories of
