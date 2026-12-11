@@ -104,8 +104,8 @@ keep this section short.
 | M2 | Submitted program can forge `.etime`/`.peakmem` → timing-score fraud / TLE bypass | review M2 | R2 | fixed — R-phase 4 (`7277026`) |
 | M7 | Worker judges with the statement's current language/io_mode, not the submission's recorded one | review M7 | R2 | fixed — R-phase 4 (`7277026`) |
 | M3 | Documented `openssl rand -base64 32` breaks `DATABASE_URL` ~50% of the time | review M3 | — | fixed doc-side (`cbb1933`: hex; `.env.example` completed in R-phase 2) |
-| M4 | `make e2e` seeds a publicly-known ADMIN into the production stack; persists across `deploy-down` | review M4 | R3 | fixed — R-phase 5 |
-| M5 | `backup.sh` writes backup artifacts world-readable (644) | review M5 | R3 | fixed — R-phase 5 |
+| M4 | `make e2e` seeds a publicly-known ADMIN into the production stack; persists across `deploy-down` | review M4 | R3 | fixed — R-phase 5 (`aad1021`) |
+| M5 | `backup.sh` writes backup artifacts world-readable (644) | review M5 | R3 | fixed — R-phase 5 (`aad1021`) |
 | M6 | `.dockerignore` does not exclude `backups/` — real DB dumps enter the build context | review M6 | R3 | open |
 | M8 | CI: no `permissions:` block; actions tag-pinned, not SHA-pinned | review M8 | R3 | open |
 | M9 | Production compose services lack resource limits + container hardening | review M9 | R3 | open |
