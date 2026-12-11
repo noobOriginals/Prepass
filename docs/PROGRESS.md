@@ -100,7 +100,7 @@ Newest first, 1–3 lines each.
   checkpoint-after-N, default 20) drives an approved plan end-to-end — one
   fresh workflow agent per phase (D-007 loop → record → push → core-CI green;
   smoke/runsc/e2e block at wave end), structured returns, stop on user input /
-  plan-complete; Track A only. (hash recorded in the follow-up tracker commit)
+  plan-complete; Track A only (`9c87070`).
 - 2026-12-11 — R-phase 1 (C1): symlink-safe worker staging writes — `safepath`
   guards, per-run dir resets, per-run `/work` isolation, 0700 run root;
   SECURITY.md §1.2 write-side inventory; +20 pins (judging 160 ✓, check 595 ✓).
