@@ -100,7 +100,7 @@ Newest first, 1–3 lines each.
   (D-013 refinement): `prepass-orchestrator` = whole-plan driving only; new
   `prepass-workflow-agent` = one-phase execution only (return contract lives
   there). Each opens with an identity statement; routing descriptions are
-  mutually exclusive. (hash recorded in the follow-up tracker commit)
+  mutually exclusive (`d7e7102`).
 - 2026-12-11 — Added `prepass-orchestrator` skill (D-013): "Go" (optional
   checkpoint-after-N, default 20) drives an approved plan end-to-end — one
   fresh workflow agent per phase (D-007 loop → record → push → core-CI green;
