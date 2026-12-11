@@ -376,9 +376,10 @@ Conventions for every phase:
     lines match `@<40-hex-sha> # <version>`; YAML parses with all 9 jobs
     intact and no job-level `permissions:` overrides.)
   - CI green on the push of the phase commit (run recorded in PROGRESS). (Run
-    recorded in PROGRESS after the push — Recent sessions / Last gate run;
-    the pinned workflow is exercised end-to-end by the `compose`, `smoke`,
-    and `e2e` jobs on the same run.)
+    48897071417 on the phase push `3c07375`: **all 9 jobs green** — core
+    (rust/test/web/judging/audit/compose) + slow (judging-runsc, smoke, e2e);
+    the SHA-pinned workflow ran end-to-end. Recorded in the PROGRESS session
+    entry.)
 - [x] Gates: `make check`. (✓ exit 0 — 605 rust + 177 web,
   svelte-check 0 errors — 2026-12-12. Config-only blast radius
   (`.dockerignore` + `ci.yml`): no worker/sandbox change, so

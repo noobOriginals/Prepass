@@ -175,8 +175,11 @@ Newest first, 1–3 lines each.
   reviewer verdict GOOD — re-resolved all five pins independently via the
   GitHub API (annotated-tag derefs all match) and re-ran every M6 demo.
   Gates: `make check` ✓ exit 0 (605 rust + 177 web, svelte-check 0
-  errors). Env gotcha (not repo): the DSH sandbox denied buildx's
-  activity-file writes under `~/.docker` — `DOCKER_HOST=<orbstack sock>
+  errors). CI run 48897071417 on the phase push: **all 9 jobs green** —
+  core (rust/test/web/judging/audit/compose) + slow (judging-runsc, smoke,
+  e2e); the SHA-pinned workflow ran end-to-end. Env gotcha (not repo): the
+  DSH sandbox denied buildx's activity-file writes under `~/.docker` —
+  `DOCKER_HOST=<orbstack sock>
   DOCKER_CONFIG=<tmp>` + a buildx plugin symlink worked around it without
   escalation. Next: R-phase 7 (M9).
 - 2026-12-12 — R-phase 5 (M4 + M5): e2e admin opt-in + backup artifact
