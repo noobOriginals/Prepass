@@ -82,8 +82,7 @@ Newest first, 1–3 lines each.
 - 2026-12-11 — Docs & workflow restructure: three-layer doc model, two work
   tracks, implementer/reviewer delegation loop (max 3 rounds → escalate),
   history archive (`docs/history/`), DECISIONS.md, review report →
-  `docs/reviews/`, five project skills in `.agents/skills/`. (hash recorded in
-  the follow-up tracker commit)
+  `docs/reviews/`, five project skills in `.agents/skills/` (`db91b3f`).
 - 2026-12-10 — DEPLOY.md restructured for newcomers; review-flagged doc drift
   fixed (`cbb1933`, incl. M3); SECURITY.md residual risks 9–10 recorded
   (D-001/D-002).
