@@ -22,8 +22,8 @@ blockers, recent sessions. Per-phase operational history is archived in
   (`ff25afe`, phase 34). v1 (phases 0–8) + the v2 roadmap (phases 9–34) are
   complete; per-phase records: `docs/history/`.
 - **Open security backlog**: the 2026-12-10 deep code review
-  (`docs/reviews/2026-12-full-code-review.md`) found 31 findings (C1, H1,
-  M1–M9, L1–L20). M3 fixed doc-side (`cbb1933`); L19 + L20 recorded as
+  (`docs/reviews/2026-12-full-code-review.md`) found 38 findings (C1, H1,
+  M1–M9, L1–L27). M3 fixed doc-side (`cbb1933`); L19 + L20 recorded as
   accepted decisions (D-001 / D-002); **the rest are open — C1 + H1 block any
   public deployment.** They are the fix queue below, batched R1–R5.
 - **Active track**: post-review remediation. The R1–R5 batching was approved
@@ -60,6 +60,7 @@ keep this section short.
 | M8 | CI: no `permissions:` block; actions tag-pinned, not SHA-pinned | review M8 | R3 | open |
 | M9 | Production compose services lack resource limits + container hardening | review M9 | R3 | open |
 | L1–L18 | Low-severity batch (timing oracle, pagination overflow, error-string leaks, Java class-extraction, …) | review L1–L18 | R4 | triage pending |
+| L21–L27 | Low-severity batch part 2 (encodeURIComponent sweep, aux-fetch downgrade, `style` survives sanitize, Redis auth, `.env.example` gaps, doc nits, smoke leftovers) | review L21–L27 | R4 | triage pending |
 | L19 | Reference-solution endpoint public (UI spoiler gate is UX, not access control) | review L19 | — | by design — D-001 (SECURITY.md risk 9) |
 | L20 | Access token in localStorage (XSS-impact amplifier) | review L20 | — | accepted trade-off — D-002 (SECURITY.md risk 10) |
 | F1 | `PATCH /api/me` current-password throttling (needs a design decision first: failure-only counting, rate-limit key, lockout-DoS) | phase 22 carry-over | R5 | open |
