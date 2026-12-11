@@ -26,12 +26,12 @@ blockers, recent sessions. Per-phase operational history is archived in
   M1–M9, L1–L27). M3 fixed doc-side (`cbb1933`); L19 + L20 recorded as
   accepted decisions (D-001 / D-002); **the rest are open — C1 + H1 block any
   public deployment.** They are the fix queue below, batched R1–R5.
-- **Active track**: post-review remediation. The R1–R5 batching was approved
-  in principle 2026-12-11; the plan file
-  (`docs/plans/2026-12-review-remediation.md`) is **drafted 2026-12-11** —
-  12 phases covering all 35 open findings + carry-overs F1–F3, with decisions
-  D-011 (H1 socket strategy) + D-012 (F1 throttling) drafted for approval.
-  **Awaiting user approval** (D-008). Next step: approve → phase 1 (C1).
+- **Active track**: post-review remediation. The plan
+  (`docs/plans/2026-12-review-remediation.md`) is **approved 2026-12-11**
+  (D-008): 12 phases covering all 35 open findings + carry-overs F1–F3.
+  D-011 (scoped socket proxy) + D-012 (current-password throttling) seeded
+  into DECISIONS.md. Next step: R-phase 1 (C1 — symlink-safe worker staging
+  writes).
 - **Last full gate run** (phase 34, reviewer re-ran): lint ✓, test ✓ (575),
   web-check ✓, web-test ✓ (177), test-judging ✓ (140), e2e ✓ (23/23),
   smoke ✓, audit ✓ (0 vulns; the tracked chrono warning).
@@ -82,6 +82,10 @@ fix" becomes a DECISIONS.md entry, not silence.
 
 Newest first, 1–3 lines each.
 
+- 2026-12-11 — Review-remediation plan drafted + approved (D-008): 12 phases
+  over all 35 open findings + F1–F3, red-teamed pre-approval; D-011 (socket
+  proxy) + D-012 (password-change throttling) seeded; L21–L27 folded into the
+  queue, count corrected 31→38 (`bb096ae`, `ab6adbd`). Next: R-phase 1 (C1).
 - 2026-12-11 — Docs & workflow restructure: three-layer doc model, two work
   tracks, implementer/reviewer delegation loop (max 3 rounds → escalate),
   history archive (`docs/history/`), DECISIONS.md, review report →

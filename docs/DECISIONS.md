@@ -17,6 +17,8 @@ does not make them. Superseded entries are marked, never deleted.
 | D-008 | Plan-review gate: no phase starts without user approval | accepted |
 | D-009 | Skills live in `.agents/skills/`; AGENTS.md is self-sufficient without them | accepted |
 | D-010 | Review ritual: ID'd findings flow to the queue; won't-fix = a decision | accepted |
+| D-011 | Worker Docker-socket exposure: scoped socket proxy | accepted |
+| D-012 | Current-password throttling: failure-only, per-user, bounded window | accepted |
 
 ---
 
@@ -181,3 +183,59 @@ agree at all times.
 
 **Consequences**: The pipeline is self-feeding (review → capture → triage →
 plan → implement → review); drift between report and tracker is a P0 doc bug.
+
+## D-011 — Worker Docker-socket exposure: scoped socket proxy
+
+**Date**: 2026-12-11 (approved with the review-remediation plan) ·
+**Status**: accepted
+
+**Context**: The worker container mounts `/var/run/docker.sock` → full Docker
+API (2026-12 review H1: host-root-equivalent, the amplifier that turns C1's
+arbitrary-write primitive into host compromise). The worker needs only a
+slice: container create/start/kill/rm/inspect/wait, image pull/inspect, volume
+inspect (seccomp host-path resolution). SECURITY.md §7.1 had documented the
+socket as irreducible. Options weighed: (A) scoped socket proxy, (B) dedicated
+docker host/VM for judges, (C) harden-only with the raw socket kept.
+
+**Decision**: Option A — front the socket with `tecnativa/docker-socket-proxy`
+scoped to exactly the endpoints the worker needs; the worker talks to the
+proxy; **no socket mount on the worker**; the worker runs non-root and carries
+the full hardening set (`cap_drop: [ALL]`, `no-new-privileges`, resource
+limits, log rotation). Implemented in the review-remediation plan, phase 2.
+(B — a dedicated judge host — stays a future option if the topology outgrows
+the single VM.)
+
+**Consequences**: The full-API exposure is removed even if another worker RCE
+appears; one more production component (and failure mode) enters the stack;
+SECURITY.md §7.1 + DEPLOY.md are updated to the final topology and the
+residual-risk entry is revised accordingly.
+
+## D-012 — Current-password throttling: failure-only, per-user, bounded window
+
+**Date**: 2026-12-11 (approved with the review-remediation plan) ·
+**Status**: accepted
+
+**Context**: `PATCH /api/me` proves possession of the current password for
+sensitive changes with no throttle → a stolen access token enables online
+brute-force (queue item F1; decision points: failure-only counting,
+rate-limit key, lockout-DoS). Existing infrastructure: in-memory sliding-window
+throttles (`apps/api/src/auth/throttle.rs`) and the per-user limiter keyed
+`(user_id, action)` with `rate_limit_configs` budgets
+(`apps/api/src/rate_limit.rs`) — a fixed 1-hour window recording every attempt.
+
+**Decision**: Failure-only counting — only wrong-`current_password`
+verifications consume budget; a success resets the user's failure counter.
+Per-user key via the existing `(user_id, action)` shape, new action key
+(`password_change_proof`), seeded budget **5 failures / 15 min**,
+admin-tunable via `rate_limit_configs`. No IP key: the codebase deliberately
+does not trust `X-Forwarded-For`, and an IP key would let an attacker burn a
+victim's budget from the victim's network. No hard lockout — **429 +
+`Retry-After`** until the window slides (a permanent lockout is a worse DoS).
+The frontend must not treat 429 as session expiry (Phase 22's 400-vs-401
+lesson, extended). The required limiter extension (per-check window +
+clear-on-success path) is part of the remediation plan's phase 10.
+
+**Consequences**: Brute-force through a stolen token is capped at ≤5
+argon2id-verified attempts per 15 min per user; legitimate users are affected
+only after 5 wrong passwords (typo-tolerant); operators tune the budget
+without a deploy.

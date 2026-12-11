@@ -1,6 +1,6 @@
 # Plan: Review remediation — waves R1–R5 (2026-12)
 
-Status: draft
+Status: approved (2026-12-11, by the user)
 Source: `docs/reviews/2026-12-full-code-review.md` (38 findings; 35 open after
 M3's doc fix and D-001/D-002) + fix-queue carry-overs F1–F3. The R1–R5
 batching was approved in principle 2026-12-11 (PROGRESS fix queue).
@@ -10,9 +10,10 @@ first; the rest follow in severity order.
 Scope: **in** — the 35 open queue items (C1, H1, M1–M2, M4–M9, L1–L18,
 L21–L27) and F1–F3. **out** — new features; product changes beyond F1's
 throttling policy; re-litigating D-001/D-002; M3 (already fixed, `cbb1933`).
-Decisions needed: **D-011** (H1 — Docker-socket strategy) and **D-012** (F1 —
-current-password throttling policy). Drafts in the appendix; the user picks at
-approval; entries seed into `docs/DECISIONS.md` with the approval.
+Decisions: **D-011** (H1 — Docker-socket strategy) and **D-012** (F1 —
+current-password throttling policy) were drafted in the appendix, picked by
+the user at approval, and seeded into `docs/DECISIONS.md`: D-011 = Option A
+(scoped socket proxy); D-012 = confirmed as proposed.
 Review cadence: per-phase reviewer in the standing D-007 loop; plus a full
 security re-review (`prepass-security` ritual) after phase 2 and at wave end.
 
@@ -328,74 +329,20 @@ Conventions for every phase:
   allowance is pre-authorized in the phase.
 - **Phase 9's scope is unknown until phase 8.** The 9a/9b split rule is in the
   phase; items never get dropped silently.
-- Decisions D-011/D-012 are drafted in the appendix below — implementation
-  reads decisions, never invents them (AGENTS.md §6).
+- Decisions D-011/D-012 are seeded into `docs/DECISIONS.md` (see the
+  appendix pointer below) — implementation reads decisions, never
+  invents them (AGENTS.md §6).
 
 ---
 
-## Appendix — decisions to seed on approval
+## Appendix — decisions
 
-### D-011 (draft) — Worker Docker-socket strategy (closes H1)
+Seeded into `docs/DECISIONS.md` on approval (2026-12-11):
 
-**Options pending user pick; the seeded DECISIONS.md entry states the chosen
-option as the Decision (ADR-lite: Context → Decision → Consequences).**
+- **D-011** — Worker Docker-socket exposure: scoped socket proxy (Option A);
+  worker non-root, no socket mount, full hardening set.
+- **D-012** — Current-password throttling: failure-only counting, per-user
+  key, 5-failures/15-min budget, 429 + `Retry-After`, no hard lockout.
 
-**Context**: the worker container mounts `/var/run/docker.sock` → full Docker
-API (review H1: host-root-equivalent, the amplifier that turns C1 into host
-compromise). The worker needs only a slice: container create/start/kill/rm/
-inspect/wait, image pull/inspect, volume inspect (seccomp host-path
-resolution, `apps/worker/src/staging.rs`). SECURITY.md §7.1 documents the
-socket as irreducible in the current topology.
-
-**Options**:
-- **A — socket proxy** (recommended): `tecnativa/docker-socket-proxy` scoped
-  to the needed endpoints; worker talks to the proxy; no socket mount; worker
-  non-root. Narrowest API surface; one more production component.
-- **C — harden-only**: keep the raw socket; worker gets `cap_drop: [ALL]`,
-  `no-new-privileges`, resource limits, non-root + socket gid where feasible;
-  residual risk documented. The review's stated minimum. Meets the C1+H1
-  "block public deployment" bar only together with phase 1.
-- (B — dedicated docker host/VM for judges: strongest, but an operational
-  topology change beyond this wave; noted as a future option, not decided.)
-
-**Consequences**: A removes the full-API exposure even if another worker RCE
-appears; C keeps the stack simpler but leaves "any worker compromise → full
-Docker API → host root" as accepted risk. Phase 2 implements the choice;
-SECURITY.md §7.1 records whichever lands. The worker's M9 hardening set
-applies in both cases.
-
-### D-012 (draft) — Current-password throttling on `PATCH /api/me` (closes F1)
-
-**Context**: changing the password (and other sensitive profile changes)
-proves possession of the current password with no throttle → a stolen access
-token enables online brute-force. Queue F1 names the decision points:
-failure-only counting, rate-limit key, lockout-DoS. Existing infrastructure:
-in-memory sliding-window throttles (`apps/api/src/auth/throttle.rs`) and the
-per-user write limiter keyed `(user_id, action)` with admin-editable budgets
-in `rate_limit_configs` (`apps/api/src/rate_limit.rs`) — currently a fixed
-1-hour window that records every attempt, so the extension below is required.
-
-**Decision (proposed)**:
-- **Failure-only counting**: only wrong-`current_password` verifications
-  consume budget; a success resets the user's failure counter (matches the
-  threat model — spraying wrong passwords, not right ones).
-- **Per-user key** via the existing `(user_id, action)` limiter shape, new
-  action key (e.g. `password_change_proof`) with a seeded
-  `rate_limit_configs` budget (proposed: 5 failures / 15 min, admin-tunable).
-  No IP-based key: the codebase deliberately does not trust
-  `X-Forwarded-For` (throttle.rs header), and an IP key would let an attacker
-  burn a victim's budget from the victim's network.
-- **No hard lockout**: when the budget is exhausted, return 429 with
-  `Retry-After` until the window slides — an attacker burning a stolen-token
-  victim's budget degrades to a temporary denial for that victim, which
-  bounded windows contain; a permanent lockout would be a worse DoS.
-- **Response code**: 429 (established by the submission rate limiter), and
-  the frontend must not treat it as session expiry (Phase 22's 400-vs-401
-  lesson, extended).
-- **Limiter extension** (in scope for phase 10, pinned here): a per-check
-  window on the existing primitive (the `check_with_window` shape) and a
-  clear-on-success path for the failure counter.
-
-**Consequences**: brute-force through a stolen token costs argon2id-verified
-attempts at ≤5/15min/user; legitimate users are affected only after 5 wrong
-passwords (typo-tolerant); operators can tune the budget without a deploy.
+Read the DECISIONS.md entries for the full context — implementation reads
+decisions, never invents them.
