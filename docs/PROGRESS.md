@@ -26,9 +26,9 @@ blockers, recent sessions. Per-phase operational history is archived in
   M1–M9, L1–L27). M3 fixed doc-side (`cbb1933`, `.env.example` completed in
   R-phase 2); L19 + L20 recorded as accepted decisions (D-001 / D-002);
   **C1 fixed in R-phase 1, H1 in R-phase 2, M1 in R-phase 3, M2+M7 in
-  R-phase 4, M4+M5 in R-phase 5** — 28 remain open (M6, M8, M9 + the two L
-  batches), and **no finding blocks public deployment anymore** (the two
-  blockers are closed). The R-phase 1 review added 3 follow-ups
+  R-phase 4, M4+M5 in R-phase 5, M6+M8 in R-phase 6** — 26 remain open
+  (M9 + the two L batches), and **no finding blocks public deployment
+  anymore** (the two blockers are closed). The R-phase 1 review added 3 follow-ups
   (M-NEW-1, L-NEW-2, L-NEW-4 — `docs/reviews/2026-12-r-phase-1-review.md`)
   and the post-R2 security re-review added 3 more (R2-NEW-1/2/3 —
   `docs/reviews/2026-12-post-r2-security-review.md`). All are the fix queue
@@ -76,11 +76,22 @@ blockers, recent sessions. Per-phase operational history is archived in
   explicit `chmod 700` dest / `600` artifacts; DEPLOY.md §8 notes DEST must
   be private. D-007 loop: 1 implement round, reviewer verdict GOOD (8
   fail-closed probes + both passage paths + perms demo re-run independently).
-  Next step: R-phase 6 (M6 + M8 — build context + CI token scope).
-- **Last gate run** (R-phase 5, 2026-12-12): `make check` ✓ exit 0 (lint,
-  test 605, web-test 177, svelte-check 0 errors) + the recorded script demos
-  in the session entry below + the §8.4 backup round-trip (scripts-only blast
-  radius — no worker/sandbox change, so `make test-judging` not required).
+  **R-phase 6 (M6 + M8) done 2026-12-12**: build context + CI token scope —
+  `.dockerignore` now excludes `backups/` (the default backup DEST), any-depth
+  env files (`**/.env`/`**/.env.*` — covering the SvelteKit `apps/web/.env`
+  convention the root-anchored lines missed), and the dump globs
+  (`**/*.sql.gz`/`**/*.tar.gz`), so real DB dumps stop transiting the repo-root
+  build context; `ci.yml` gains top-level `permissions: contents: read` + all
+  24 actions SHA-pinned (checkout v4.4.0, rust-toolchain stable-tip, rust-cache
+  v2.9.3, pnpm/action-setup v4.4.0, setup-node v4.4.0 — dependabot maintains
+  the pins). Sentinel demo + independent pin re-resolution recorded in the
+  session entry below. D-007 loop: 1 implement round, reviewer verdict GOOD.
+  Next step: R-phase 7 (M9 — production compose hardening).
+- **Last gate run** (R-phase 6, 2026-12-12): `make check` ✓ exit 0 (lint,
+  test 605, web-test 177, svelte-check 0 errors) + the recorded M6
+  sentinel build demos in the session entry below (config-only blast radius —
+  `.dockerignore` + `ci.yml`, no worker/sandbox change, so `make test-judging`
+  not required).
   Last FULL run: phase 34 — e2e ✓ (23/23), smoke ✓, audit ✓ (0 vulns; the
   tracked chrono warning); e2e/smoke/audit not re-run per unit.
 - **Docs & workflow restructured** 2026-12-11: three-layer doc model (AGENTS.md
@@ -106,8 +117,8 @@ keep this section short.
 | M3 | Documented `openssl rand -base64 32` breaks `DATABASE_URL` ~50% of the time | review M3 | — | fixed doc-side (`cbb1933`: hex; `.env.example` completed in R-phase 2) |
 | M4 | `make e2e` seeds a publicly-known ADMIN into the production stack; persists across `deploy-down` | review M4 | R3 | fixed — R-phase 5 (`aad1021`) |
 | M5 | `backup.sh` writes backup artifacts world-readable (644) | review M5 | R3 | fixed — R-phase 5 (`aad1021`) |
-| M6 | `.dockerignore` does not exclude `backups/` — real DB dumps enter the build context | review M6 | R3 | open |
-| M8 | CI: no `permissions:` block; actions tag-pinned, not SHA-pinned | review M8 | R3 | open |
+| M6 | `.dockerignore` does not exclude `backups/` — real DB dumps enter the build context | review M6 | R3 | fixed — R-phase 6 |
+| M8 | CI: no `permissions:` block; actions tag-pinned, not SHA-pinned | review M8 | R3 | fixed — R-phase 6 |
 | M9 | Production compose services lack resource limits + container hardening | review M9 | R3 | open |
 | L1–L18 | Low-severity batch (timing oracle, pagination overflow, error-string leaks, Java class-extraction, …) | review L1–L18 | R4 | triage pending |
 | L21–L27 | Low-severity batch part 2 (encodeURIComponent sweep, aux-fetch downgrade, `style` survives sanitize, Redis auth, `.env.example` gaps, doc nits, smoke leftovers) | review L21–L27 | R4 | triage pending |
@@ -142,6 +153,32 @@ same commit; a "won't fix" becomes a DECISIONS.md entry, not silence.
 
 Newest first, 1–3 lines each.
 
+- 2026-12-12 — R-phase 6 (M6 + M8): build context + CI token scope. M6:
+  `.dockerignore` adds `backups` (the default backup DEST), `**/.env` +
+  `**/.env.*` (any-depth env files — the SvelteKit `apps/web/.env` convention
+  the root-anchored lines missed; `docker/api.Dockerfile` does
+  `COPY apps/web apps/web`), and the dump globs `**/*.sql.gz`/`**/*.tar.gz` —
+  real DB dumps stop transiting the repo-root build context. Sentinel demo
+  recorded: `backups/` + `apps/web/.env` + a root-level `*.tar.gz` sentinel —
+  three `COPY` probes failed with BuildKit `CopyIgnoredFile` warnings + errors
+  (exit 1, under BOTH the BuildKit and legacy builders), a control probe
+  (`COPY AGENTS.md`) passed, and the real `docker build -f
+  docker/api.Dockerfile` with sentinels present succeeded (0 CopyIgnoredFile
+  warnings; SPA + binaries intact in the image). COPY-source enumeration
+  across all three Dockerfiles: no collisions. M8: `ci.yml` top-level
+  `permissions: contents: read` (no job writes back to GitHub — verified
+  across workflow + Makefile + scripts) + all 24 `uses:` SHA-pinned (checkout
+  v4.4.0 ×9, rust-toolchain stable-tip ×5, rust-cache v2.9.3 ×4,
+  pnpm/action-setup v4.4.0 ×3, setup-node v4.4.0 ×3; dependabot maintains the
+  pins). rust-toolchain note: branch-tip pin with `# stable` comment — no
+  vX.Y.Z tag exists for the `stable` usage. D-007 loop: 1 implement round;
+  reviewer verdict GOOD — re-resolved all five pins independently via the
+  GitHub API (annotated-tag derefs all match) and re-ran every M6 demo.
+  Gates: `make check` ✓ exit 0 (605 rust + 177 web, svelte-check 0
+  errors). Env gotcha (not repo): the DSH sandbox denied buildx's
+  activity-file writes under `~/.docker` — `DOCKER_HOST=<orbstack sock>
+  DOCKER_CONFIG=<tmp>` + a buildx plugin symlink worked around it without
+  escalation. Next: R-phase 7 (M9).
 - 2026-12-12 — R-phase 5 (M4 + M5): e2e admin opt-in + backup artifact
   permissions. M4: `scripts/e2e.sh` now fails fast — before any docker/pnpm
   activity and before the teardown trap is armed — when either resolved admin

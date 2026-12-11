@@ -40,6 +40,15 @@ better curation, community, competitive programming, and the security track.
   `700` and every artifact to `600` — the dump holds Argon2 hashes, emails
   and handles; the sources tar holds user code. DEST must be private
   (`docs/DEPLOY.md` §8).
+- **Real DB dumps no longer transit the Docker build context** (review
+  finding M6): `.dockerignore` now excludes `backups/` (the default backup
+  destination), env files at ANY depth (`**/.env`, `**/.env.*` — including
+  the SvelteKit `apps/web/.env` convention the root-anchored lines missed),
+  and the dump globs `**/*.sql.gz` / `**/*.tar.gz`.
+- **CI runs least-privilege with immutable action pins** (review finding M8):
+  the workflow sets a top-level `permissions: contents: read`, and every
+  action is pinned to a full commit SHA (Dependabot maintains the pins) — a
+  moved or compromised action tag can no longer execute with the repo token.
 
 ### Fixed
 

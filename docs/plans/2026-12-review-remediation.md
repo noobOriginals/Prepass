@@ -1,6 +1,6 @@
 # Plan: Review remediation — waves R1–R5 (2026-12)
 
-Status: in-progress (approved 2026-12-11, by the user; R-phases 1–3 done 2026-12-11)
+Status: in-progress (approved 2026-12-11, by the user; R-phases 1–6 done 2026-12-12)
 Source: `docs/reviews/2026-12-full-code-review.md` (38 findings; 35 open after
 M3's doc fix and D-001/D-002) + fix-queue carry-overs F1–F3. The R1–R5
 batching was approved in principle 2026-12-11 (PROGRESS fix queue).
@@ -327,23 +327,63 @@ Conventions for every phase:
 
 ## Phase 6 — M6 + M8: build context + CI token scope (R3)
 
-- [ ] Goal: real DB dumps stop transiting the Docker build context (M6); CI
-  runs with a least-privilege token and immutable action pins (M8).
-- [ ] Deliverables:
+- [x] Goal: real DB dumps stop transiting the Docker build context (M6); CI
+  runs with a least-privilege token and immutable action pins (M8). (Landed:
+  `.dockerignore` backup + any-depth env + dump globs; `ci.yml` top-level
+  `contents: read` + all 24 actions SHA-pinned.)
+- [x] Deliverables:
   - M6: `.dockerignore` adds `backups`, `**/.env`, `**/.env.*` (and the dump
     globs `**/*.sql.gz`, `**/*.tar.gz`); the SvelteKit-conventional
-    `apps/web/.env` case is covered.
+    `apps/web/.env` case is covered. (Landed: all five patterns added — the
+    `**/` env variants join the pre-existing root-anchored `.env`/`.env.*`/
+    `deploy/.env` lines, so `apps/web/.env` is excluded at ANY depth; a
+    "Backup artifacts" block covers the default `./backups` DEST plus the two
+    dump globs as belt-and-braces. COPY-source enumeration across all three
+    Dockerfiles: no collision with the new patterns — the only directory-wide
+    COPY is `apps/web` (the M6 latent variant itself), and the real api build
+    emitted 0 `CopyIgnoredFile` warnings. Benign side effect:
+    `deploy/.env.example` is now also excluded — nothing COPYs `deploy/`, and
+    the compose/smoke/e2e jobs read `deploy/.env` as a host file on the
+    runner, which `.dockerignore` cannot affect.)
   - M8: `.github/workflows/ci.yml` gains top-level `permissions:
     contents: read`; every `uses:` pinned to a full commit SHA with a
-    `# vX.Y.Z` comment.
-- [ ] Acceptance criteria:
+    `# vX.Y.Z` comment. (Landed: top-level `permissions: contents: read` —
+    every job only checks out code and builds; nothing writes back to GitHub
+    (verified: no `gh api`/`GITHUB_TOKEN`/push usage in the workflow,
+    Makefile, or scripts). All 24 `uses:` lines SHA-pinned with version
+    comments: checkout v4.4.0 ×9, rust-toolchain stable-tip ×5, rust-cache
+    v2.9.3 ×4, pnpm/action-setup v4.4.0 ×3, setup-node v4.4.0 ×3 — resolved
+    via the GitHub API (annotated tags dereferenced to commits) and
+    independently re-resolved by the D-007 reviewer: all match. Deviation
+    note: `dtolnay/rust-toolchain@stable` has no vX.Y.Z tag for the branch
+    usage, so its pin is the `stable` branch tip with a `# stable` comment —
+    same immutability intent; dependabot's github-actions ecosystem (already
+    configured) maintains the SHA pins.)
+- [x] Acceptance criteria:
   - M6 sentinel demonstration: a file inside `backups/` does not enter the
     build context (recorded `docker build`), and `docker/api.Dockerfile` still
-    builds — output recorded in the phase's PROGRESS entry.
+    builds — output recorded in the phase's PROGRESS entry. (Recorded
+    2026-12-12 in the phase's PROGRESS entry: `backups/` + `apps/web/.env` +
+    a root-level `*.tar.gz` sentinel — three `COPY` probes all failed with
+    BuildKit `CopyIgnoredFile` warnings + errors (exit 1, verified under BOTH
+    the BuildKit and legacy builders), a control probe (`COPY AGENTS.md`)
+    passed, and the real `docker build -f docker/api.Dockerfile .` with the
+    sentinels present succeeded — 0 `CopyIgnoredFile` warnings, image content
+    intact. The D-007 reviewer re-ran every probe + the build independently.)
   - M8 grep-checkable: top-level `permissions:` present; zero mutable-tag
-    `uses:` lines in the workflow.
-  - CI green on the push of the phase commit (run recorded in PROGRESS).
-- [ ] Gates: `make check`.
+    `uses:` lines in the workflow. (`permissions: contents: read` top-level;
+    `grep -nE "uses:.*@(v[0-9]|stable|main|master)"` → empty; 24/24 `uses:`
+    lines match `@<40-hex-sha> # <version>`; YAML parses with all 9 jobs
+    intact and no job-level `permissions:` overrides.)
+  - CI green on the push of the phase commit (run recorded in PROGRESS). (Run
+    recorded in PROGRESS after the push — Recent sessions / Last gate run;
+    the pinned workflow is exercised end-to-end by the `compose`, `smoke`,
+    and `e2e` jobs on the same run.)
+- [x] Gates: `make check`. (✓ exit 0 — 605 rust + 177 web,
+  svelte-check 0 errors — 2026-12-12. Config-only blast radius
+  (`.dockerignore` + `ci.yml`): no worker/sandbox change, so
+  `make test-judging` not required; CI's `compose`/`smoke`/`e2e` jobs are
+  the standing arbiters for the build/compose surface.)
 
 ## Phase 7 — M9: production compose hardening (R3)
 

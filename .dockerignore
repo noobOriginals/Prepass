@@ -6,8 +6,9 @@
 # below is either dead weight in
 # the context (a local cargo target/ alone is gigabytes — it used to be
 # shipped to the daemon on every build) or must never enter an image build
-# (env files with secrets). If a Dockerfile ever starts COPYing something
-# excluded here, remove it from this file in the same change.
+# (env files with secrets, backup dumps with real user data — see "Backup
+# artifacts" below). If a Dockerfile ever starts COPYing something excluded
+# here, remove it from this file in the same change.
 
 # VCS + local state
 .git
@@ -30,6 +31,19 @@ apps/e2e/test-results
 apps/e2e/playwright-report
 
 # Secrets — config comes from the container environment, never the context.
+# The root lines anchor to the repo root; the `**/` variants cover env files
+# at ANY depth — SvelteKit's convention is `apps/web/.env`, which a
+# root-anchored line would miss (M6).
 .env
 .env.*
+**/.env
+**/.env.*
 deploy/.env
+
+# Backup artifacts — `scripts/backup.sh` defaults to ./backups (gitignored):
+# real DB dumps + source tars full of user data. They must never transit the
+# build context (M6). The dump globs are belt-and-braces in case a backup
+# tree ever reappears elsewhere in the source tree.
+backups
+**/*.sql.gz
+**/*.tar.gz
