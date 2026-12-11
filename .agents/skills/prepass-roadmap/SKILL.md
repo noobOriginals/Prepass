@@ -91,3 +91,10 @@ release policy.
   drifted — fix the docs before continuing work.
 - **Tracker consistency**: PROGRESS Current state ↔ plan checkboxes ↔ queue ↔
   git log. Any drift: fix the tracker first (AGENTS.md §6).
+
+## Related
+
+- `prepass-orchestrator` — the automated variant: one "Go" (optional
+  checkpoint-after-N, default 20) drives this ceremony phase-by-phase — a
+  fresh workflow agent per phase, structured returns, push + core-CI green per
+  phase, stop on user input or plan completion (D-013). Track A only.

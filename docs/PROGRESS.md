@@ -96,6 +96,11 @@ entry, not silence.
 
 Newest first, 1–3 lines each.
 
+- 2026-12-11 — Added `prepass-orchestrator` skill (D-013): "Go" (optional
+  checkpoint-after-N, default 20) drives an approved plan end-to-end — one
+  fresh workflow agent per phase (D-007 loop → record → push → core-CI green;
+  smoke/runsc/e2e block at wave end), structured returns, stop on user input /
+  plan-complete; Track A only. (hash recorded in the follow-up tracker commit)
 - 2026-12-11 — R-phase 1 (C1): symlink-safe worker staging writes — `safepath`
   guards, per-run dir resets, per-run `/work` isolation, 0700 run root;
   SECURITY.md §1.2 write-side inventory; +20 pins (judging 160 ✓, check 595 ✓).
