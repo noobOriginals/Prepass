@@ -24,17 +24,25 @@ blockers, recent sessions. Per-phase operational history is archived in
 - **Open security backlog**: the 2026-12-10 deep code review
   (`docs/reviews/2026-12-full-code-review.md`) found 38 findings (C1, H1,
   M1–M9, L1–L27). M3 fixed doc-side (`cbb1933`); L19 + L20 recorded as
-  accepted decisions (D-001 / D-002); **the rest are open — C1 + H1 block any
-  public deployment.** They are the fix queue below, batched R1–R5.
+  accepted decisions (D-001 / D-002); **C1 fixed in R-phase 1** — 34 remain
+  open, and **H1 still blocks any public deployment**. The R-phase 1 review
+  added 3 follow-ups (M-NEW-1, L-NEW-2, L-NEW-4 —
+  `docs/reviews/2026-12-r-phase-1-review.md`). All are the fix queue below.
 - **Active track**: post-review remediation. The plan
-  (`docs/plans/2026-12-review-remediation.md`) is **approved 2026-12-11**
-  (D-008): 12 phases covering all 35 open findings + carry-overs F1–F3.
-  D-011 (scoped socket proxy) + D-012 (current-password throttling) seeded
-  into DECISIONS.md. Next step: R-phase 1 (C1 — symlink-safe worker staging
-  writes).
-- **Last full gate run** (phase 34, reviewer re-ran): lint ✓, test ✓ (575),
-  web-check ✓, web-test ✓ (177), test-judging ✓ (140), e2e ✓ (23/23),
-  smoke ✓, audit ✓ (0 vulns; the tracked chrono warning).
+  (`docs/plans/2026-12-review-remediation.md`) is **in-progress**
+  (approved 2026-12-11, D-008): 12 phases covering all 35 open findings +
+  carry-overs F1–F3. **R-phase 1 (C1) done 2026-12-11**: symlink-safe worker
+  staging writes — guarded write path (`apps/worker/src/safepath.rs`:
+  symlink walk + `O_NOFOLLOW`, permanent `Staging` on violation), per-run dir
+  resets, per-run `/work` isolation (each container mounts its OWN staging
+  dir), worker-private 0700 run root (the 0777 + no-sticky pattern is gone);
+  SECURITY.md §1.2 carries the write-side inventory; +20 pin tests
+  (test-judging 160 ✓, check ✓). Next step: R-phase 2 (H1 — worker
+  container hardening + scoped socket proxy, D-011).
+- **Last gate run** (R-phase 1, 2026-12-11, reviewer re-ran): lint ✓,
+  test ✓ (595), test-judging ✓ (160), web-test ✓ (177), svelte-check ✓.
+  Last FULL run: phase 34 — e2e ✓ (23/23), smoke ✓, audit ✓ (0 vulns; the
+  tracked chrono warning); e2e/smoke/audit not re-run per unit.
 - **Docs & workflow restructured** 2026-12-11: three-layer doc model (AGENTS.md
   / `.agents/skills/` / `docs/`), two work tracks, implementer/reviewer
   delegation loop — decisions D-005…D-010.
@@ -50,7 +58,7 @@ keep this section short.
 
 | ID | Item | Source | Batch | Status |
 |---|---|---|---|---|
-| C1 | Sandbox symlink-following write paths → arbitrary-path, arbitrary-content write as root (worker) | review C1 | R1 | open |
+| C1 | Sandbox symlink-following write paths → arbitrary-path, arbitrary-content write as root (worker) | review C1 | R1 | fixed — R-phase 1 |
 | H1 | Worker container is host-root-equivalent (docker socket, no compensating restrictions) | review H1 | R1 | open |
 | M1 | Concurrent curation submissions race → statement permanently locked out of curation | review M1 | R2 | open |
 | M2 | Submitted program can forge `.etime`/`.peakmem` → timing-score fraud / TLE bypass | review M2 | R2 | open |
@@ -63,16 +71,22 @@ keep this section short.
 | M9 | Production compose services lack resource limits + container hardening | review M9 | R3 | open |
 | L1–L18 | Low-severity batch (timing oracle, pagination overflow, error-string leaks, Java class-extraction, …) | review L1–L18 | R4 | triage pending |
 | L21–L27 | Low-severity batch part 2 (encodeURIComponent sweep, aux-fetch downgrade, `style` survives sanitize, Redis auth, `.env.example` gaps, doc nits, smoke leftovers) | review L21–L27 | R4 | triage pending |
+| M-NEW-1 | Per-run disk watchdog dropped the per-job total cap — worst case runs × 256 MB (~51 GB, 100-subtask job); availability | R-phase 1 review | — | open — §6 note landed; fix = post-read-back cleanup or job-wide budget |
+| L-NEW-2 | `safepath::chown_sandbox` comment claims chown doesn't follow symlinks (it does; lchown doesn't) — switch to `lchown` or correct the comment | R-phase 1 review | — | open |
+| L-NEW-4 | Heartbeat write (`queue.rs`) unguarded — pre-existing, outside staging scope; low exploitability | R-phase 1 review | — | open — triage (fix vs won't-fix) |
+| L-NEW-3 | PROGRESS gate-run line stale (tracker drift) | R-phase 1 review | — | fixed in R-phase 1 record |
 | L19 | Reference-solution endpoint public (UI spoiler gate is UX, not access control) | review L19 | — | by design — D-001 (SECURITY.md risk 9) |
 | L20 | Access token in localStorage (XSS-impact amplifier) | review L20 | — | accepted trade-off — D-002 (SECURITY.md risk 10) |
 | F1 | `PATCH /api/me` current-password throttling (needs a design decision first: failure-only counting, rate-limit key, lockout-DoS) | phase 22 carry-over | R5 | open |
 | F2 | sqlx 0.9.x upgrade (clears the two documented audit ignores) | phase 9 note | R5 | open |
 | F3 | Seed exists-check → insert non-atomic; apps/e2e package version 0.0.0 | phase 33 polish | R5 | open |
 
-Batches R1–R5 refer to the review-remediation wave (plan file pending — see
-Current state): R1 = C1+H1 · R2 = M1,M2,M7 · R3 = M4–M6,M8,M9 · R4 = L-triage ·
-R5 = carry-overs. Tick items + note the fix commit in the same commit; a "won't
-fix" becomes a DECISIONS.md entry, not silence.
+Batches R1–R5 refer to the review-remediation wave (plan file in-progress —
+see Current state): R1 = C1+H1 · R2 = M1,M2,M7 · R3 = M4–M6,M8,M9 · R4 =
+L-triage · R5 = carry-overs. Batch "—" items come from the R-phase 1 review
+(`docs/reviews/2026-12-r-phase-1-review.md`) and await triage. Tick items +
+note the fix commit in the same commit; a "won't fix" becomes a DECISIONS.md
+entry, not silence.
 
 ## Blockers
 
@@ -82,6 +96,12 @@ fix" becomes a DECISIONS.md entry, not silence.
 
 Newest first, 1–3 lines each.
 
+- 2026-12-11 — R-phase 1 (C1): symlink-safe worker staging writes — `safepath`
+  guards, per-run dir resets, per-run `/work` isolation, 0700 run root;
+  SECURITY.md §1.2 write-side inventory; +20 pins (judging 160 ✓, check 595 ✓).
+  Reviewer re-ran all gates — verdict GOOD; follow-ups queued: M-NEW-1
+  (watchdog per-job total cap), L-NEW-2 (chown comment), L-NEW-4 (heartbeat
+  write). Next: R2 (H1).
 - 2026-12-11 — Review-remediation plan drafted + approved (D-008): 12 phases
   over all 35 open findings + F1–F3, red-teamed pre-approval; D-011 (socket
   proxy) + D-012 (password-change throttling) seeded; L21–L27 folded into the

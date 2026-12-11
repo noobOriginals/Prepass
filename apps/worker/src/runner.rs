@@ -5,6 +5,15 @@
 //! aggregate → persist (cached score). Example subtasks are never executed:
 //! they are a preview, excluded from the aggregate.
 //!
+//! Staging layout (R-phase 1, finding C1 — `crate::safepath`): the run root
+//! is WORKER-PRIVATE (0700, never bind-mounted). Every container run — the
+//! compile, each subtask run, each evaluator run — gets its OWN staging dir
+//! (`compile/`, `run-<pos>/`, `eval-<pos>/`) mounted at `/work` for that run
+//! alone, so one run can never touch another's staging or the run root.
+//! Compiled artifacts and sources cross between staging areas ONLY through
+//! guarded worker reads+writes (`safepath::safe_write_file*`), and every
+//! staging dir is reset before it is staged into.
+//!
 //! Verdicts:
 //!   timed_out              → time_limit_exceeded   (score 0)
 //!   OOM / peak > limit     → memory_limit_exceeded  (score 0)
@@ -27,6 +36,7 @@ use crate::languages;
 use crate::models::{
     ComparisonType, IoMode, Language, SubmissionStatus, SubtaskRecord, SubtaskVerdict,
 };
+use crate::safepath;
 use crate::scoring;
 use crate::seccomp;
 use crate::staging;
@@ -94,23 +104,46 @@ pub struct JudgeOutcome {
     pub duration_ms: u64,
 }
 
-/// A per-run staging dir (sources, inputs, outputs). Deleted on drop.
+/// A per-run staging root (sources, inputs, outputs). Deleted on drop.
+///
+/// R-phase 1 (finding C1): the run root is WORKER-PRIVATE — mode 0700,
+/// worker-owned, and NEVER bind-mounted into any container. Each container
+/// run gets its own staging subdir (see [`StagingGuard::compile_dirs`] and
+/// friends), mounted at `/work` for that run alone: a sandbox program can
+/// never reach another run's staging or the run root itself — the structural
+/// half of the C1 fix (the write guards live in [`crate::safepath`]).
 pub(crate) struct StagingGuard {
-    /// Worker-side run dir (container view) — files are written here.
+    /// Worker-side run root (container view) — worker-private.
     root: PathBuf,
-    /// Host-side run dir — the `-v` argument source for the sandbox.
+    /// Host-side run root — the `-v` argument parents for the sandbox.
     host_root: PathBuf,
+}
+
+/// One container run's staging dir in BOTH filesystem views: the worker-side
+/// (container-view) path is where the worker writes staged files and reads
+/// captures back; the host-side path is the `-v` argument source. They differ
+/// only for a containerized worker (named-volume staging).
+pub(crate) struct RunDirPair {
+    /// Worker-side view — staged files, captures, the disk watchdog.
+    pub container: PathBuf,
+    /// Host-side view — the sandbox `-v` source only.
+    pub host: PathBuf,
 }
 
 impl StagingGuard {
     pub(crate) fn new(root: PathBuf, host_root: PathBuf) -> Result<Self, JudgeError> {
-        // Host-side IO — a failure here is a resource problem (transient),
-        // not something the submitted program caused.
-        std::fs::create_dir_all(&root).map_err(|e| JudgeError::Resource(e.to_string()))?;
+        // Worker-private run root: guarded creation (no symlinked component
+        // ever followed) + 0700. The old `0777` + no-sticky-bit pattern is
+        // what enabled C1's rename-the-tree-aside trick — it is gone: the
+        // run root is not world-writable, and no container ever mounts it.
+        // Error classification stays safepath's: IO failures are Resource
+        // (transient — the job itself is fine); a symlinked component would
+        // be Staging (permanent — tampering).
+        safepath::safe_create_worker_dir_all(&root)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777))
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| JudgeError::Resource(e.to_string()))?;
         }
         Ok(Self { root, host_root })
@@ -120,17 +153,38 @@ impl StagingGuard {
         &self.root
     }
 
-    /// Host-side run dir — used only for the sandbox `-v` argument.
+    /// Host-side run dir — used only for the sandbox `-v` argument parents.
     pub(crate) fn host_root(&self) -> &Path {
         &self.host_root
     }
 
-    pub(crate) fn subtask_dir(&self, pos: i32) -> PathBuf {
-        self.root.join("sub").join(pos.to_string())
+    fn pair(&self, name: &str) -> RunDirPair {
+        RunDirPair {
+            container: self.root.join(name),
+            host: self.host_root.join(name),
+        }
     }
 
-    pub(crate) fn eval_dir(&self, pos: i32) -> PathBuf {
-        self.root.join("eval").join(pos.to_string())
+    /// The compile container's staging dir (mounted at `/work` for the
+    /// compile alone — R-phase 1 per-run isolation).
+    pub(crate) fn compile_dirs(&self) -> RunDirPair {
+        self.pair("compile")
+    }
+
+    /// Position `pos`'s RUN container staging dir (mounted at `/work` for
+    /// that run alone).
+    pub(crate) fn run_dirs(&self, pos: i32) -> RunDirPair {
+        self.pair(&format!("run-{pos}"))
+    }
+
+    /// Position `pos`'s EVALUATOR container staging dir.
+    pub(crate) fn eval_dirs(&self, pos: i32) -> RunDirPair {
+        self.pair(&format!("eval-{pos}"))
+    }
+
+    /// Seed `seed`'s GENERATOR container staging dir (generation pipeline).
+    pub(crate) fn gen_dirs(&self, seed: i32) -> RunDirPair {
+        self.pair(&format!("gen-{seed}"))
     }
 }
 
@@ -167,6 +221,14 @@ pub(crate) struct RunCtx<'a> {
     pub(crate) config: &'a WorkerConfig,
     pub(crate) staging: &'a StagingGuard,
     pub(crate) name_seed: uuid::Uuid,
+    /// The prepared solution's payload (R-phase 1): the files EVERY run dir
+    /// must carry — staged source + extra files (Go's go.mod) + compiled
+    /// artifacts (under `compiled/`). [`execute_subtask`] hands them to each
+    /// fresh run dir through guarded worker writes — with per-run isolation
+    /// the run container can no longer see the compile dir, so the payload
+    /// is copied in (every byte crossing between staging areas crosses a
+    /// guard).
+    pub(crate) payload: &'a [(String, Vec<u8>)],
 }
 
 /// The captured result of one sandbox invocation.
@@ -199,29 +261,19 @@ pub(crate) fn container_name(name_seed: uuid::Uuid, kind: &str, pos: i32) -> Str
     format!("prepass-{}-{}-{}", &name_seed.to_string()[..8], kind, pos)
 }
 
-/// Create a writable (0777) staging dir recursively. Host-side IO failure →
-/// `Resource` (transient): the job itself is fine.
-pub(crate) fn create_writable_dir(path: &Path) -> Result<(), JudgeError> {
-    std::fs::create_dir_all(path).map_err(|e| JudgeError::Resource(e.to_string()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))
-            .map_err(|e| JudgeError::Resource(e.to_string()))?;
-    }
-    Ok(())
-}
-
 /// Phase 9 sandbox hardening settings applied to every `SandboxParams`
 /// (compile, run and evaluator containers alike):
 /// - the configured OCI runtime (`SANDBOX_RUNTIME`, probed at startup),
-/// - the explicit seccomp profile (staged into the run's staging dir; the
-///   returned path is the HOST view the docker daemon can read),
-/// - the staging disk watchdog (worker-side staging view + cap).
+/// - the explicit seccomp profile (staged into the run's WORKER-PRIVATE run
+///   root — which no container can mount or write since R-phase 1 — through
+///   the guarded write path; the returned path is the HOST view the docker
+///   daemon can read),
+/// - the staging disk cap. The watchdog's WATCH DIR is per-run since R-phase
+///   1 (each container writes only its own staging dir): callers pass it to
+///   [`apply_hardening`].
 pub(crate) struct SandboxHardening {
     pub runtime: String,
     pub seccomp_profile: Option<PathBuf>,
-    pub watch_dir: PathBuf,
     pub disk_max_bytes: u64,
 }
 
@@ -229,21 +281,30 @@ pub(crate) fn build_hardening(
     config: &WorkerConfig,
     staging: &StagingGuard,
 ) -> Result<SandboxHardening, JudgeError> {
-    let seccomp_profile = seccomp::ensure_profile(staging.root(), staging.host_root())
-        .map_err(|e| JudgeError::Resource(format!("stage seccomp profile: {e}")))?;
+    // The profile write is guarded (safepath) — it lands in the run root,
+    // which after R-phase 1 no sandbox can write to at all; the guard keeps
+    // the invariant uniform. A symlink violation is a permanent Staging
+    // error; IO failures stay Resource (transient) via safepath's mapping.
+    let seccomp_profile = seccomp::ensure_profile(staging.root(), staging.host_root())?;
     Ok(SandboxHardening {
         runtime: config.sandbox_runtime.clone(),
         seccomp_profile: Some(seccomp_profile),
-        watch_dir: staging.root().to_path_buf(),
         disk_max_bytes: config.disk_max_mb.saturating_mul(1024 * 1024),
     })
 }
 
-/// Apply the hardening settings to a freshly built params struct.
-pub(crate) fn apply_hardening<'a>(params: &mut SandboxParams<'a>, hardening: &'a SandboxHardening) {
+/// Apply the hardening settings to a freshly built params struct. `watch_dir`
+/// is the WORKER-side view of the run dir this container mounts at `/work` —
+/// the disk watchdog polls exactly that dir (R-phase 1: per-run isolation
+/// makes the per-run dir the precise bound for the cap).
+pub(crate) fn apply_hardening<'a>(
+    params: &mut SandboxParams<'a>,
+    hardening: &'a SandboxHardening,
+    watch_dir: &'a Path,
+) {
     params.runtime = hardening.runtime.as_str();
     params.seccomp_profile_host_path = hardening.seccomp_profile.as_deref();
-    params.watch_dir = Some(hardening.watch_dir.as_path());
+    params.watch_dir = Some(watch_dir);
     params.disk_max_bytes = hardening.disk_max_bytes;
 }
 
@@ -408,15 +469,102 @@ pub(crate) fn base64_decode(s: &str) -> Result<Vec<u8>, JudgeError> {
 
 // Staging + compilation (shared by submission judging and curation checks) ---
 
-/// The staged source of a solution (the compile step mutates the staging
+/// The staged source of a solution (the compile step mutates the compile
 /// dir in place; the caller never needs the staged file name).
 pub(crate) struct PreparedSolution {
     /// Java main class passed to `java -cp compiled <Class>` (None for other
     /// languages or when Java cannot be launched standalone).
     pub java_class: Option<String>,
+    /// The solution's payload (R-phase 1): rel path → bytes, carried by
+    /// EVERY run dir — the staged source + extra files (Go's go.mod) + the
+    /// compiled artifacts (rel paths under `compiled/`, collected through
+    /// the symlink-safe walk). [`execute_subtask`] writes each entry into
+    /// the fresh run dir through [`safepath::safe_write_file`] (0755 for
+    /// `compiled/` entries — the solution binary must be executable for
+    /// uid 1000).
+    pub payload: Vec<(String, Vec<u8>)>,
 }
 
-/// Stage a solution's source into `staging` and compile it (interpreted
+/// Per-file and total caps for the compiled-artifact payload copy (R-phase
+/// 1). The compile container's `--ulimit fsize` already bounds every file it
+/// writes (8 MiB default — 64 MiB for Go's compiler, the spec's
+/// `GO_COMPILE_FSIZE_LIMIT_BYTES`), and the staging disk watchdog bounds the
+/// compile dir while it runs; these caps bound what the WORKER pulls into
+/// memory when handing the artifacts to each run dir. Generous beyond any
+/// legitimate single-file artifact (a hello-world binary is ~2 MiB) — a
+/// violation means tampering, and fails the run (Staging, permanent).
+pub(crate) const MAX_ARTIFACT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_ARTIFACT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Collect the compiled artifacts under `dir` (rel path → bytes, sorted).
+/// The symlink-safe sibling of [`collect_files`] for the COMPILE dir: the
+/// compiler never emits symlinks, but the walk refuses them anyway (the
+/// compile container ran untrusted-source compilation as uid 1000 — a
+/// defense-in-depth posture, mirroring Phase 34's read guards). Caps per
+/// [`MAX_ARTIFACT_FILE_BYTES`] / [`MAX_ARTIFACT_TOTAL_BYTES`]; hidden files
+/// are skipped (`.compiler_stderr` stays in the compile dir — the worker
+/// reads it there for the failure detail, it never rides into a run dir).
+fn collect_artifacts(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, JudgeError> {
+    let mut out = BTreeMap::new();
+    let mut total = 0u64;
+    collect_artifacts_into(dir, dir, &mut out, &mut total)?;
+    Ok(out)
+}
+
+fn collect_artifacts_into(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, Vec<u8>>,
+    total: &mut u64,
+) -> Result<(), JudgeError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir).map_err(|e| JudgeError::Resource(e.to_string()))? {
+        let entry = entry.map_err(|e| JudgeError::Resource(e.to_string()))?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // The entry's own file type (from the directory entry — it does NOT
+        // follow symlinks): a symlinked artifact is skipped, never read
+        // through (Phase 34 posture).
+        let file_type = entry
+            .file_type()
+            .map_err(|e| JudgeError::Resource(e.to_string()))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if name.starts_with('.') {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_artifacts_into(root, &path, out, total)?;
+        } else if file_type.is_file() {
+            let len = entry
+                .metadata()
+                .map_err(|e| JudgeError::Resource(e.to_string()))?
+                .len();
+            if len > MAX_ARTIFACT_FILE_BYTES {
+                return Err(JudgeError::Staging(format!(
+                    "compiled artifact {name} exceeds the {}-byte copy cap",
+                    MAX_ARTIFACT_FILE_BYTES
+                )));
+            }
+            if *total + len > MAX_ARTIFACT_TOTAL_BYTES {
+                return Err(JudgeError::Staging(format!(
+                    "compiled artifacts exceed the {}-byte copy cap",
+                    MAX_ARTIFACT_TOTAL_BYTES
+                )));
+            }
+            let bytes = std::fs::read(&path).map_err(|e| JudgeError::Resource(e.to_string()))?;
+            *total += bytes.len() as u64;
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            out.insert(rel.to_string_lossy().into_owned(), bytes);
+        }
+    }
+    Ok(())
+}
+
+/// Stage a solution's source into the COMPILE dir and compile it (interpreted
 /// languages skip the compile step). Returns the prepared artifacts and — on
 /// compile failure — the compiler stderr tail; a `None` second element means
 /// the source is ready to run.
@@ -424,6 +572,13 @@ pub(crate) struct PreparedSolution {
 /// Everything language-specific (source naming, extra staged files like
 /// Go's `go.mod`, the compile command) comes from the language registry
 /// (`crate::languages`) — Phase 12.
+///
+/// R-phase 1 (C1): the compile runs in its OWN staging dir (`compile/`,
+/// mounted at `/work` for the compile container alone — the compile dir is
+/// not shared with any run), every staged file goes through the guarded
+/// write path, and the compiled artifacts are collected into the solution
+/// payload here — [`execute_subtask`] hands them to each run dir later,
+/// through guarded reads+writes.
 pub(crate) async fn prepare_and_compile(
     config: &WorkerConfig,
     staging: &StagingGuard,
@@ -432,18 +587,23 @@ pub(crate) async fn prepare_and_compile(
     name_seed: uuid::Uuid,
 ) -> Result<(PreparedSolution, Option<String>), JudgeError> {
     let spec = languages::spec_for(language);
+    let dirs = staging.compile_dirs();
+    safepath::prepare_run_dir(&dirs.container)?;
 
     // Stage the source — under the public class name for Java (javac requires
     // the file name to match), otherwise as solution.<ext> — plus any extra
-    // files the language needs beside it (Go's minimal go.mod).
+    // files the language needs beside it (Go's minimal go.mod). Guarded
+    // writes (C1): fresh reset dir, symlink-refusing, O_NOFOLLOW.
     let source_name = languages::stage_source_name(spec, source);
-    std::fs::write(staging.root().join(&source_name), source)
-        .map_err(|e| JudgeError::Resource(e.to_string()))?;
+    safepath::safe_write_file(&dirs.container.join(&source_name), source.as_bytes())?;
+    let mut payload = vec![(source_name.clone(), source.as_bytes().to_vec())];
     for (name, content) in spec.extra_staged_files {
-        std::fs::write(staging.root().join(name), content)
-            .map_err(|e| JudgeError::Resource(e.to_string()))?;
+        safepath::safe_write_file(&dirs.container.join(name), content.as_bytes())?;
+        payload.push(((*name).to_string(), content.as_bytes().to_vec()));
     }
-    create_writable_dir(&staging.root().join("compiled"))?;
+    // compiled/ must pre-exist: the compile command redirects the compiler
+    // stderr there (the failure detail the author sees).
+    safepath::safe_create_dir_all(&dirs.container.join("compiled"))?;
 
     let java_class = match spec.source_naming {
         languages::SourceNaming::JavaPublicClass => {
@@ -451,11 +611,15 @@ pub(crate) async fn prepare_and_compile(
         }
         languages::SourceNaming::FixedExtension => None,
     };
-    let prepared = PreparedSolution {
+    let mut prepared = PreparedSolution {
         java_class: java_class.clone(),
+        payload: Vec::new(),
     };
 
     if spec.compile.is_none() {
+        // Interpreted (Python): no compile step — the payload is the source
+        // + extras; every run dir gets them through the guarded write path.
+        prepared.payload = payload;
         return Ok((prepared, None));
     }
 
@@ -474,6 +638,12 @@ pub(crate) async fn prepare_and_compile(
     if !compile.ok {
         return Ok((prepared, Some(compile.compiler_stderr_tail)));
     }
+    // The compiled artifacts join the payload (guarded walk — symlinks
+    // skipped, caps enforced). They ride into EVERY run dir from here.
+    for (rel, bytes) in collect_artifacts(&dirs.container.join("compiled"))? {
+        payload.push((format!("compiled/{rel}"), bytes));
+    }
+    prepared.payload = payload;
     Ok((prepared, None))
 }
 
@@ -568,15 +738,17 @@ pub async fn process_submission_with_attempt(
         SubmissionStatus::Compiling,
     )
     .await?;
+    // ---- stage + compile phase (skip for python) ----
+    let (prepared, compile_failure) =
+        prepare_and_compile(config, &staging, statement.language, &source, submission_id).await?;
+    // R-phase 1: the ctx carries the prepared payload — every per-subtask
+    // run dir receives the source + artifacts through guarded writes.
     let ctx = RunCtx {
         config,
         staging: &staging,
         name_seed: submission_id,
+        payload: &prepared.payload,
     };
-
-    // ---- stage + compile phase (skip for python) ----
-    let (prepared, compile_failure) =
-        prepare_and_compile(config, &staging, statement.language, &source, submission_id).await?;
     if let Some(compiler_stderr_tail) = compile_failure {
         record_compile_failures(pool, run_id, &graded, &compiler_stderr_tail).await?;
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -659,6 +831,12 @@ pub(crate) struct SubtaskOutcome {
 
 /// Stage one subtask's inputs, run it in the sandbox and classify the run.
 /// No database access — shared by submission judging and curation checks.
+///
+/// R-phase 1 (C1): the run gets its OWN staging dir (`run-<pos>/`, mounted
+/// at `/work` for this run alone — the container can never reach another
+/// position's staging or the run root). The dir is reset first (defense in
+/// depth), the solution payload is handed over through guarded writes, and
+/// the inputs are staged through the guarded write path too.
 pub(crate) async fn execute_subtask(
     ctx: &RunCtx<'_>,
     st: &SubtaskRecord,
@@ -669,29 +847,15 @@ pub(crate) async fn execute_subtask(
     let config = ctx.config;
     let staging = ctx.staging;
     let pos = st.position;
-    let sub_dir = staging.subtask_dir(pos);
-    create_writable_dir(&sub_dir)?;
+    let dirs = staging.run_dirs(pos);
+    safepath::prepare_run_dir(&dirs.container)?;
+
+    // ---- hand the solution payload over (guarded writes — C1) ----
+    stage_solution_payload(&dirs.container, ctx.payload)?;
 
     // ---- stage inputs ----
     match io {
-        IoMode::Stdin => {
-            let input = st.input_text.clone().unwrap_or_default();
-            std::fs::write(sub_dir.join("input.txt"), input)
-                .map_err(|e| JudgeError::Resource(e.to_string()))?;
-        }
-        IoMode::Files => {
-            let files = st.input_files.clone().unwrap_or_default();
-            for f in &files {
-                let dest = sub_dir.join("input").join(&f.path);
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| JudgeError::Resource(e.to_string()))?;
-                }
-                let bytes = base64_decode(&f.content_b64)?;
-                std::fs::write(&dest, bytes).map_err(|e| JudgeError::Resource(e.to_string()))?;
-            }
-            create_writable_dir(&sub_dir.join("output"))?;
-        }
+        IoMode::Stdin | IoMode::Files => stage_inputs(&dirs.container, io, st)?,
         IoMode::Both => {
             // Legacy rows may carry "both"; authoring rejects it since
             // Phase 17 — the judge fails it defensively. Record a clear
@@ -708,20 +872,27 @@ pub(crate) async fn execute_subtask(
             });
         }
     }
+    if io == IoMode::Files {
+        // The program's output tree (files mode) — created sandbox-writable.
+        safepath::safe_create_dir_all(&dirs.container.join("output"))?;
+    }
 
     // ---- run the sandbox ----
     let spec = languages::spec_for(language);
     let launch = languages::launch_command(spec, java_class);
-    let wrapper = run_wrapper(io, &launch, pos);
+    let wrapper = run_wrapper(io, &launch);
     let run_name = container_name(ctx.name_seed, "run", pos);
     let hardening = build_hardening(config, staging)?;
     let mut params = SandboxParams {
-        capture_dir: &sub_dir,
+        // R-phase 1: the wrapper's captures land in the run dir (= /work
+        // inside the container); that dir is also what the disk watchdog
+        // polls (per-run isolation makes it the precise cap bound).
+        capture_dir: &dirs.container,
         ..SandboxParams::new(
             config.image_for(language),
             &run_name,
             &wrapper,
-            staging.host_root(),
+            &dirs.host,
             st.memory_limit_mb as i64,
             st.time_limit_ms as u64,
         )
@@ -730,13 +901,13 @@ pub(crate) async fn execute_subtask(
     // itself is no longer the kill bound (a program slightly past its limit
     // may still exit on its own and be classified by its measured time).
     params.kill_deadline_ms = (st.time_limit_ms as u64).saturating_add(config.kill_grace_ms);
-    apply_hardening(&mut params, &hardening);
+    apply_hardening(&mut params, &hardening, &dirs.container);
 
     let run_outcome = run_sandbox(&config.docker_bin, &params).await?;
-    // Staging disk watchdog: a run that filled the staging dir is failed,
+    // Staging disk watchdog: a run that filled its staging dir is failed,
     // never scored (compile + evaluator phases check the same way).
     check_disk_watchdog(&run_outcome, config, "run")?;
-    let peak = read_peak_memory_bytes(&sub_dir);
+    let peak = read_peak_memory_bytes(&dirs.container);
     let wall_time_ms = run_outcome.wall_time_ms;
     let program_time_ms = run_outcome.program_time_ms;
 
@@ -748,7 +919,7 @@ pub(crate) async fn execute_subtask(
         program_time_ms,
     };
     let (verdict, time_factor, output_score, diff_summary, memory_ok) =
-        classify_run(ctx, st, io, language, &captured, &sub_dir, pos).await?;
+        classify_run(ctx, st, io, language, &captured, &dirs.container, pos).await?;
 
     // Hard failures (timeouts / OOM / crashes) already encode output_score
     // 0 and time_factor 0 in classify_run, so the weighted score below is 0.
@@ -772,6 +943,56 @@ pub(crate) async fn execute_subtask(
         score: score_pct,
         diff_summary,
     })
+}
+
+/// Hand the prepared solution's payload to a fresh run dir (R-phase 1 /
+/// C1): every entry through the guarded write path — `compiled/` entries
+/// land 0755 (the solution binary must be executable for uid 1000), the
+/// rest 0644. Missing parents are created guarded. Factored out (dir in,
+/// writes out) so the symlink pins can drive it directly.
+fn stage_solution_payload(run_dir: &Path, payload: &[(String, Vec<u8>)]) -> Result<(), JudgeError> {
+    for (rel, bytes) in payload {
+        let dest = run_dir.join(rel);
+        if rel.starts_with("compiled/") {
+            safepath::safe_write_file_exec(&dest, bytes)?;
+        } else {
+            safepath::safe_write_file(&dest, bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// Stage one subtask's inputs into its run dir (R-phase 1 / C1 — the exact
+/// sites the review flagged: `input.txt` for stdin mode, the `input/<path>`
+/// tree for files mode). Guarded writes: a symlink at the target OR any
+/// parent component fails the run as a permanent `Staging` error instead of
+/// being written through. Factored out (dir in, writes out) so the symlink
+/// pins can drive it directly.
+fn stage_inputs(dir: &Path, io: IoMode, st: &SubtaskRecord) -> Result<(), JudgeError> {
+    match io {
+        IoMode::Stdin => {
+            let input = st.input_text.clone().unwrap_or_default();
+            safepath::safe_write_file(&dir.join("input.txt"), input.as_bytes())?;
+        }
+        IoMode::Files => {
+            let files = st.input_files.clone().unwrap_or_default();
+            for f in &files {
+                // The API rejects traversal components in file paths
+                // (`file_path_violation`); the guarded walk refuses any
+                // symlinked component regardless — defense in depth.
+                let bytes = base64_decode(&f.content_b64)?;
+                safepath::safe_write_file(&dir.join("input").join(&f.path), &bytes)?;
+            }
+        }
+        IoMode::Both => {
+            // execute_subtask rejects "both" before staging — defensive
+            // error, never a panic in a library path.
+            return Err(JudgeError::Staging(
+                "io_mode 'both' is not supported by the judge".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Run one graded subtask and persist the result (submission judging only).
@@ -1069,7 +1290,7 @@ fn expected_files_map(st: &SubtaskRecord) -> Result<BTreeMap<String, Vec<u8>>, J
 /// Copy the run's stdout/stderr captures into the evaluator's submission dir
 /// (the stdin-mode eval prep).
 ///
-/// Phase 34 (review finding 1): both reads go through [`read_capped`] — the
+/// Phase 34 (review finding 1): both READS go through [`read_capped`] — the
 /// run dir is a HOST path, and the program can `unlink` + `symlink` its own
 /// capture mid-run (the seccomp profile allows unlink/symlink/unlinkat/
 /// symlinkat); the raw `std::fs::read` this replaces FOLLOWED the symlink, and
@@ -1082,14 +1303,62 @@ fn expected_files_map(st: &SubtaskRecord) -> Result<BTreeMap<String, Vec<u8>>, J
 /// The lenient skip-on-error semantics are preserved: a symlinked / oversized
 /// / missing capture is simply not copied (the evaluator grades what is
 /// there). Pinned by `evaluator_prep_does_not_follow_symlinked_captures`.
+///
+/// R-phase 1 (C1): the WRITES go through the guarded path — a symlink planted
+/// at a copy destination (output.txt/stderr.txt in the evaluator's fresh
+/// submission dir) fails the run as a permanent `Staging` error instead of
+/// being written through. Pinned by
+/// `copy_captures_for_evaluator_refuses_symlinked_destinations`.
 fn copy_captures_for_evaluator(sub_dir: &Path, submission_out: &Path) -> Result<(), JudgeError> {
     if let Ok(bytes) = read_capped(&sub_dir.join("stdout.txt"), MAX_OUTPUT_FILE_BYTES as usize) {
-        std::fs::write(submission_out.join("output.txt"), bytes)
-            .map_err(|e| JudgeError::Resource(e.to_string()))?;
+        safepath::safe_write_file(&submission_out.join("output.txt"), &bytes)?;
     }
     if let Ok(bytes) = read_capped(&sub_dir.join("stderr.txt"), MAX_OUTPUT_FILE_BYTES as usize) {
-        std::fs::write(submission_out.join("stderr.txt"), bytes)
-            .map_err(|e| JudgeError::Resource(e.to_string()))?;
+        safepath::safe_write_file(&submission_out.join("stderr.txt"), &bytes)?;
+    }
+    Ok(())
+}
+
+/// Copy the run's produced output tree into the evaluator's submission dir
+/// (the files-mode eval prep). The READ side is Phase 34's guarded walk
+/// ([`collect_files`] — symlinks skipped, caps enforced); the WRITE side is
+/// the guarded path (R-phase 1 / C1 — a symlink at a destination fails the
+/// run instead of being written through). Pinned by
+/// `copy_produced_files_refuses_symlinked_destinations`.
+fn copy_produced_files(sub_dir: &Path, submission_out: &Path) -> Result<(), JudgeError> {
+    let produced = collect_files(&sub_dir.join("output"))?;
+    for (path, bytes) in produced {
+        safepath::safe_write_file(&submission_out.join(&path), &bytes)?;
+    }
+    Ok(())
+}
+
+/// Stage the expected outputs for the evaluator (R-phase 1 / C1 — guarded
+/// writes). Pinned by
+/// `stage_expected_outputs_refuses_symlinked_destinations`.
+fn stage_expected_outputs(
+    expected_dir: &Path,
+    io: IoMode,
+    st: &SubtaskRecord,
+) -> Result<(), JudgeError> {
+    match io {
+        IoMode::Stdin => {
+            let expected = st.expected_output.as_deref().unwrap_or("");
+            safepath::safe_write_file(&expected_dir.join("output.txt"), expected.as_bytes())?;
+        }
+        IoMode::Files => {
+            for f in st.expected_files.as_deref().unwrap_or(&[]) {
+                let bytes = base64_decode(&f.content_b64)?;
+                safepath::safe_write_file(&expected_dir.join(&f.path), &bytes)?;
+            }
+        }
+        IoMode::Both => {
+            // run_custom_evaluator rejects "both" before staging — defensive
+            // error, never a panic in a library path.
+            return Err(JudgeError::Staging(
+                "io_mode 'both' is not supported by the judge".to_string(),
+            ));
+        }
     }
     Ok(())
 }
@@ -1113,28 +1382,25 @@ async fn run_custom_evaluator(
     let config = ctx.config;
     let staging = ctx.staging;
     // evaluator image is language-independent (python)
-    let eval_dir = staging.eval_dir(pos);
-    create_writable_dir(&eval_dir)?;
+    // R-phase 1 (C1): the evaluator runs in its OWN staging dir
+    // (`eval-<pos>/`, mounted at `/work` for the evaluator alone) — the
+    // submission's run dir (which the program just wrote) is NOT visible to
+    // it, and nothing staged here is visible to any other run.
+    let dirs = staging.eval_dirs(pos);
+    safepath::prepare_run_dir(&dirs.container)?;
 
     // submission output dir
-    let submission_out = eval_dir.join("submission");
-    create_writable_dir(&submission_out)?;
+    let submission_out = dirs.container.join("submission");
+    safepath::safe_create_dir_all(&submission_out)?;
     match io {
         IoMode::Stdin => {
             // Phase 34 (review finding 1): route the capture copy through the
-            // guarded reader — see `copy_captures_for_evaluator`.
+            // guarded reader — see `copy_captures_for_evaluator`. R-phase 1:
+            // the copies' writes are guarded too.
             copy_captures_for_evaluator(sub_dir, &submission_out)?;
         }
         IoMode::Files => {
-            let produced = collect_files(&sub_dir.join("output"))?;
-            for (path, bytes) in produced {
-                let dest = submission_out.join(&path);
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| JudgeError::Resource(e.to_string()))?;
-                }
-                std::fs::write(&dest, bytes).map_err(|e| JudgeError::Resource(e.to_string()))?;
-            }
+            copy_produced_files(sub_dir, &submission_out)?;
         }
         IoMode::Both => {
             return Ok(ComparisonResult::Scored(
@@ -1145,66 +1411,47 @@ async fn run_custom_evaluator(
     }
 
     // expected output dir
-    let expected_dir = eval_dir.join("expected");
-    create_writable_dir(&expected_dir)?;
-    match io {
-        IoMode::Stdin => {
-            let expected = st.expected_output.as_deref().unwrap_or("");
-            std::fs::write(expected_dir.join("output.txt"), expected)
-                .map_err(|e| JudgeError::Resource(e.to_string()))?;
-        }
-        IoMode::Files => {
-            for f in st.expected_files.as_deref().unwrap_or(&[]) {
-                let bytes = base64_decode(&f.content_b64)?;
-                let dest = expected_dir.join(&f.path);
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| JudgeError::Resource(e.to_string()))?;
-                }
-                std::fs::write(&dest, bytes).map_err(|e| JudgeError::Resource(e.to_string()))?;
-            }
-        }
-        IoMode::Both => {
-            return Ok(ComparisonResult::Scored(
-                0.0,
-                Some("io_mode 'both' not supported".to_string()),
-            ))
-        }
-    }
+    let expected_dir = dirs.container.join("expected");
+    safepath::safe_create_dir_all(&expected_dir)?;
+    stage_expected_outputs(&expected_dir, io, st)?;
 
-    // evaluator script
+    // evaluator script (guarded write — C1)
     let evaluator_source = st
         .evaluator_source
         .clone()
         .ok_or_else(|| JudgeError::Staging("missing evaluator_source".into()))?;
-    std::fs::write(eval_dir.join("evaluator.py"), &evaluator_source)
-        .map_err(|e| JudgeError::Resource(e.to_string()))?;
+    safepath::safe_write_file(
+        &dirs.container.join("evaluator.py"),
+        evaluator_source.as_bytes(),
+    )?;
 
     let wrapper = {
         let peak_probe = peak_probe();
+        // R-phase 1: /work IS the evaluator's staging dir — the submission/
+        // expected trees and the captures sit at its root.
         format!(
-        "set +e\nulimit -f 16384\ncd /work/eval/{pos}\npython3 ./evaluator.py /work/eval/{pos}/submission /work/eval/{pos}/expected > ./stdout.txt 2> ./stderr.txt\nrc=$?\n{peak_probe}\nexit $rc"
+        "set +e\nulimit -f 16384\ncd /work\npython3 ./evaluator.py /work/submission /work/expected > ./stdout.txt 2> ./stderr.txt\nrc=$?\n{peak_probe}\nexit $rc"
         )
     };
     let eval_name = container_name(ctx.name_seed, "eval", pos);
     let hardening = build_hardening(config, staging)?;
     let mut params = SandboxParams {
-        capture_dir: &eval_dir,
+        capture_dir: &dirs.container,
         ..SandboxParams::new(
             config.image_python.as_str(),
             &eval_name,
             &wrapper,
-            staging.host_root(),
+            &dirs.host,
             st.memory_limit_mb as i64,
             config.evaluator_time_limit_ms,
         )
     };
-    apply_hardening(&mut params, &hardening);
+    apply_hardening(&mut params, &hardening, &dirs.container);
     let outcome = run_sandbox(&config.docker_bin, &params).await?;
     check_disk_watchdog(&outcome, config, "evaluator")?;
 
-    let stdout_txt = read_text_file(&eval_dir.join("stdout.txt"), 4096);
-    let stderr_txt = read_text_file(&eval_dir.join("stderr.txt"), 4000);
+    let stdout_txt = read_text_file(&dirs.container.join("stdout.txt"), 4096);
+    let stderr_txt = read_text_file(&dirs.container.join("stderr.txt"), 4000);
 
     if outcome.timed_out {
         return Ok(ComparisonResult::Failed("evaluator timed out".to_string()));
@@ -1243,24 +1490,27 @@ async fn run_custom_evaluator(
     }
 }
 
-fn run_wrapper(io: IoMode, launch: &str, pos: i32) -> String {
-    let sub = format!("/work/sub/{pos}");
+fn run_wrapper(io: IoMode, launch: &str) -> String {
     let peak_probe = peak_probe();
     // Phase 11: timestamp around the program exec (in-container program
     // time → `.etime`), exactly like the `.peakmem` probe. The measurement
     // excludes container boot + shell startup, so that overhead no longer
     // eats the scoring budget; it still includes the language runtime's own
     // startup (see TLE_TOLERANCE_MS).
+    //
+    // R-phase 1 (C1): /work IS this run's OWN staging dir (per-run
+    // isolation) — the wrapper works at its root; there is no shared
+    // `/work/sub/<pos>` tree for the program to rename aside anymore.
     let up = uptime_ms_fn();
     let timing = "if [ -n \"$_t0\" ] && [ -n \"$_t1\" ]; then echo $(( _t1 - _t0 )) > ./.etime; fi";
     match io {
         IoMode::Stdin => format!(
-            "set +e\nulimit -f 16384\ncd {sub}\n{up}\n_t0=$(up_ms)\n{launch} < ./input.txt > ./stdout.txt 2> ./stderr.txt\nrc=$?\n_t1=$(up_ms)\n{timing}\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
+            "set +e\nulimit -f 16384\ncd /work\n{up}\n_t0=$(up_ms)\n{launch} < ./input.txt > ./stdout.txt 2> ./stderr.txt\nrc=$?\n_t1=$(up_ms)\n{timing}\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
         ),
         IoMode::Files => format!(
-            "set +e\nulimit -f 16384\ncd {sub}\n{up}\n_t0=$(up_ms)\n{launch} > ./stdout.txt 2> ./stderr.txt\nrc=$?\n_t1=$(up_ms)\n{timing}\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
+            "set +e\nulimit -f 16384\ncd /work\n{up}\n_t0=$(up_ms)\n{launch} > ./stdout.txt 2> ./stderr.txt\nrc=$?\n_t1=$(up_ms)\n{timing}\n{peak_probe}\necho $rc > ./.exit\nexit $rc"
         ),
-        IoMode::Both => unreachable!("both mode is rejected by run_subtask"),
+        IoMode::Both => unreachable!("both mode is rejected by execute_subtask"),
     }
 }
 
@@ -1338,10 +1588,13 @@ mod tests {
     /// The in-container timing wrapper must timestamp around the program
     /// exec and write `.etime` (the same mechanism as `.peakmem`) — and the
     /// snippet must survive busybox ash (no bashisms like `[[ ]]`).
+    /// R-phase 1: the wrapper works at `/work`'s root — /work IS the run's
+    /// OWN staging dir (per-run isolation); the shared `/work/sub/<pos>`
+    /// tree (the C1 rename-aside target) is gone.
     #[test]
     fn run_wrapper_measures_program_time_in_container() {
         for io in [IoMode::Stdin, IoMode::Files] {
-            let wrapper = run_wrapper(io, "python3 /work/solution.py", 0);
+            let wrapper = run_wrapper(io, "python3 /work/solution.py");
             assert!(wrapper.contains("up_ms()"), "wrapper must define up_ms");
             assert!(
                 wrapper.contains("/proc/uptime"),
@@ -1368,6 +1621,16 @@ mod tests {
                 t0 < launch && launch < t1,
                 "timestamps must bracket the program"
             );
+            // R-phase 1 (C1) layout pin: the wrapper cds to /work itself and
+            // never references the old shared per-position tree.
+            assert!(
+                wrapper.contains("cd /work\n"),
+                "the wrapper must cd into the run's own /work: {wrapper}"
+            );
+            assert!(
+                !wrapper.contains("/work/sub"),
+                "the shared /work/sub tree must be gone (C1): {wrapper}"
+            );
         }
     }
 
@@ -1378,7 +1641,7 @@ mod tests {
     #[test]
     fn run_wrapper_keeps_the_8mib_fsize_cap_for_every_language() {
         for io in [IoMode::Stdin, IoMode::Files] {
-            let wrapper = run_wrapper(io, "/work/compiled/solution.bin", 0);
+            let wrapper = run_wrapper(io, "/work/compiled/solution.bin");
             assert!(
                 wrapper.contains("ulimit -f 16384"),
                 "run wrapper must keep the 8 MiB ulimit -f cap: {wrapper}"
@@ -1586,6 +1849,311 @@ mod tests {
                 path.display()
             );
         }
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&host_root).ok();
+    }
+
+    // ---- R-phase 1 (C1): the symlink-safe WRITE side — the mirror of the
+    // ---- Phase 34 read guards above. Every staging write site is pinned:
+    // ---- plant a symlink, assert (a) no write follows the link, (b) the
+    // ---- operation fails with a permanent Staging error, (c) the link
+    // ---- target is untouched.
+
+    /// R-phase 1: the compiled-artifact walk (compile dir → payload) is
+    /// symlink-safe like every other staging read — a symlinked artifact is
+    /// skipped, never read through; regular files (incl. nested dirs) collect.
+    #[test]
+    fn collect_artifacts_skips_symlinks() {
+        let dir = pin_dir("artifacts");
+        let compiled = dir.join("compiled");
+        std::fs::create_dir_all(compiled.join("nested")).unwrap();
+        std::fs::write(compiled.join("solution.bin"), b"\x7fELF bin").unwrap();
+        std::fs::write(compiled.join("nested/Main.class"), b"\xca\xfe class").unwrap();
+        std::fs::write(compiled.join(".compiler_stderr"), b"noise").unwrap();
+        let host_root = pin_dir("artifacts-host");
+        let host_target = host_root.join("host-file.txt");
+        std::fs::write(&host_target, b"HOST SECRET").unwrap();
+        std::os::unix::fs::symlink(&host_target, compiled.join("evil.bin")).unwrap();
+        std::os::unix::fs::symlink(&host_root, compiled.join("evil-dir")).unwrap();
+
+        let collected = collect_artifacts(&compiled).unwrap();
+        let keys: Vec<&String> = collected.keys().collect();
+        assert!(collected.contains_key("solution.bin"), "got {keys:?}");
+        assert!(
+            collected.contains_key("nested/Main.class"),
+            "nested artifacts collect: {keys:?}"
+        );
+        assert!(
+            !collected.contains_key("evil.bin"),
+            "a symlinked artifact must never be read: {keys:?}"
+        );
+        assert!(
+            !collected.values().any(|v| v.starts_with(b"HOST SECRET")),
+            "the symlink target's content must never be read"
+        );
+        assert!(
+            !collected.contains_key(".compiler_stderr"),
+            "hidden files stay behind: {keys:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&host_root).ok();
+    }
+
+    /// A minimal subtask record for the staging pins (the fields the staging
+    /// functions read).
+    fn pin_subtask(
+        input_text: Option<&str>,
+        input_files: Option<Vec<(&str, &[u8])>>,
+    ) -> SubtaskRecord {
+        SubtaskRecord {
+            id: uuid::Uuid::nil(),
+            statement_id: uuid::Uuid::nil(),
+            position: 0,
+            weight: 1.0,
+            is_example: false,
+            hidden: true,
+            io_mode: None,
+            input_text: input_text.map(|s| s.to_string()),
+            input_files: input_files.map(|files| {
+                files
+                    .into_iter()
+                    .map(|(path, bytes)| crate::models::FileEntry {
+                        path: path.to_string(),
+                        content_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    })
+                    .collect()
+            }),
+            expected_output: None,
+            expected_files: None,
+            time_target_ms: 1000,
+            time_limit_ms: 5000,
+            memory_limit_mb: 512,
+            comparison: ComparisonType::Exact,
+            tolerance: None,
+            evaluator_source: None,
+            evaluator_args: None,
+        }
+    }
+
+    /// A fresh temp dir for one pin (Phase 34 test style).
+    fn pin_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("prepass-c1-pin-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The run root is worker-private: 0700, NOT world-writable — the
+    /// `0777` + no-sticky-bit pattern that enabled C1's rename-aside trick
+    /// is gone (the pinned run-root constraint).
+    #[test]
+    fn staging_guard_run_root_is_worker_private() {
+        let dir = pin_dir("root-mode");
+        let root = dir.join("prepass-judging-test-a1");
+        let guard = StagingGuard::new(root.clone(), root.clone()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(guard.root())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o700,
+                "the run root must be worker-owned 0700, never world-writable: {mode:o}"
+            );
+        }
+        // The per-run dirs are handed out as pairs (worker + host views)...
+        let run = guard.run_dirs(3);
+        assert_eq!(run.container, root.join("run-3"));
+        assert_eq!(run.host, root.join("run-3"));
+        assert_eq!(guard.compile_dirs().container, root.join("compile"));
+        assert_eq!(guard.eval_dirs(1).container, root.join("eval-1"));
+        // ...and the old shared-tree accessors are gone (compile-time pin:
+        // this test file no longer references subtask_dir/eval_dir).
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// stdin-mode input staging: a symlink planted at `input.txt` (the
+    /// pre-R-phase-1 C1 site) is REFUSED — no write follows the link, the
+    /// error is a permanent Staging error, the host target is untouched.
+    #[test]
+    fn stage_inputs_refuses_symlinked_input_txt() {
+        let dir = pin_dir("stage-stdin");
+        let host_root = pin_dir("stage-stdin-host");
+        let host_target = host_root.join("host-file.txt");
+        std::fs::write(&host_target, b"HOST SECRET").unwrap();
+        std::os::unix::fs::symlink(&host_target, dir.join("input.txt")).unwrap();
+
+        let st = pin_subtask(Some("attacker content"), None);
+        let err = stage_inputs(&dir, IoMode::Stdin, &st).unwrap_err();
+        assert!(
+            matches!(err, JudgeError::Staging(_)),
+            "a symlinked input.txt must fail as Staging: {err:?}"
+        );
+        assert!(
+            !err.is_transient(),
+            "a staging violation must be PERMANENT (retrying cannot fix tampering)"
+        );
+        assert_eq!(std::fs::read(&host_target).unwrap(), b"HOST SECRET");
+        assert!(
+            std::fs::symlink_metadata(dir.join("input.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link must survive untouched"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&host_root).ok();
+    }
+
+    /// files-mode input staging: symlinks planted at the `input/` tree
+    /// (a symlinked intermediate dir AND a symlinked file inside it) are
+    /// REFUSED — nothing is created through either link.
+    #[test]
+    fn stage_inputs_files_mode_refuses_symlinked_inputs() {
+        let dir = pin_dir("stage-files");
+        let host_root = pin_dir("stage-files-host");
+        std::fs::create_dir_all(&host_root).unwrap();
+        // Case 1: the whole `input` dir is a symlink.
+        std::os::unix::fs::symlink(&host_root, dir.join("input")).unwrap();
+        let st = pin_subtask(None, Some(vec![("in.txt", b"data".as_slice())]));
+        let err = stage_inputs(&dir, IoMode::Files, &st).unwrap_err();
+        assert!(
+            matches!(err, JudgeError::Staging(_)),
+            "a symlinked input/ dir must fail as Staging: {err:?}"
+        );
+        assert!(
+            !host_root.join("in.txt").exists(),
+            "nothing may be created through the symlinked dir"
+        );
+        // Case 2: `input/` is real, but the file inside is a symlink.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_target = host_root.join("host-file.txt");
+        std::fs::write(&host_target, b"HOST SECRET").unwrap();
+        std::fs::create_dir_all(dir.join("input")).unwrap();
+        std::os::unix::fs::symlink(&host_target, dir.join("input/in.txt")).unwrap();
+        let err = stage_inputs(&dir, IoMode::Files, &st).unwrap_err();
+        assert!(
+            matches!(err, JudgeError::Staging(_)),
+            "a symlinked input file must fail as Staging: {err:?}"
+        );
+        assert_eq!(std::fs::read(&host_target).unwrap(), b"HOST SECRET");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&host_root).ok();
+    }
+
+    /// The solution-payload handover: a symlink planted at a payload
+    /// destination (what a previous run could plant under the OLD layout)
+    /// is REFUSED — the link target is untouched.
+    #[test]
+    fn stage_solution_payload_refuses_symlinked_destinations() {
+        let dir = pin_dir("stage-payload");
+        let host_root = pin_dir("stage-payload-host");
+        let host_target = host_root.join("host-file.txt");
+        std::fs::write(&host_target, b"HOST SECRET").unwrap();
+        std::os::unix::fs::symlink(&host_target, dir.join("solution.py")).unwrap();
+
+        let payload = vec![("solution.py".to_string(), b"print(1)".to_vec())];
+        let err = stage_solution_payload(&dir, &payload).unwrap_err();
+        assert!(
+            matches!(err, JudgeError::Staging(_)),
+            "a symlinked payload destination must fail as Staging: {err:?}"
+        );
+        assert_eq!(std::fs::read(&host_target).unwrap(), b"HOST SECRET");
+
+        // The happy path still works (regular files + the compiled/ exec bit).
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload = vec![
+            ("solution.py".to_string(), b"print(1)".to_vec()),
+            ("compiled/solution.bin".to_string(), b"\x7fELF".to_vec()),
+        ];
+        stage_solution_payload(&dir, &payload).unwrap();
+        assert_eq!(std::fs::read(dir.join("solution.py")).unwrap(), b"print(1)");
+        assert_eq!(
+            std::fs::read(dir.join("compiled/solution.bin")).unwrap(),
+            b"\x7fELF"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&host_root).ok();
+    }
+
+    /// The evaluator capture copy's WRITE side: a symlink planted at the
+    /// copy destination (output.txt in the fresh submission dir) is REFUSED
+    /// — the (regular) source capture is never written through the link.
+    #[test]
+    fn copy_captures_for_evaluator_refuses_symlinked_destinations() {
+        let dir = pin_dir("eval-copy");
+        let sub_dir = dir.join("sub");
+        let submission_out = dir.join("submission");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&submission_out).unwrap();
+        std::fs::write(sub_dir.join("stdout.txt"), b"run output\n").unwrap();
+        let host_root = pin_dir("eval-copy-host");
+        let host_target = host_root.join("host-file.txt");
+        std::fs::write(&host_target, b"HOST SECRET").unwrap();
+        std::os::unix::fs::symlink(&host_target, submission_out.join("output.txt")).unwrap();
+
+        let err = copy_captures_for_evaluator(&sub_dir, &submission_out).unwrap_err();
+        assert!(
+            matches!(err, JudgeError::Staging(_)),
+            "a symlinked copy destination must fail as Staging: {err:?}"
+        );
+        assert_eq!(std::fs::read(&host_target).unwrap(), b"HOST SECRET");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&host_root).ok();
+    }
+
+    /// The files-mode evaluator prep: a symlink planted at a copy
+    /// destination is REFUSED (the produced-output READ is Phase 34's
+    /// guarded walk; this pins the write side).
+    #[test]
+    fn copy_produced_files_refuses_symlinked_destinations() {
+        let dir = pin_dir("eval-files");
+        let sub_dir = dir.join("sub");
+        let submission_out = dir.join("submission");
+        std::fs::create_dir_all(sub_dir.join("output")).unwrap();
+        std::fs::create_dir_all(&submission_out).unwrap();
+        std::fs::write(sub_dir.join("output/out.txt"), b"produced\n").unwrap();
+        let host_root = pin_dir("eval-files-host");
+        let host_target = host_root.join("host-file.txt");
+        std::fs::write(&host_target, b"HOST SECRET").unwrap();
+        std::os::unix::fs::symlink(&host_target, submission_out.join("out.txt")).unwrap();
+
+        let err = copy_produced_files(&sub_dir, &submission_out).unwrap_err();
+        assert!(
+            matches!(err, JudgeError::Staging(_)),
+            "a symlinked copy destination must fail as Staging: {err:?}"
+        );
+        assert_eq!(std::fs::read(&host_target).unwrap(), b"HOST SECRET");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&host_root).ok();
+    }
+
+    /// The expected-output staging: a symlink planted at a destination is
+    /// REFUSED (stdin and files modes).
+    #[test]
+    fn stage_expected_outputs_refuses_symlinked_destinations() {
+        let dir = pin_dir("eval-expected");
+        let expected_dir = dir.join("expected");
+        std::fs::create_dir_all(&expected_dir).unwrap();
+        let host_root = pin_dir("eval-expected-host");
+        let host_target = host_root.join("host-file.txt");
+        std::fs::write(&host_target, b"HOST SECRET").unwrap();
+        std::os::unix::fs::symlink(&host_target, expected_dir.join("output.txt")).unwrap();
+
+        let st = pin_subtask(None, None);
+        let mut st = st;
+        st.expected_output = Some("expected".to_string());
+        let err = stage_expected_outputs(&expected_dir, IoMode::Stdin, &st).unwrap_err();
+        assert!(
+            matches!(err, JudgeError::Staging(_)),
+            "a symlinked expected destination must fail as Staging: {err:?}"
+        );
+        assert_eq!(std::fs::read(&host_target).unwrap(), b"HOST SECRET");
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&host_root).ok();
     }

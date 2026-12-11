@@ -17,6 +17,7 @@ pub mod models;
 pub mod queue;
 pub mod runner;
 pub mod runtime;
+pub(crate) mod safepath;
 pub mod scoring;
 pub mod seccomp;
 pub mod staging;

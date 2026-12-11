@@ -80,9 +80,10 @@ use crate::models::{
     GenerationKind, GenerationStatus, IoMode, Language, SubtaskRecord, SubtaskVerdict,
 };
 use crate::runner::{
-    self, create_run_staging, create_writable_dir, execute_subtask, prepare_and_compile,
-    JudgeError, RunCtx, StagingGuard, MAX_OUTPUT_FILE_BYTES,
+    self, create_run_staging, execute_subtask, prepare_and_compile, JudgeError, RunCtx,
+    StagingGuard, MAX_OUTPUT_FILE_BYTES,
 };
+use crate::safepath;
 use crate::scoring;
 
 /// The generator stdout cap (Phase 23, documented decision): the generated
@@ -298,23 +299,32 @@ pub async fn process_generation(
             language: statement.language,
             staging,
             java_class: prepared.java_class,
+            payload: prepared.payload,
         });
     }
 
-    // The generator's own staging (generator.py + args.json — staged once,
-    // the seed arrives via argv).
+    // The generator's own staging: the generator machinery (generator.py +
+    // args.json — the seed arrives via argv). R-phase 1 (C1): the gen root
+    // is WORKER-PRIVATE (never mounted); each seed's generator run gets its
+    // OWN staging subdir (`gen-<seed>/`) mounted at /work, and the machinery
+    // is copied into it through the guarded write path — one generator run
+    // (untrusted author code) can never touch another seed's staging or the
+    // gen root. Serialized once here; the copies happen per seed.
     let gen_staging = create_run_staging(
         config,
         &format!("prepass-generation-{row_id}-a{attempt}-gen"),
     )?;
-    std::fs::write(gen_staging.root().join("generator.py"), generator_source)
-        .map_err(|e| JudgeError::Resource(e.to_string()))?;
-    if let Some(args) = &statement.generator_args {
-        let serialized = serde_json::to_string_pretty(args)
-            .map_err(|e| JudgeError::Staging(format!("generator_args: {e}")))?;
-        std::fs::write(gen_staging.root().join("args.json"), serialized)
-            .map_err(|e| JudgeError::Resource(e.to_string()))?;
-    }
+    let gen_files = GeneratorFiles {
+        script: generator_source.as_bytes(),
+        args: match &statement.generator_args {
+            Some(args) => Some(
+                serde_json::to_string_pretty(args)
+                    .map_err(|e| JudgeError::Staging(format!("generator_args: {e}")))?
+                    .into_bytes(),
+            ),
+            None => None,
+        },
+    };
 
     // ---- the seed loop ----
     let seed_count = row.seed_count.max(1);
@@ -322,7 +332,15 @@ pub async fn process_generation(
     let mut transient_seen = false;
 
     for seed in 0..seed_count {
-        let outcome = run_one_seed(config, &gen_staging, name_seed, seed, &solutions).await;
+        let outcome = run_one_seed(
+            config,
+            &gen_staging,
+            name_seed,
+            seed,
+            &solutions,
+            &gen_files,
+        )
+        .await;
         transient_seen |= outcome.transient;
         seeds.push(outcome);
     }
@@ -410,6 +428,18 @@ struct CompiledSolution {
     language: Language,
     staging: StagingGuard,
     java_class: Option<String>,
+    /// The solution payload (R-phase 1 — `runner::PreparedSolution::payload`):
+    /// handed to every per-seed run dir through guarded writes.
+    payload: Vec<(String, Vec<u8>)>,
+}
+
+/// The generator machinery staged into EVERY generator run dir (R-phase 1 —
+/// the seed arrives via argv; nothing else crosses). Bytes, not paths: the
+/// gen root is worker-private and the per-seed dirs are fresh + reset, so
+/// the copies are plain guarded writes.
+struct GeneratorFiles<'a> {
+    script: &'a [u8],
+    args: Option<Vec<u8>>,
 }
 
 /// Fail the row terminally with a reason (the fail-closed precondition
@@ -441,6 +471,7 @@ async fn run_one_seed(
     name_seed: Uuid,
     seed: i32,
     solutions: &[CompiledSolution],
+    gen_files: &GeneratorFiles<'_>,
 ) -> SeedOutcome {
     let fail = |reason: String, exit_code: Option<i32>, transient: bool| SeedOutcome {
         seed,
@@ -454,7 +485,7 @@ async fn run_one_seed(
     };
 
     // 1. The generator run (sandbox — the generator is UNTRUSTED code).
-    let run = match run_generator_seed(config, gen_staging, name_seed, seed).await {
+    let run = match run_generator_seed(config, gen_staging, name_seed, seed, gen_files).await {
         Ok(run) => run,
         Err(e) => {
             // Sandbox/IO faults are infrastructure failures — recorded for
@@ -517,6 +548,7 @@ async fn run_one_seed(
             config,
             staging: &solution.staging,
             name_seed,
+            payload: &solution.payload,
         };
         let outcome = match execute_subtask(
             &ctx,
@@ -588,7 +620,8 @@ async fn run_one_seed(
 
         // Clean run (exit 0 — the placeholder comparison may report
         // wrong_answer or correct-for-empty; the RAW stdout is the material).
-        let sub_dir = solution.staging.subtask_dir(seed);
+        // R-phase 1: the run's captures live in the run's OWN staging dir.
+        let sub_dir = solution.staging.run_dirs(seed).container;
         let stdout = match runner::read_text_file_checked(
             &sub_dir.join("stdout.txt"),
             MAX_OUTPUT_FILE_BYTES as usize,
@@ -701,6 +734,7 @@ async fn run_stress_case(
         config,
         staging: &solution.staging,
         name_seed,
+        payload: &solution.payload,
     };
     let outcome = match execute_subtask(
         &ctx,
@@ -744,7 +778,10 @@ async fn run_stress_case(
         };
     }
 
-    let sub_dir = solution.staging.subtask_dir(STRESS_POSITION_BASE + seed);
+    let sub_dir = solution
+        .staging
+        .run_dirs(STRESS_POSITION_BASE + seed)
+        .container;
     let actual =
         runner::read_text_file(&sub_dir.join("stdout.txt"), MAX_OUTPUT_FILE_BYTES as usize);
     if scoring::exact_match(expected, &actual) {
@@ -807,33 +844,48 @@ fn synthetic_subtask(position: i32, input: &str) -> SubtaskRecord {
 /// the seed, argv[2] = the staged args.json path (only when the statement
 /// carries generator_args — a staged FILE, so the args never need
 /// shell-quoting).
+///
+/// R-phase 1 (C1): the generator (UNTRUSTED author code) runs in its OWN
+/// staging dir (`gen-<seed>/`, mounted at `/work` for this run alone) —
+/// reset first, the machinery copied in through the guarded write path, and
+/// the shared gen root (worker-private) never mounted. One seed's generator
+/// can neither tamper with another seed's staging nor with the worker's own
+/// files.
 async fn run_generator_seed(
     config: &Arc<WorkerConfig>,
     staging: &StagingGuard,
     name_seed: Uuid,
     seed: i32,
+    files: &GeneratorFiles<'_>,
 ) -> Result<GeneratorRun, JudgeError> {
-    let run_dir = staging.root().join("gen").join(seed.to_string());
-    create_writable_dir(&run_dir)?;
+    let dirs = staging.gen_dirs(seed);
+    safepath::prepare_run_dir(&dirs.container)?;
+    // The machinery copies (guarded writes — C1).
+    safepath::safe_write_file(&dirs.container.join("generator.py"), files.script)?;
+    if let Some(args) = &files.args {
+        safepath::safe_write_file(&dirs.container.join("args.json"), args)?;
+    }
 
-    let args_arg = if staging.root().join("args.json").exists() {
+    let args_arg = if files.args.is_some() {
         " /work/args.json"
     } else {
         ""
     };
+    // R-phase 1: /work IS this seed's OWN staging dir — generator.py and
+    // args.json sit at its root (there is no shared /work/gen tree anymore).
     let wrapper = format!(
-        "set +e\nulimit -f 16384\ncd /work/gen/{seed}\npython3 /work/generator.py {seed}{args_arg} > ./stdout.txt 2> ./stderr.txt\nrc=$?\necho $rc > ./.exit\nexit $rc"
+        "set +e\nulimit -f 16384\ncd /work\npython3 /work/generator.py {seed}{args_arg} > ./stdout.txt 2> ./stderr.txt\nrc=$?\necho $rc > ./.exit\nexit $rc"
     );
 
     let run_name = runner::container_name(name_seed, "gen", seed);
     let hardening = runner::build_hardening(config, staging)?;
     let mut params = SandboxParams {
-        capture_dir: &run_dir,
+        capture_dir: &dirs.container,
         ..SandboxParams::new(
             config.image_python.as_str(),
             &run_name,
             &wrapper,
-            staging.host_root(),
+            &dirs.host,
             config.harness_memory_max_mb,
             config.generator_time_limit_ms,
         )
@@ -843,11 +895,11 @@ async fn run_generator_seed(
     params.kill_deadline_ms = config
         .generator_time_limit_ms
         .saturating_add(config.kill_grace_ms);
-    runner::apply_hardening(&mut params, &hardening);
+    runner::apply_hardening(&mut params, &hardening, &dirs.container);
 
     let outcome = run_sandbox(&config.docker_bin, &params).await?;
 
-    // The staging disk watchdog: a run that filled the staging dir fails
+    // The staging disk watchdog: a run that filled its staging dir fails
     // (never scored) — for generation this fails the SEED (the caller
     // records it), not the job.
     if let Some(used) = outcome.disk_exceeded {
@@ -862,7 +914,7 @@ async fn run_generator_seed(
         });
     }
 
-    let stderr_tail = runner::read_text_file(&run_dir.join("stderr.txt"), 2000);
+    let stderr_tail = runner::read_text_file(&dirs.container.join("stderr.txt"), 2000);
 
     if outcome.timed_out {
         return Ok(GeneratorRun {
@@ -875,7 +927,10 @@ async fn run_generator_seed(
 
     // Bounded read — never loads more than cap+1 bytes; oversized output
     // yields None (the seed fails with the cap reason) instead of an error.
-    let input = read_bounded_text(&run_dir.join("stdout.txt"), MAX_GENERATOR_OUTPUT_BYTES)?;
+    let input = read_bounded_text(
+        &dirs.container.join("stdout.txt"),
+        MAX_GENERATOR_OUTPUT_BYTES,
+    )?;
 
     Ok(GeneratorRun {
         exit_code: outcome.exit_code,

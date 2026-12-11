@@ -51,11 +51,24 @@ pub const PROFILE_JSON: &str = include_str!("../../../docker/seccomp-sandbox.jso
 /// worker-visible view (`StagingGuard::root`) — the two differ only for a
 /// containerized worker (named-volume staging), where the host path is not
 /// otherwise reachable from inside the worker.
+///
+/// R-phase 1 (finding C1): the write is GUARDED (`crate::safepath`) — the
+/// profile used to be re-written into the 0777 run root before EVERY
+/// container spawn, where a sandbox program could plant a symlink at it
+/// (a fixed-content arbitrary-path write primitive). The run root is
+/// worker-private since R-phase 1 (0700, never mounted) so no container can
+/// write there at all — the guard keeps the invariant uniform. A symlink
+/// violation is a permanent `JudgeError::Staging`; IO failures stay
+/// `Resource` (safepath's mapping — the old signature wrapped everything
+/// as io::Error, losing the tampering classification).
 pub fn ensure_profile(
     container_view_root: &Path,
     host_view_root: &Path,
-) -> std::io::Result<PathBuf> {
-    std::fs::write(container_view_root.join(PROFILE_FILE_NAME), PROFILE_JSON)?;
+) -> Result<PathBuf, crate::runner::JudgeError> {
+    crate::safepath::safe_write_file(
+        &container_view_root.join(PROFILE_FILE_NAME),
+        PROFILE_JSON.as_bytes(),
+    )?;
     Ok(host_view_root.join(PROFILE_FILE_NAME))
 }
 
@@ -199,6 +212,41 @@ mod tests {
         assert_eq!(written, PROFILE_JSON);
         // ...and idempotent (called once per container spawn).
         ensure_profile(&container_view, &host_view).unwrap();
+    }
+
+    /// R-phase 1 (finding C1): the profile write is guarded — a symlink
+    /// planted at `.seccomp-sandbox.json` in the run root (the pre-fix
+    /// 0777 primitive: fixed content to an arbitrary path) is REFUSED with
+    /// a permanent Staging error; the link target is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_profile_refuses_symlinked_profile_file() {
+        let dir = tempfile_dir();
+        let container_view = dir.join("worker-view");
+        let host_view = dir.join("host-view");
+        std::fs::create_dir_all(&container_view).unwrap();
+        std::fs::create_dir_all(&host_view).unwrap();
+        let host_target = host_view.join("victim.txt");
+        std::fs::write(&host_target, b"HOST CONTENT").unwrap();
+        std::os::unix::fs::symlink(&host_target, container_view.join(PROFILE_FILE_NAME)).unwrap();
+
+        let err = ensure_profile(&container_view, &host_view).unwrap_err();
+        assert!(
+            matches!(err, crate::runner::JudgeError::Staging(_)),
+            "a symlinked profile path must fail as Staging: {err:?}"
+        );
+        assert!(
+            !err.is_transient(),
+            "a staging violation must be PERMANENT (retrying cannot fix tampering)"
+        );
+        assert_eq!(std::fs::read(&host_target).unwrap(), b"HOST CONTENT");
+        assert!(
+            std::fs::symlink_metadata(container_view.join(PROFILE_FILE_NAME))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the planted link must survive untouched"
+        );
     }
 
     fn tempfile_dir() -> PathBuf {

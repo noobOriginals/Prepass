@@ -33,8 +33,11 @@
 //! - The per-run staging dir (sources, inputs, outputs) is a host bind
 //!   mount at `/work`. OrbStack and Docker Desktop do not reliably serve
 //!   `docker cp` from tmpfs mounts inside a container, so a host bind mount
-//!   is used instead; the mount root is world-writable (0777) and grants the
-//!   untrusted program nothing outside the staging dir.
+//!   is used instead. R-phase 1 (finding C1): the mounted dir is the run's
+//!   OWN staging subdir (per-run isolation — `runner::StagingGuard`), not
+//!   the shared run root; the mount root is no longer world-writable (the
+//!   run root is worker-private 0700 and never mounted) — see
+//!   `runner::safepath` for the mode scheme + the write guards.
 //! - The wrapper script probes the cgroup peak-memory files (see
 //!   `runner::run_wrapper`) and writes `.peakmem`, then exits with the
 //!   program's exit code, so the verdict can distinguish runtime error
@@ -131,10 +134,15 @@ pub struct SandboxParams<'a> {
     /// Shell script executed inside the container (`sh -c <script>`).
     pub command: &'a str,
     /// Host-side staging dir mounted at `/work` (rw). Everything the
-    /// untrusted program creates or reads lives under it.
+    /// untrusted program creates or reads lives under it. R-phase 1: this
+    /// is the run's OWN staging subdir (per-run isolation) — never the
+    /// shared run root.
     pub staging_dir: &'a Path,
-    /// Host-side dir where the wrapper writes `.peakmem` (default: the
-    /// staging dir itself). The mounted `/work` layout must match it.
+    /// WORKER-side dir where the wrapper's captures (`.peakmem`, `.etime`,
+    /// `stdout.txt`, …) are read back from (default: the staging dir
+    /// itself). R-phase 1: the per-run staging dir — the container-side
+    /// `/work` IS this dir (the two views of the same directory), so the
+    /// mounted `/work` layout must match it.
     pub capture_dir: &'a Path,
     /// Memory limit in MB (enforced via --memory/--memory-swap).
     pub memory_limit_mb: i64,
@@ -445,7 +453,13 @@ fn build_run_args(params: &SandboxParams<'_>, use_seccomp: bool) -> Vec<String> 
     }
     run_args.extend([
         "--user".into(),
-        "1000:1000".into(),
+        // Single source of truth for the sandbox uid/gid — the staging mode
+        // scheme (crate::safepath) chowns the per-run dirs to exactly this.
+        format!(
+            "{}:{}",
+            crate::safepath::SANDBOX_UID,
+            crate::safepath::SANDBOX_GID
+        ),
         "-w".into(),
         "/work".into(),
         "-v".into(),

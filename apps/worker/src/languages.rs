@@ -11,10 +11,14 @@
 //! The Phase 12 languages (Rust, C, Go) plug in here; Python/C++/Java keep
 //! byte-identical commands (pinned by the unit tests below).
 //!
-//! Sandbox contract (all languages, unchanged): the run root `/work` is the
-//! per-submission staging dir (writable, host bind mount); compiled artifacts
-//! live under `/work/compiled/`; the wrapper's `ulimit -f` and the container
-//! `--ulimit fsize` bound per-file writes (see `docker.rs`).
+//! Sandbox contract (all languages): `/work` is the run's OWN staging dir
+//! (writable host bind mount — R-phase 1 per-run isolation, C1); compiled
+//! artifacts live under `/work/compiled/` (handed to each run dir by the
+//! worker's guarded copy — `runner::prepare_and_compile`); the wrapper's
+//! `ulimit -f` and the container `--ulimit fsize` bound per-file writes (see
+//! `docker.rs`). The command templates below are UNCHANGED by the R-phase 1
+//! layout redesign — they were already `/work`-relative; only what `/work`
+//! IS changed (a per-run dir, not the shared run root).
 
 use crate::config::WorkerConfig;
 use crate::models::Language;
@@ -80,15 +84,18 @@ pub struct LanguageSpec {
     pub image: fn(&WorkerConfig) -> &str,
     pub source_naming: SourceNaming,
     /// The compile step — None for interpreted languages (Python), which
-    /// skip compilation entirely.
+    /// skip compilation entirely. The compile runs in its OWN staging dir
+    /// (`/work` = the compile dir — R-phase 1), so the templates' `/work/...`
+    /// paths resolve inside it unchanged.
     pub compile: Option<CompileSpec>,
-    /// Run command template, executed with cwd `/work/sub/<pos>`.
-    /// Placeholders: `{class}` — the Java main class; `{binary}` —
-    /// `/work/compiled/<output_binary>`.
+    /// Run command template, executed with cwd `/work` (the run's OWN
+    /// staging dir — R-phase 1). Placeholders: `{class}` — the Java main
+    /// class; `{binary}` — `/work/compiled/<output_binary>`.
     pub run: &'static str,
-    /// Extra files staged into the run ROOT before compile (name → content).
-    /// Go needs a minimal `go.mod` next to the submitted source so
-    /// `go build .` has a module; every other language stages none. The
+    /// Extra files staged beside the source in the compile dir before
+    /// compile (name → content — R-phase 1: the compile dir, not a shared
+    /// run root). Go needs a minimal `go.mod` next to the submitted source
+    /// so `go build .` has a module; every other language stages none. The
     /// `go` directive is pinned to the pinned image's toolchain (1.25) —
     /// bump both together when the image moves (docs/DEPLOY.md §5).
     pub extra_staged_files: &'static [(&'static str, &'static str)],

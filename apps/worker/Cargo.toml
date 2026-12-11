@@ -23,6 +23,9 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
+# R-phase 1 (C1): the symlink-safe staging writes need O_NOFOLLOW + chown(2)
+# (no std equivalent). libc is already in the workspace lockfile (transitive).
+libc = "0.2"
 sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio-rustls",
   "postgres",

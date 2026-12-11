@@ -416,6 +416,9 @@ async fn run_one_solution(
         config,
         staging: &staging,
         name_seed,
+        // R-phase 1: the payload is handed to every per-subtask run dir
+        // through guarded writes (per-run isolation).
+        payload: &prepared.payload,
     };
 
     let mut failures = Vec::new();

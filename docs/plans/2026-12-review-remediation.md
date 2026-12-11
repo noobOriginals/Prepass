@@ -1,6 +1,6 @@
 # Plan: Review remediation — waves R1–R5 (2026-12)
 
-Status: approved (2026-12-11, by the user)
+Status: in-progress (approved 2026-12-11, by the user; R-phase 1 done 2026-12-11)
 Source: `docs/reviews/2026-12-full-code-review.md` (38 findings; 35 open after
 M3's doc fix and D-001/D-002) + fix-queue carry-overs F1–F3. The R1–R5
 batching was approved in principle 2026-12-11 (PROGRESS fix queue).
@@ -33,46 +33,64 @@ Conventions for every phase:
 
 ## Phase 1 — C1: symlink-safe worker staging writes (R1)
 
-- [ ] Goal: no worker write into a run/staging dir can follow a planted
+- [x] Goal: no worker write into a run/staging dir can follow a planted
   symlink (report §C1: arbitrary-path, arbitrary-content write as root — the
   full compromise chain runs through it).
-- [ ] Deliverables:
-  - A symlink-safe write path used by **every** worker write into run/staging
-    dirs: verify the target and each parent component are not symlinks
-    (`symlink_metadata` walk) and open with `O_NOFOLLOW` (or `openat2` +
-    `RESOLVE_NO_SYMLINKS` where available); on violation fail the run as
-    `JudgeError::Staging`. Sites: subtask input staging (stdin **and** files
-    mode), evaluator staging (`evaluator.py`, expected outputs, copied
+- [x] Deliverables:
+  - [x] A symlink-safe write path used by **every** worker write into
+    run/staging dirs: verify the target and each parent component are not
+    symlinks (`symlink_metadata` walk) and open with `O_NOFOLLOW` (or
+    `openat2` + `RESOLVE_NO_SYMLINKS` where available); on violation fail the
+    run as `JudgeError::Staging`. Sites: subtask input staging (stdin **and**
+    files mode), evaluator staging (`evaluator.py`, expected outputs, copied
     captures), seccomp profile re-write, capture copy — mirrors the Phase 34
-    read guards.
-  - Each subtask/eval dir is reset before staging (`remove_dir_all` + fresh
-    `create_dir_all`).
-  - Structural isolation: each container run gets its OWN staging subdir
+    read guards. (Landed as `apps/worker/src/safepath.rs`; the TOCTOU
+    reasoning is documented in the module docs + SECURITY.md §1.2.)
+  - [x] Each subtask/eval dir is reset before staging (`remove_dir_all` +
+    fresh `create_dir_all`). (Symlink-safe reset — `safepath::safe_reset_dir`
+    — never deletes through a planted link; verified empirically.)
+  - [x] Structural isolation: each container run gets its OWN staging subdir
     mounted at `/work`, so one run can never touch a future run's staging.
-  - Run-root mode: the `0777` + no-sticky-bit pattern is removed. **Pinned
+    (Layout: `compile/`, `run-<pos>/`, `eval-<pos>/`, `gen-<seed>/` under the
+    run root; compiled artifacts + sources cross between staging areas only
+    through guarded worker reads+writes — the `PreparedSolution` payload.)
+  - [x] Run-root mode: the `0777` + no-sticky-bit pattern is removed. **Pinned
     constraint** (from the review's fix list — not a user decision): the run
     root is worker-owned and not world-writable; sandbox uid 1000 remains
     writable **only inside its own per-run staging subdir** (which is
     uid-1000-owned/writable). Exact mode is an implementation detail under
-    these constraints; justify it in a code comment.
-- [ ] Acceptance criteria:
-  - Pin tests (judging suite) plant symlinks at **each** staging write site
+    these constraints; justify it in a code comment. (Run root 0700
+    worker-private, never mounted; per-run dirs chown(1000:1000)+0700 when the
+    worker can chown, documented 0777 fallback on host-run dev — justified in
+    `safepath.rs` module docs + SECURITY.md §1.2.)
+- [x] Acceptance criteria:
+  - [x] Pin tests (judging suite) plant symlinks at **each** staging write site
     and assert: no write follows the link, the run fails with a staging
-    error, the link target is untouched.
-  - Cross-position test: a symlink planted during subtask *i* for position
+    error, the link target is untouched. (17 unit pins — `safepath::tests`,
+    `runner::tests`, `seccomp::tests`.)
+  - [x] Cross-position test: a symlink planted during subtask *i* for position
     *i+1* does not corrupt subtask *i+1*'s staging; it still runs correctly.
-  - Author-alone path: at least one pipeline that reuses `execute_subtask`
+    (`tests/symlink_staging.rs::cross_position_symlink_attack_cannot_corrupt_later_subtasks`
+    — real sandbox, end-to-end.)
+  - [x] Author-alone path: at least one pipeline that reuses `execute_subtask`
     without a submission (curation auto-check, validation, or generation) is
     pinned to confirm the write guards hold — the review notes an author alone
-    can trigger C1 via a malicious reference solution or generator.
-  - `make test-judging` green (140 existing + new pins); `make check` green.
-  - `docs/SECURITY.md` §1.2 inventory extended with the write-side guards
+    can trigger C1 via a malicious reference solution or generator. (Both
+    vectors pinned: `author_alone_malicious_reference_solution_cannot_corrupt_staging`
+    — validation pipeline; `author_alone_malicious_generator_cannot_corrupt_staging`
+    — generation pipeline.)
+  - [x] `make test-judging` green (140 existing + new pins); `make check`
+    green. (test-judging: 160 passed / 0 failed; check: 595 rust + 177 web
+    passed / 0 failed — 2026-12-11.)
+  - [x] `docs/SECURITY.md` §1.2 inventory extended with the write-side guards
     (the review noted the inventory claimed completeness while covering only
-    read-back paths).
-- [ ] Sizing: pre-authorized split if it exceeds one session — `wip:` commits
+    read-back paths). (§1.2 restructured: read-side inventory kept + corrected
+    completeness claim + write-side inventory table + TOCTOU reasoning; §1
+    assets table, §2 filesystem row, §4.1, §6 watchdog updated to match.)
+- [x] Sizing: pre-authorized split if it exceeds one session — `wip:` commits
   for 1a (write guards + dir resets), then 1b (per-run isolation + run-root
-  mode); one commit if it fits.
-- [ ] Gates: `make check`, `make test-judging`.
+  mode); one commit if it fits. (Fit one session — no split needed.)
+- [x] Gates: `make check`, `make test-judging`.
 
 ## Phase 2 — H1: worker container hardening + socket scoping (R1, D-011)
 

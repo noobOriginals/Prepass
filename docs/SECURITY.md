@@ -28,9 +28,9 @@ API host, never in the worker process itself.
 | Asset | Protected by |
 |---|---|
 | The Docker host (kernel, other containers, other users' data) | Container isolation (namespace/cap/seccomp tier, §3–§4) |
-| Host filesystem outside the run's staging dir | Read-only rootfs + single bind mount + non-root uid; the worker-side output read-back is **symlink-safe** (§1.2, Phase 34) |
+| Host filesystem outside the run's staging dir | Read-only rootfs + per-run bind mount (R-phase 1: each container mounts its OWN staging subdir at `/work` — the shared run root is worker-private 0700 and never mounted) + non-root uid; every worker read-back AND every worker write into staging is **symlink-safe** (§1.2 — Phase 34 read side + R-phase 1 write side) |
 | Host network / internal services (Postgres, Redis, queue) | `--network none` per container |
-| Other submissions in flight | Per-run staging dirs, per-run containers, unique names |
+| Other submissions in flight | Per-run staging dirs (per container run since R-phase 1 — one run can never touch another's staging), per-run containers, unique names |
 | Hidden subtask data / expected outputs | Never staged into the sandbox beyond the inputs the run needs; never served to the frontend (API-level guarantees — the Phase 34 leak scans §1.1 prove them across every v2 surface) |
 | Worker availability (queue liveness, disk, memory) | Time limit kill, pids cap, memory limit + swap off, staging disk watchdog (§6), compile/evaluator time budgets |
 | Supply chain (dependencies, base images) | Digest-pinned sandbox images, `make audit` gate, Dependabot (§8) |
@@ -69,15 +69,19 @@ the judge is unchanged):
 - the **CSP hash verification in the production build** (the `make smoke`
   step + `apps/api/tests/csp.rs`).
 
-### 1.2 Worker-side output read-back is symlink-safe (Phase 34)
+### 1.2 Worker-side staging is symlink-safe on BOTH sides (Phase 34 read-back + R-phase 1 writes)
 
 The staging dir is a **host** path, and a sandbox program (or an author-supplied
-generator) can leave a symlink in it whose *absolute* target resolves against
-the **host** filesystem once the worker reads the run's outputs back (the
-container is gone by then — `run_sandbox` removes it before every capture
-read). The Phase 9 deferred finding described exactly this attack class; Phase
-34 owns the fix and **closes the class** — every host-side read-back path is
-now guarded. The complete inventory:
+generator / reference solution) can leave a symlink in it whose *absolute*
+target resolves against the **host** filesystem once the worker touches it.
+The class has two sides and the inventory must cover both: Phase 34 closed
+the **read-back** side — review finding C1 correctly noted that Phase 34's
+inventory claimed completeness while covering only the reads; the **write**
+side is inventoried below and was closed by R-phase 1.
+
+**Read-back (Phase 34).** The container is gone by read-back (`run_sandbox`
+removes it before every capture read), so every host-side read-back path is
+guarded. The complete read-side inventory:
 
 | Path | Guard | Behaviour on a symlink |
 |---|---|---|
@@ -88,14 +92,95 @@ now guarded. The complete inventory:
 | `read_bounded_text` (the generator's stdout capture — `generation.rs`) | `symlink_metadata` check (Phase 34 review finding 2 — the raw `File::open` this replaced followed symlinks) | **fails the seed** with a clear `Staging` reason (the content would otherwise flow into the candidate subtask inputs) |
 | the generator's *stderr* capture | already routed through `read_text_file` → `read_capped` | refused (as above) |
 | `.compiler_stderr` (`compile.rs`) | `symlink_metadata` check (Phase 34 review finding 3 — defense-in-depth; not exploitable today, no code execution in the compile phase) | treated as **absent** (the empty tail), matching the read's lenient semantics |
+| `collect_artifacts` (the compiled-artifact walk — compile dir → payload, R-phase 1) | the entry's own file type, as `collect_files` (R-phase 1 addition — the compile dir is a staging area the artifact copy crosses) | a symlinked artifact is **skipped**, never read through |
 | `dir_size_bytes` (the staging disk-watchdog walk — `docker.rs`) | lstat-based since Phase 9 (`symlink_metadata` per entry — it never follows a link, so a symlink loop cannot hang the walk) | a symlinked entry contributes **nothing** (its target is never stat'd or followed); a size monitor, not a content read-back — listed so the inventory is literally complete. Pinned by `dir_size_counts_files_and_ignores_symlink_loops` + `dir_size_missing_dir_is_zero` |
 
 The container is gone by read-back, so nothing can write between the check and
-the read — there is no TOCTOU window. Pinned by the worker unit tests
-(`runner::tests::collect_files_skips_symlinks`, `read_capped_refuses_symlinks`,
+the read — there is no TOCTOU window on the read side.
+
+**Writes (R-phase 1, review finding C1).** The inverse class: the old layout
+bind-mounted the whole per-submission run root — `0777`, **no sticky bit** —
+rw at `/work` for *every* container, and the seccomp profile allows
+`mkdir`/`symlink`/`rename`/`unlink`/`link`. A submitted program could rename
+the tree aside and plant symlinks at **later** subtask positions; the worker's
+subsequent `std::fs::write` followed them — an arbitrary-path,
+arbitrary-content write as the worker's uid (root in production), and the
+worker execs `docker` right after staging (the H1 amplifier — phase 2). R-phase
+1 closes the write side with three mechanisms, each pinned:
+
+1. **Guarded write path** (`apps/worker/src/safepath.rs`) — every worker write
+   into a run/staging dir verifies the target and each parent component are not
+   symlinks (`symlink_metadata` walk; missing parents are created level-by-level
+   with a guarded `create_dir` — never `create_dir_all`, which follows a
+   symlinked intermediate dir) and opens with `O_NOFOLLOW`. A violation fails
+   the run as a permanent `JudgeError::Staging` (tampering — the retry
+   classification is unchanged).
+2. **Reset before staging** — each per-run dir is reset (`remove_dir_all` +
+   fresh create) before it is staged into. The reset never deletes through a
+   planted link: a symlink at the path is unlinked as a link, and std's
+   `remove_dir_all` unlinks interior symlinks as links (both behaviours verified
+   empirically on macOS and Linux, and pinned).
+3. **Per-run isolation + run-root mode** — each container run (compile, every
+   subtask run, every evaluator run, every generator run) gets its **own**
+   staging subdir (`compile/`, `run-<pos>/`, `eval-<pos>/`, `gen-<seed>/`)
+   mounted at `/work` for that run alone; the run root is worker-owned `0700`
+   and **never mounted**. Per-run dir mode scheme: `chown(1000:1000)` + `0700`
+   when the worker can chown (the production worker container runs as root),
+   otherwise the documented fallback — `0777` on the per-run dir only
+   (host-run dev: the worker is the host user and `chown` fails). The fallback
+   is safe because of mechanisms 1 + 3: the sandbox can only ever write inside
+   its own run dir, and no worker write follows a symlink. The `0777` +
+   no-sticky-bit pattern on the run root is **gone**.
+
+**The write-side inventory** — every worker write into a run/staging dir, its
+guard, and its pin:
+
+| Site | Guard | Behaviour on a symlink | Pin |
+|---|---|---|---|
+| Run-root creation (`StagingGuard::new`) | guarded worker-private create + `0700` (never mounted) | a symlinked component is refused; the root is not world-writable, so no sandbox can plant anything here at all | `staging_guard_run_root_is_worker_private` |
+| Per-run dir init — compile/run/eval/gen (`safepath::prepare_run_dir`) | reset + guarded create + the mode scheme | a symlink at the path is unlinked (never followed); a symlinked parent component is refused (`Staging`) | `prepare_run_dir_is_sandbox_writable_and_resets_leftovers`, `safe_reset_dir_on_a_symlinked_path_unlinks_the_link`, `safe_reset_dir_unlinks_interior_symlinks_without_following` |
+| Solution source + extra files (`prepare_and_compile` → the compile dir) | `safe_write_file` | refused (`Staging`); the link target is untouched | `safe_write_file_refuses_symlinked_target`, `safe_write_file_refuses_symlinked_parent` |
+| Compiled-artifact collection (`collect_artifacts` — compile dir → payload) | the entry's own file type; symlinks skipped; copy caps | skipped, never read through | `collect_artifacts_skips_symlinks` |
+| Payload handover (`stage_solution_payload` → every run dir — source + artifacts cross the staging areas here) | `safe_write_file` / `safe_write_file_exec` (0755 artifacts) | refused (`Staging`); target untouched | `stage_solution_payload_refuses_symlinked_destinations` |
+| Subtask input staging (`stage_inputs` — `input.txt` and the `input/<path>` tree + parent creation) | `safe_write_file` (guarded parent creation) | refused (`Staging`); target untouched | `stage_inputs_refuses_symlinked_input_txt`, `stage_inputs_files_mode_refuses_symlinked_inputs` |
+| Files-mode output dir + evaluator submission/expected trees | `safe_create_dir_all` | symlinked components refused | (as the `stage_inputs` / `stage_expected_outputs` pins) |
+| Evaluator staging (`copy_captures_for_evaluator`, `copy_produced_files`, `stage_expected_outputs`, `evaluator.py`) | `safe_write_file` | refused (`Staging`); target untouched | `copy_captures_for_evaluator_refuses_symlinked_destinations`, `copy_produced_files_refuses_symlinked_destinations`, `stage_expected_outputs_refuses_symlinked_destinations` |
+| Seccomp profile re-write (`seccomp::ensure_profile` — before every container spawn) | `safe_write_file`; the run root is worker-private and never mounted, so no sandbox can write here at all | refused (`Staging`) | `ensure_profile_refuses_symlinked_profile_file` |
+| Generator staging (`generator.py` / `args.json` copies into each `gen-<seed>` dir — `generation.rs`) | `safe_write_file` + `prepare_run_dir` | refused (`Staging`) | `author_alone_malicious_generator_cannot_corrupt_staging` (end-to-end) |
+
+**TOCTOU (check-then-open) on the write side — why the window is safe.**
+Between the ancestor walk and the `O_NOFOLLOW` open, an attacker would have to
+swap a path component. The only untrusted writer is a sandbox container's
+program, and since R-phase 1 each container mounts **only its own** staging dir
+at `/work`: a running container can write nowhere else — not the run root, not
+another position's run dir. Subtasks run sequentially and `run_sandbox` removes
+the container before the worker stages the next run, so while the worker
+guarded-writes into run dir *i+1* no sandbox process of this job is alive, and
+other jobs' containers are mounted on their own run dirs. The remaining writer
+of a run dir is the worker itself, single-threaded per job. `O_NOFOLLOW`
+additionally makes the final component's race fail-closed (ELOOP) regardless.
+A hostile process outside the threat model (another uid with write access to
+the staging volume) is out of scope — the staging volume is worker-owned and
+no sandbox container can reach it (§1 threat model).
+
+Pinned by the worker unit tests (`runner::tests::collect_files_skips_symlinks`,
+`read_capped_refuses_symlinks`,
 `peak_and_etime_readers_ignore_symlinked_captures`,
 `evaluator_prep_does_not_follow_symlinked_captures`,
-`generation::tests::read_bounded_text_refuses_symlinks`).
+`generation::tests::read_bounded_text_refuses_symlinks`,
+`collect_artifacts_skips_symlinks`, `staging_guard_run_root_is_worker_private`,
+`stage_inputs_refuses_symlinked_input_txt`,
+`stage_inputs_files_mode_refuses_symlinked_inputs`,
+`stage_solution_payload_refuses_symlinked_destinations`,
+`copy_captures_for_evaluator_refuses_symlinked_destinations`,
+`copy_produced_files_refuses_symlinked_destinations`,
+`stage_expected_outputs_refuses_symlinked_destinations`,
+`seccomp::tests::ensure_profile_refuses_symlinked_profile_file`,
+`safepath::tests::*`) and the end-to-end suite
+(`tests/symlink_staging.rs`: the cross-position attack from subtask *i*
+cannot corrupt subtask *i+1*, and the author-alone vectors — malicious
+reference solution via the validation pipeline, malicious generator via the
+generation pipeline — hold under a real sandbox).
 
 ## 2. Defense in depth (every sandbox container)
 
@@ -105,7 +190,7 @@ Each container invocation (compile, run, and evaluator alike — all go through
 | Layer | Setting | Notes |
 |---|---|---|
 | Network | `--network none` | No interfaces; TCP/DNS probes fail (`ENETUNREACH`). |
-| Filesystem | `--read-only` rootfs; single bind mount `<staging>:/work:rw`; `--tmpfs /tmp` (24 MB) | Everything writable lives under `/work` (the run's staging dir) or the tiny tmpfs. |
+| Filesystem | `--read-only` rootfs; single bind mount `<staging>/<run-dir>:/work:rw` — the run's **own** staging subdir (R-phase 1 per-run isolation; the shared run root is worker-private `0700` and never mounted); `--tmpfs /tmp` (24 MB) | Everything writable lives under `/work` (this run's staging dir — never another run's, never the run root) or the tiny tmpfs. |
 | User | `--user 1000:1000`, `--cap-drop ALL` | Non-root, no capabilities (mount, ptrace-to-host, module loading all fail on capability grounds even before seccomp). |
 | Privilege escalation | `--security-opt no-new-privileges` | setuid/execve escalation blocked. |
 | Syscalls | `--security-opt seccomp=<explicit profile>` (§4) | Deny-by-default allowlist derived from Docker's default profile, minus dangerous rules. Graceful daemon fallback documented in §4.3. |
@@ -182,7 +267,11 @@ worker stages the profile into the run's staging dir (`.seccomp-sandbox.json`,
 a dotfile so it never leaks into output collection) and passes the
 **host-side** path via `--security-opt seccomp=<host path>` (the daemon reads
 profiles from the host filesystem; for a containerized worker the host path is
-the staging volume's mountpoint resolved via `docker volume inspect`).
+the staging volume's mountpoint resolved via `docker volume inspect`). R-phase
+1: the write is guarded (`safepath` — §1.2) and lands in the worker-private
+run root (`0700`, never mounted), which no sandbox can write to at all — the
+pre-fix re-write into the 0777 run root before every spawn was itself a C1
+write primitive.
 
 ### 4.2 Derivation
 
@@ -284,12 +373,23 @@ bounds the writes:
 
 - Cap: `SANDBOX_DISK_MAX_MB`, default **256 MB** per run (0 disables — not
   recommended).
-- Mechanism: while a container runs, the worker polls the **worker-side**
-  per-run staging dir every 200 ms (recursive size, symlinks never followed —
-  a symlink loop cannot hang the walk). On exceed it kills the container and
-  the run is **failed** (never scored) with a detail naming the cap and the
-  observed usage.
-- Coverage: compile, run, and evaluator phases — all three go through
+- Mechanism: while a container runs, the worker polls the **worker-side** view
+  of the container's OWN staging dir every 200 ms (recursive size, symlinks
+  never followed — a symlink loop cannot hang the walk). On exceed it kills
+  the container and the run is **failed** (never scored) with a detail naming
+  the cap and the observed usage.
+- R-phase 1 refinement: since each container mounts only its own staging dir
+  (per-run isolation), the watchdog polls exactly that dir — the cap is now
+  precisely per container run (before, the shared run root accumulated across
+  phases). Finished run dirs persist until the job ends (the run root is
+  removed on `StagingGuard` drop); each was capped while it ran.
+- **Worst case (known, queued as M-NEW-1):** the cap is per-run, not per-job —
+  a job's total staging usage is bounded by (number of container runs) × cap,
+  not by the cap alone (a 100-subtask submission ≈ 51 GB theoretical worst
+  case). The pre-fix shared root bounded the job total at the cap. Follow-up:
+  bound the total (remove finished run dirs after read-back, or a job-wide
+  budget) — `docs/PROGRESS.md` fix queue.
+- Coverage: compile, run, evaluator, and generator phases — all go through
   `run_sandbox`, which owns the watchdog.
 - The poll targets the worker-visible staging view, so it works for both a
   host-run worker and a containerized worker (whose docker-visible host path
