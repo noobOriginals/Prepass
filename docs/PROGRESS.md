@@ -193,7 +193,9 @@ Newest first, 1–3 lines each.
   independent `make check` re-run (605 rust + 177 web, exit 0). One
   non-blocking finding R7-1 (CHANGELOG under-claimed the read_only scope —
   "postgres, redis and api" vs all six) folded into the commit per the
-  reviewer's prescribed one-line fix. Gotcha (not repo): the pre-prod
+  reviewer's prescribed one-line fix. CI run 48903359217 on the phase push:
+  **all 9 jobs green** — core (rust/test/web/judging/audit/compose) + slow
+  (judging-runsc, smoke, e2e). Gotcha (not repo): the pre-prod
   volumes were gone at demo time (prior e2e teardown), so the implementer's
   demo ran on fresh volumes; the reviewer's re-run covered the
   reused-volume path. Next: R-phase 8 (R4 triage — user-collaborative).
