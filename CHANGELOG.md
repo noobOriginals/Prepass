@@ -49,6 +49,13 @@ better curation, community, competitive programming, and the security track.
   the workflow sets a top-level `permissions: contents: read`, and every
   action is pinned to a full commit SHA (Dependabot maintains the pins) — a
   moved or compromised action tag can no longer execute with the repo token.
+- **Production compose services are hardened** (review finding M9):
+  postgres, redis, api, migrate, seed and seed-content now carry
+  `cap_drop: ALL`, `no-new-privileges`, log rotation (10m × 3) and
+  memory/CPU/pids limits; all six run a read-only rootfs. **Operators — upgrade note**: postgres and redis now
+  start as their service users (required once capabilities are dropped —
+  the entrypoints' gosu/setpriv paths need CAP_SETUID/CAP_SETGID);
+  pre-existing volume ownership already matches, no data action needed.
 
 ### Fixed
 

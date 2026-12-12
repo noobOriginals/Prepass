@@ -17,6 +17,12 @@ name: prepass-prod
 services:
   postgres:
     image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    # Hardening (review M9) requires this: the stock entrypoint runs as
+    # root and drops privileges via gosu, which needs CAP_SETUID/CAP_SETGID
+    # — both gone under cap_drop: [ALL] below, so the container would die
+    # at startup. Starting directly as the image's postgres user (uid/gid
+    # 70 — compose resolves the name inside the image) skips that path.
+    user: postgres
     environment:
       POSTGRES_USER: prepass
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
@@ -25,6 +31,32 @@ services:
       - pgdata:/var/lib/postgresql/data
     networks: [internal]
     restart: unless-stopped
+    # Hardening set (review M9 — every other long-running service gets the
+    # same treatment; worker/socket-proxy were hardened in R-phases 1–2).
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # Read-only rootfs: PGDATA lives on the pgdata volume (writable); the
+    # two tmpfs below cover the remaining writes. The socket dir's tmpfs
+    # NEEDS uid=70,gid=70,mode=0755: a plain tmpfs is root-owned and the
+    # (now non-root) postgres user could not create its Unix socket there.
+    # Verified working end-to-end on this setup before landing.
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run/postgresql:uid=70,gid=70,mode=0755
+    # Limits: 2 CPU / 1 GB / 256 pids — generous headroom over the stock
+    # defaults (max_connections 100 → 100 backends, plus autovacuum
+    # workers, walwriter, checkpointer and the entrypoint shell).
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1g
+          pids: 256
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U prepass -d prepass"]
       interval: 5s
@@ -33,10 +65,36 @@ services:
 
   redis:
     image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    # Hardening (review M9) requires this: the stock entrypoint runs as
+    # root and drops privileges via setpriv, which needs
+    # CAP_SETUID/CAP_SETGID — both gone under cap_drop: [ALL] below.
+    # Starting directly as the image's redis user (uid 999, gid 1000 —
+    # compose resolves the name inside the image) skips that path.
+    user: redis
     volumes:
       - redisdata:/data
     networks: [internal]
     restart: unless-stopped
+    # Hardening set (review M9) — same shape as postgres above.
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # Read-only rootfs is safe: the image's WORKDIR is /data (the named
+    # volume below), so every write Redis makes — RDB snapshots, AOF —
+    # lands on the writable volume; nothing else touches the rootfs.
+    # Verified working end-to-end on this setup before landing.
+    read_only: true
+    # Limits: 1 CPU / 512 MB / 128 pids — single process; the pids budget
+    # covers the BGSAVE fork (copy-on-write, no extra resident memory).
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512m
+          pids: 128
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -56,6 +114,21 @@ services:
       DATABASE_URL: postgres://prepass:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/prepass
     networks: [internal]
     restart: "no"
+    # Hardening set (review M9) — one-shot, DB-only (sqlx migrations, no
+    # file writes); seed/seed-content below are hardened identically.
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256m
+          pids: 128
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   api:
     image: ${PREPASS_API_IMAGE:-prepass-api:latest}
@@ -93,6 +166,27 @@ services:
       - sources:/data/sources
     networks: [internal]
     restart: unless-stopped
+    # Hardening set (review M9): the image already runs as the non-root
+    # `app` user (uid 1000 — docker/api.Dockerfile), so no user override
+    # is needed here. The only filesystem write is STORAGE_DIR on the
+    # sources volume, which stays writable under a read-only rootfs;
+    # tmpfs /tmp is cheap insurance (nothing writes there today).
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp]
+    # Limits: 2 CPU / 1 GB / 256 pids — the API is a single axum process
+    # (uploads + serving); generous headroom, same budget as postgres.
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1g
+          pids: 256
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/ready"]
       interval: 30s
@@ -118,6 +212,21 @@ services:
       ENVIRONMENT: production
     networks: [internal]
     restart: "no"
+    # Hardening set (review M9) — one-shot, DB-only; same shape as
+    # migrate above.
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256m
+          pids: 128
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   seed-content:
     # One-shot first-run CONTENT seeding (Phase 33) — profile-gated so it
@@ -140,6 +249,21 @@ services:
       ENVIRONMENT: production
     networks: [internal]
     restart: "no"
+    # Hardening set (review M9) — identical to seed above (one-shot,
+    # DB-only).
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256m
+          pids: 128
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   socket-proxy:
     # Scoped front for the Docker socket (D-011 Option A) — the ONLY

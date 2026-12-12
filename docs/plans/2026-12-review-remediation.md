@@ -388,21 +388,57 @@ Conventions for every phase:
 
 ## Phase 7 — M9: production compose hardening (R3)
 
-- [ ] Goal: the remaining production compose services get resource limits and
+- [x] Goal: the remaining production compose services get resource limits and
   container hardening (report §M9 — a buggy/compromised api or worker can
-  otherwise exhaust the sandbox host).
-- [ ] Deliverables: postgres, redis, api, migrate, seed (the **worker** is
+  otherwise exhaust the sandbox host). (Landed: postgres, redis, api,
+  migrate, seed, seed-content — the last as seed's sibling one-shot — all
+  hardened; worker/socket-proxy untouched, already done in R-phases 1–2.)
+- [x] Deliverables: postgres, redis, api, migrate, seed (the **worker** is
   already hardened in phase 2 and is deliberately excluded here) get memory +
   pids/cpus limits, `cap_drop: [ALL]`, `no-new-privileges`, log rotation
-  (`max-size`), and `read_only` where feasible.
-- [ ] Acceptance criteria:
-  - `docker compose -f deploy/docker-compose.yml config` renders with the
+  (`max-size`), and `read_only` where feasible. (Landed on all six services:
+  `deploy.resources.limits` — postgres 2cpu/1g/256pids, redis 1cpu/512m/128,
+  api 2cpu/1g/256, one-shots 1cpu/256m/128 — `cap_drop: [ALL]`,
+  `no-new-privileges:true`, logging 10m×3, and `read_only: true` on ALL six
+  ("where feasible" resolved: every service can run read-only — postgres's
+  socket dir + temp space go on tmpfs). Two `user:` overrides are REQUIRED
+  enablers, not scope creep: the pinned postgres/redis entrypoints drop
+  privileges via gosu/setpriv, which need CAP_SETUID/CAP_SETGID that
+  cap_drop removes — so they now start directly as their service users
+  (`user: postgres` uid 70, `user: redis` uid 999/1000; verified against the
+  images' entrypoint source: the root branches — incl. their recursive
+  `find … chown` — never run at uid≠0, so no EPERM path). postgres tmpfs:
+  `/tmp` + `/run/postgresql:uid=70,gid=70,mode=0755` (a plain tmpfs is
+  root-owned and the socket would fail); redis needs none (WORKDIR=/data is
+  the writable volume); api carries an unused `tmpfs: [/tmp]` as insurance
+  (its only write path is the sources volume; image already `USER app`).
+  Upgrade path proven safe: old root-based runs chowned the whole volume
+  trees recursively, so pre-existing pgdata/redisdata are already
+  uid-70/999 — no data action for operators.)
+- [x] Acceptance criteria:
+  - [x] `docker compose -f deploy/docker-compose.yml config` renders with the
     hardening keys present on every service (recorded; standing gate: CI's
-    `compose` job).
-  - The production stack still comes up: `make deploy-up` + healthy services
-    (recorded).
-  - `make check` green.
-- [ ] Gates: `make check`.
+    `compose` job). (Renders clean with the real .env; reviewer's independent
+    jq suite: 71/71 assertions across all six services + worker/socket-proxy
+    unchanged + the H1 boundary guards still pass. seed/seed-content verified
+    via `--profile tools config`.)
+  - [x] The production stack still comes up: `make deploy-up` + healthy
+    services (recorded). (Two independent demos 2026-12-12: fresh volumes and
+    reused volumes — all services Up (healthy), migrate Exited (0),
+    `RestartCount=0`/`OOMKilled=false` everywhere, `pg_isready` accepting,
+    `redis-cli ping` PONG, `docker inspect` confirms runtime enforcement
+    (User/CapDrop/ReadonlyRootfs/NanoCpus/Memory/PidsLimit/tmpfs per
+    service). Beyond the AC: `./scripts/smoke.sh` green end-to-end against
+    the hardened stack (submission judged 100%) and a SIGKILL'd postgres
+    crash-recovery run (WAL recovery → healthy) — recorded in the PROGRESS
+    session entry.)
+  - [x] `make check` green. (exit 0 — 605 rust + 177 web, svelte-check 0
+    errors; run by the implementer AND independently re-run by the D-007
+    reviewer — 2026-12-12.)
+- [x] Gates: `make check`. (✓ above. Config-only blast radius: no
+  worker/sandbox/API code change, so `make test-judging` not required; CI's
+  `compose`/`smoke`/`e2e` jobs are the standing arbiters for the compose
+  surface — smoke re-run locally green by the reviewer.)
 
 ## Phase 8 — R4 triage: dispositions for L1–L18, L21–L27 (R4)
 

@@ -26,8 +26,8 @@ blockers, recent sessions. Per-phase operational history is archived in
   M1–M9, L1–L27). M3 fixed doc-side (`cbb1933`, `.env.example` completed in
   R-phase 2); L19 + L20 recorded as accepted decisions (D-001 / D-002);
   **C1 fixed in R-phase 1, H1 in R-phase 2, M1 in R-phase 3, M2+M7 in
-  R-phase 4, M4+M5 in R-phase 5, M6+M8 in R-phase 6** — 26 remain open
-  (M9 + the two L batches), and **no finding blocks public deployment
+  R-phase 4, M4+M5 in R-phase 5, M6+M8 in R-phase 6, M9 in R-phase 7** — 25
+  remain open (the two L batches), and **no finding blocks public deployment
   anymore** (the two blockers are closed). The R-phase 1 review added 3 follow-ups
   (M-NEW-1, L-NEW-2, L-NEW-4 — `docs/reviews/2026-12-r-phase-1-review.md`)
   and the post-R2 security re-review added 3 more (R2-NEW-1/2/3 —
@@ -86,12 +86,25 @@ blockers, recent sessions. Per-phase operational history is archived in
   v2.9.3, pnpm/action-setup v4.4.0, setup-node v4.4.0 — dependabot maintains
   the pins). Sentinel demo + independent pin re-resolution recorded in the
   session entry below. D-007 loop: 1 implement round, reviewer verdict GOOD.
-  Next step: R-phase 7 (M9 — production compose hardening).
-- **Last gate run** (R-phase 6, 2026-12-12): `make check` ✓ exit 0 (lint,
-  test 605, web-test 177, svelte-check 0 errors) + the recorded M6
-  sentinel build demos in the session entry below (config-only blast radius —
-  `.dockerignore` + `ci.yml`, no worker/sandbox change, so `make test-judging`
-  not required).
+  **R-phase 7 (M9) done 2026-12-12**: production compose hardening —
+  postgres/redis/api/migrate/seed/seed-content all carry `cap_drop: [ALL]` +
+  `no-new-privileges` + resource limits + log rotation + `read_only`
+  rootfs; postgres/redis start as their service users (the entrypoints'
+  gosu/setpriv paths need CAP_SETUID/CAP_SETGID that cap_drop removes —
+  `user:` override is the required enabler; pre-existing volume ownership
+  already matches, no data action for operators). postgres's socket dir
+  rides a uid-70 tmpfs. D-007 loop: 1 implement round, reviewer verdict
+  GOOD (independent 71/71 jq render assertions + full live demo incl.
+  `smoke.sh` 100% + SIGKILL crash-recovery + independent `make check`
+  re-run); 1 non-blocking CHANGELOG wording fix (R7-1) folded in.
+  Next step: R-phase 8 (R4 triage — **user-collaborative phase**, not
+  autonomously executable).
+- **Last gate run** (R-phase 7, 2026-12-12): `make check` ✓ exit 0 (lint,
+  test 605, web-test 177, svelte-check 0 errors — implementer + reviewer
+  independent re-runs) + the recorded compose-hardening demos in the session
+  entry below (config-only blast radius — `deploy/docker-compose.yml` +
+  CHANGELOG, no worker/sandbox/API change, so `make test-judging` not
+  required; `smoke.sh` re-run green locally by the reviewer).
   Last FULL run: phase 34 — e2e ✓ (23/23), smoke ✓, audit ✓ (0 vulns; the
   tracked chrono warning); e2e/smoke/audit not re-run per unit.
 - **Docs & workflow restructured** 2026-12-11: three-layer doc model (AGENTS.md
@@ -119,7 +132,7 @@ keep this section short.
 | M5 | `backup.sh` writes backup artifacts world-readable (644) | review M5 | R3 | fixed — R-phase 5 (`aad1021`) |
 | M6 | `.dockerignore` does not exclude `backups/` — real DB dumps enter the build context | review M6 | R3 | fixed — R-phase 6 (`6ade76c`) |
 | M8 | CI: no `permissions:` block; actions tag-pinned, not SHA-pinned | review M8 | R3 | fixed — R-phase 6 (`6ade76c`) |
-| M9 | Production compose services lack resource limits + container hardening | review M9 | R3 | open |
+| M9 | Production compose services lack resource limits + container hardening | review M9 | R3 | fixed — R-phase 7 |
 | L1–L18 | Low-severity batch (timing oracle, pagination overflow, error-string leaks, Java class-extraction, …) | review L1–L18 | R4 | triage pending |
 | L21–L27 | Low-severity batch part 2 (encodeURIComponent sweep, aux-fetch downgrade, `style` survives sanitize, Redis auth, `.env.example` gaps, doc nits, smoke leftovers) | review L21–L27 | R4 | triage pending |
 | M-NEW-1 | Per-run disk watchdog dropped the per-job total cap — worst case runs × 256 MB (~51 GB, 100-subtask job); availability | R-phase 1 review | — | open — §6 note landed; fix = post-read-back cleanup or job-wide budget |
@@ -153,6 +166,37 @@ same commit; a "won't fix" becomes a DECISIONS.md entry, not silence.
 
 Newest first, 1–3 lines each.
 
+- 2026-12-12 — R-phase 7 (M9): production compose hardening. postgres,
+  redis, api, migrate, seed + seed-content (sibling one-shot) all gained
+  `cap_drop: [ALL]`, `no-new-privileges`, `deploy.resources.limits`
+  (postgres 2cpu/1g/256pids · redis 1cpu/512m/128 · api 2cpu/1g/256 ·
+  one-shots 1cpu/256m/128), log rotation 10m×3, and `read_only: true` —
+  "where feasible" resolved to ALL six: postgres's socket dir + temp space
+  ride tmpfs (`/run/postgresql:uid=70,gid=70,mode=0755` — a plain tmpfs is
+  root-owned and the socket would fail), redis's WORKDIR=/data is the
+  writable volume, api's only write path is the sources volume (+ an unused
+  `tmpfs: [/tmp]` insurance). The two `user:` overrides are required
+  enablers, not scope creep: the pinned entrypoints drop privileges via
+  gosu/setpriv, which need CAP_SETUID/CAP_SETGID that cap_drop removes —
+  verified against the images' entrypoint source (the root branches incl.
+  their recursive `find … chown` never run at uid≠0, so no EPERM path).
+  Upgrade path proven safe: old root-based runs chowned the whole volume
+  trees recursively, so pre-existing pgdata/redisdata are already uid-70/999
+  — no data action for operators. D-007 loop: 1 implement round; reviewer
+  verdict GOOD — independent 71/71 jq render assertions (all six services +
+  worker/socket-proxy byte-identical + the H1 boundary guards still pass),
+  full independent live demo on fresh AND reused volumes (all healthy,
+  migrate exit 0, 0 restarts / 0 OOM kills, `pg_isready` accepting,
+  `redis-cli ping` PONG, docker inspect runtime enforcement),
+  `./scripts/smoke.sh` green end-to-end (submission judged 100%),
+  SIGKILL'd-postgres crash recovery (WAL redo → healthy), and an
+  independent `make check` re-run (605 rust + 177 web, exit 0). One
+  non-blocking finding R7-1 (CHANGELOG under-claimed the read_only scope —
+  "postgres, redis and api" vs all six) folded into the commit per the
+  reviewer's prescribed one-line fix. Gotcha (not repo): the pre-prod
+  volumes were gone at demo time (prior e2e teardown), so the implementer's
+  demo ran on fresh volumes; the reviewer's re-run covered the
+  reused-volume path. Next: R-phase 8 (R4 triage — user-collaborative).
 - 2026-12-12 — R-phase 6 (M6 + M8): build context + CI token scope. M6:
   `.dockerignore` adds `backups` (the default backup DEST), `**/.env` +
   `**/.env.*` (any-depth env files — the SvelteKit `apps/web/.env` convention
