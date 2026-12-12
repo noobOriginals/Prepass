@@ -132,7 +132,7 @@ keep this section short.
 | M5 | `backup.sh` writes backup artifacts world-readable (644) | review M5 | R3 | fixed — R-phase 5 (`aad1021`) |
 | M6 | `.dockerignore` does not exclude `backups/` — real DB dumps enter the build context | review M6 | R3 | fixed — R-phase 6 (`6ade76c`) |
 | M8 | CI: no `permissions:` block; actions tag-pinned, not SHA-pinned | review M8 | R3 | fixed — R-phase 6 (`6ade76c`) |
-| M9 | Production compose services lack resource limits + container hardening | review M9 | R3 | fixed — R-phase 7 |
+| M9 | Production compose services lack resource limits + container hardening | review M9 | R3 | fixed — R-phase 7 (`07d31bd`) |
 | L1–L18 | Low-severity batch (timing oracle, pagination overflow, error-string leaks, Java class-extraction, …) | review L1–L18 | R4 | triage pending |
 | L21–L27 | Low-severity batch part 2 (encodeURIComponent sweep, aux-fetch downgrade, `style` survives sanitize, Redis auth, `.env.example` gaps, doc nits, smoke leftovers) | review L21–L27 | R4 | triage pending |
 | M-NEW-1 | Per-run disk watchdog dropped the per-job total cap — worst case runs × 256 MB (~51 GB, 100-subtask job); availability | R-phase 1 review | — | open — §6 note landed; fix = post-read-back cleanup or job-wide budget |
